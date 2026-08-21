@@ -1,0 +1,3 @@
+# Keep sources as LF in the repo; Windows checkouts still work fine.
+* text=auto eol=lf
+*.ico binary

@@ -1,0 +1,6 @@
+# The windows-gnu toolchain shipped with rustup on this machine has no usable
+# linker and a broken bundled dlltool, so both are pointed at the winlibs
+# MinGW-w64 install instead.
+[target.x86_64-pc-windows-gnu]
+linker = "C:/Users/AB/AppData/Local/Programs/winlibs/mingw64/bin/gcc.exe"
+rustflags = ["-Cdlltool=C:/Users/AB/AppData/Local/Programs/winlibs/mingw64/bin/dlltool.exe"]

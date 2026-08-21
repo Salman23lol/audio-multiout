@@ -1,0 +1,159 @@
+:root {
+  --bg: #16181d;
+  --panel: #1e2128;
+  --panel-2: #262a33;
+  --line: #333844;
+  --text: #e6e8ee;
+  --muted: #949aab;
+  --accent: #5b9dff;
+  --good: #47c97e;
+  --warn: #e5b74b;
+  --bad: #e5675b;
+  --radius: 10px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f5f8;
+    --panel: #ffffff;
+    --panel-2: #eef0f5;
+    --line: #dcdfe8;
+    --text: #1b1e25;
+    --muted: #626a7d;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 22px 24px 32px;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+h1 { font-size: 19px; margin: 0; letter-spacing: -0.01em; }
+h2 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+
+header { margin-bottom: 18px; }
+.sub { margin: 4px 0 0; color: var(--muted); }
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.hint { margin: 0 0 10px; color: var(--muted); font-size: 12.5px; }
+.count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+select {
+  width: 100%;
+  padding: 9px 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+}
+
+.targets { display: flex; flex-direction: column; gap: 6px; }
+
+.device {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  background: var(--panel-2);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.device:hover { border-color: var(--line); }
+.device.checked { border-color: var(--accent); }
+.device.is-source { opacity: 0.45; cursor: not-allowed; }
+
+.device input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; }
+.device .body { min-width: 0; flex: 1; }
+.device .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device .detail { color: var(--muted); font-size: 12px; }
+
+.tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--line);
+  color: var(--muted);
+  flex: none;
+}
+
+.slider-row { display: flex; align-items: center; gap: 12px; }
+.slider-row input { flex: 1; accent-color: var(--accent); }
+.slider-row output { width: 62px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+
+.actions { display: flex; gap: 10px; margin: 4px 0 14px; }
+
+button {
+  font: inherit;
+  padding: 9px 18px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--muted); }
+button:disabled { opacity: 0.4; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.danger { background: transparent; border-color: var(--bad); color: var(--bad); }
+button.ghost { padding: 4px 10px; font-size: 12px; }
+
+.message {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bad);
+  background: color-mix(in srgb, var(--bad) 12%, transparent);
+  white-space: pre-wrap;
+}
+.message.ok { border-color: var(--good); background: color-mix(in srgb, var(--good) 12%, transparent); }
+
+.meter { margin-bottom: 10px; }
+.meter:last-child { margin-bottom: 0; }
+.meter .row { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+.meter .row .db { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.meter .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.bar {
+  height: 7px;
+  margin-top: 4px;
+  border-radius: 4px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.bar span {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 4px;
+  background: var(--good);
+  transition: width 120ms linear;
+}
+.bar span.hot { background: var(--warn); }
+.bar span.clip { background: var(--bad); }
+
+/* A device mid add/remove: briefly non-interactive while the engine works. */
+.device.busy { opacity: 0.6; }

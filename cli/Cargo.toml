@@ -1,0 +1,12 @@
+[package]
+name = "audio-multiout"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "audio-multiout"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+multiout-engine.workspace = true

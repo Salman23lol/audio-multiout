@@ -1,0 +1,642 @@
+//! Runs the capture/playback graph and exposes a thread-safe handle to it.
+//!
+//! cpal's WASAPI streams are `!Send`: they must be created, used and dropped on
+//! one thread. So the engine owns a worker thread that holds every stream and
+//! serves commands. Callers get an [`Engine`] handle that is `Send + Sync`,
+//! talking to the worker over channels and reading counters through atomics.
+//!
+//! Targets can be added and removed while audio is flowing. The capture
+//! callback must never block, so it is handed new ring buffers through a
+//! channel it drains at the top of each block rather than through a lock.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result, anyhow, bail};
+use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::{BufferSize, ErrorKind, Sample, SampleFormat, Stream, StreamConfig};
+use ringbuf::HeapRb;
+use ringbuf::traits::{Producer, Split};
+
+use crate::devices::{self, Entry};
+use crate::resample::Player;
+
+/// What to mirror where. Indices refer to [`crate::output_devices`] order.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub source: usize,
+    /// Target device index paired with its gain (1.0 = unchanged).
+    pub targets: Vec<(usize, f32)>,
+    pub latency_ms: u32,
+}
+
+/// A target device as actually opened, which may differ from what was asked
+/// for: a device that won't run at the source rate gets converted instead.
+#[derive(Clone, Debug)]
+pub struct TargetInfo {
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: String,
+    pub gain: f32,
+    pub rate_converted: bool,
+}
+
+/// A point-in-time reading of how the graph is doing.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub dropped: u64,
+    pub gaps: u64,
+    pub targets: Vec<TargetSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TargetSnapshot {
+    pub name: String,
+    /// Loudest sample since the previous snapshot, 0.0..=1.0.
+    pub peak: f32,
+    pub underruns: u64,
+    pub rate_converted: bool,
+}
+
+/// Counters an output callback writes and the control side reads.
+struct TargetShared {
+    name: String,
+    /// Loudest sample since last read, as f32 bits. Non-negative floats order
+    /// identically to their bit patterns, so `fetch_max` on u32 is correct.
+    peak: AtomicU32,
+    underruns: AtomicU64,
+}
+
+struct TargetEntry {
+    info: TargetInfo,
+    shared: Arc<TargetShared>,
+}
+
+struct Shared {
+    dropped: AtomicU64,
+    gaps: AtomicU64,
+    /// Set if a stream fails after a successful start (device unplugged, etc).
+    fault: Mutex<Option<String>>,
+    /// Only ever locked by the control side, never by an audio callback.
+    targets: Mutex<Vec<TargetEntry>>,
+}
+
+/// Control messages for the worker thread.
+enum Cmd {
+    Add {
+        name: String,
+        gain: f32,
+        reply: mpsc::Sender<Result<TargetInfo, String>>,
+    },
+    Remove {
+        name: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+}
+
+/// Handed to the capture callback, which drains it without blocking.
+enum CaptureCmd {
+    Add(u64, ringbuf::HeapProd<f32>),
+    Remove(u64),
+}
+
+/// A running mirror. Dropping it stops playback and releases every device.
+pub struct Engine {
+    shared: Arc<Shared>,
+    source_name: String,
+    source_rate: u32,
+    source_channels: u16,
+    latency_ms: u32,
+    /// Dropping this ends the worker's command loop, which drops the streams.
+    cmd: Option<mpsc::Sender<Cmd>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Sent back from the worker once the graph is built.
+struct Started {
+    shared: Arc<Shared>,
+    source_name: String,
+    source_rate: u32,
+    source_channels: u16,
+}
+
+impl Engine {
+    /// Open every device and begin mirroring. Returns once audio is flowing,
+    /// or with the error that stopped it from starting.
+    pub fn start(cfg: EngineConfig) -> Result<Self> {
+        if cfg.targets.is_empty() {
+            bail!("no target devices selected");
+        }
+        if !(10..=2000).contains(&cfg.latency_ms) {
+            bail!("latency must be between 10 and 2000 ms");
+        }
+        let latency_ms = cfg.latency_ms;
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Started, String>>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+
+        let handle = std::thread::Builder::new()
+            .name("multiout-audio".into())
+            .spawn(move || {
+                // Every stream is created, held and dropped inside this
+                // closure, so none of them ever crosses a thread boundary.
+                let mut worker = match Worker::start(&cfg) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("{e:#}")));
+                        return;
+                    }
+                };
+                let started = Started {
+                    shared: worker.shared.clone(),
+                    source_name: worker.source_name.clone(),
+                    source_rate: worker.src_rate,
+                    source_channels: worker.src_channels,
+                };
+                if ready_tx.send(Ok(started)).is_err() {
+                    return; // caller gave up already
+                }
+                worker.serve(cmd_rx);
+            })
+            .context("spawning audio thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok(s)) => Ok(Self {
+                shared: s.shared,
+                source_name: s.source_name,
+                source_rate: s.source_rate,
+                source_channels: s.source_channels,
+                latency_ms,
+                cmd: Some(cmd_tx),
+                handle: Some(handle),
+            }),
+            Ok(Err(msg)) => {
+                let _ = handle.join();
+                bail!(msg)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                bail!("audio thread stopped before it could start")
+            }
+        }
+    }
+
+    pub fn source_name(&self) -> &str {
+        &self.source_name
+    }
+
+    pub fn source_rate(&self) -> u32 {
+        self.source_rate
+    }
+
+    pub fn source_channels(&self) -> u16 {
+        self.source_channels
+    }
+
+    pub fn latency_ms(&self) -> u32 {
+        self.latency_ms
+    }
+
+    /// Targets currently receiving audio.
+    pub fn targets(&self) -> Vec<TargetInfo> {
+        self.shared
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.info.clone())
+            .collect()
+    }
+
+    /// Start sending to another device without interrupting the others.
+    ///
+    /// Identified by name rather than index because indices shift whenever a
+    /// device is plugged in or removed.
+    pub fn add_target(&self, name: &str, gain: f32) -> Result<TargetInfo> {
+        let (reply, rx) = mpsc::channel();
+        self.cmd
+            .as_ref()
+            .ok_or_else(|| anyhow!("engine is stopped"))?
+            .send(Cmd::Add {
+                name: name.to_string(),
+                gain,
+                reply,
+            })
+            .map_err(|_| anyhow!("audio thread is gone"))?;
+        rx.recv()
+            .map_err(|_| anyhow!("audio thread did not answer"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Stop sending to one device, leaving the rest playing.
+    pub fn remove_target(&self, name: &str) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.cmd
+            .as_ref()
+            .ok_or_else(|| anyhow!("engine is stopped"))?
+            .send(Cmd::Remove {
+                name: name.to_string(),
+                reply,
+            })
+            .map_err(|_| anyhow!("audio thread is gone"))?;
+        rx.recv()
+            .map_err(|_| anyhow!("audio thread did not answer"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Error reported by a stream after startup, if any.
+    pub fn fault(&self) -> Option<String> {
+        self.shared.fault.lock().unwrap().clone()
+    }
+
+    /// Read the counters. Peak levels are reset by this call, so each snapshot
+    /// reports the loudest sample since the previous one.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            dropped: self.shared.dropped.load(Ordering::Relaxed),
+            gaps: self.shared.gaps.load(Ordering::Relaxed),
+            targets: self
+                .shared
+                .targets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|t| TargetSnapshot {
+                    name: t.shared.name.clone(),
+                    peak: f32::from_bits(t.shared.peak.swap(0, Ordering::Relaxed)),
+                    underruns: t.shared.underruns.load(Ordering::Relaxed),
+                    rate_converted: t.info.rate_converted,
+                })
+                .collect(),
+        }
+    }
+
+    /// Stop playback and wait for every device to be released.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        drop(self.cmd.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Lives entirely on the audio thread and owns every stream.
+struct Worker {
+    shared: Arc<Shared>,
+    source_name: String,
+    src_rate: u32,
+    src_channels: u16,
+    src_ch: usize,
+    target_fill: usize,
+    cap_tx: mpsc::Sender<CaptureCmd>,
+    /// Kept alive; dropping a stream stops that device.
+    capture: Option<Stream>,
+    outputs: Vec<(String, u64, Stream)>,
+    next_id: u64,
+}
+
+impl Worker {
+    fn start(cfg: &EngineConfig) -> Result<Self> {
+        let entries = devices::output_devices()?;
+        let source: &Entry = entries
+            .get(cfg.source)
+            .with_context(|| format!("source index {} out of range", cfg.source))?;
+
+        let src_cfg = source
+            .device
+            .default_output_config()
+            .context("querying source device format")?;
+        let src_rate = src_cfg.sample_rate();
+        let src_ch = src_cfg.channels() as usize;
+
+        let shared = Arc::new(Shared {
+            dropped: AtomicU64::new(0),
+            gaps: AtomicU64::new(0),
+            fault: Mutex::new(None),
+            targets: Mutex::new(Vec::new()),
+        });
+
+        let (cap_tx, cap_rx) = mpsc::channel::<CaptureCmd>();
+        let capture = build_capture(
+            &source.device,
+            &src_cfg.config(),
+            src_cfg.sample_format(),
+            cap_rx,
+            shared.clone(),
+        )
+        .context("opening loopback capture on the source device")?;
+
+        let mut worker = Self {
+            shared,
+            source_name: source.name.clone(),
+            src_rate,
+            src_channels: src_cfg.channels(),
+            src_ch,
+            target_fill: (src_rate as u64 * cfg.latency_ms as u64 / 1000) as usize,
+            cap_tx,
+            capture: Some(capture),
+            outputs: Vec::new(),
+            next_id: 0,
+        };
+
+        // Open the initial targets. One bad device should not sink the run, so
+        // failures are collected and only reported if nothing at all worked.
+        let mut failures = Vec::new();
+        for &(index, gain) in &cfg.targets {
+            let Some(entry) = entries.get(index) else {
+                failures.push(format!("target index {index} out of range"));
+                continue;
+            };
+            if index == cfg.source {
+                continue; // already plays natively; mirroring it would double it
+            }
+            if let Err(e) = worker.add(&entry.name, gain) {
+                failures.push(format!("{}: {e:#}", entry.name));
+            }
+        }
+
+        if worker.outputs.is_empty() {
+            if failures.is_empty() {
+                bail!("no usable target devices (every selection was the source device)");
+            }
+            bail!("could not open any target device\n  {}", failures.join("\n  "));
+        }
+        if !failures.is_empty() {
+            *worker.shared.fault.lock().unwrap() =
+                Some(format!("some devices failed: {}", failures.join("; ")));
+        }
+
+        worker
+            .capture
+            .as_ref()
+            .expect("capture built above")
+            .play()
+            .context("starting loopback capture")?;
+        Ok(worker)
+    }
+
+    /// Handle commands until the Engine handle is dropped.
+    fn serve(&mut self, cmd_rx: mpsc::Receiver<Cmd>) {
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                Cmd::Add { name, gain, reply } => {
+                    let _ = reply.send(self.add(&name, gain).map_err(|e| format!("{e:#}")));
+                }
+                Cmd::Remove { name, reply } => {
+                    let _ = reply.send(self.remove(&name).map_err(|e| format!("{e:#}")));
+                }
+            }
+        }
+        // Sender dropped: tear everything down here, where it was created.
+        self.outputs.clear();
+        self.capture = None;
+    }
+
+    /// Open one device and splice it into the running capture.
+    fn add(&mut self, name: &str, gain: f32) -> Result<TargetInfo> {
+        if name == self.source_name {
+            bail!("that is the source device; it already plays on its own");
+        }
+        if self.outputs.iter().any(|(n, _, _)| n == name) {
+            bail!("already sending to \"{name}\"");
+        }
+
+        // Enumerate fresh so a device plugged in after startup can be added.
+        let entries = devices::output_devices()?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| anyhow!("no output device named \"{name}\""))?;
+
+        let out_cfg = devices::choose_output_config(&entry.device, self.src_rate)?;
+        let out_rate = out_cfg.sample_rate();
+        let out_ch = out_cfg.channels() as usize;
+
+        let rb = HeapRb::<f32>::new(self.target_fill * 4 * self.src_ch);
+        let (prod, cons) = rb.split();
+        let player = Player::new(
+            cons,
+            self.src_ch,
+            out_ch,
+            self.src_rate,
+            out_rate,
+            gain,
+            self.target_fill,
+        );
+
+        let shared = Arc::new(TargetShared {
+            name: name.to_string(),
+            peak: AtomicU32::new(0),
+            underruns: AtomicU64::new(0),
+        });
+
+        let stream = build_output(&entry.device, &out_cfg, player, shared.clone())
+            .with_context(|| format!("opening output device \"{name}\""))?;
+        stream
+            .play()
+            .with_context(|| format!("starting playback on \"{name}\""))?;
+
+        let info = TargetInfo {
+            name: name.to_string(),
+            sample_rate: out_rate,
+            channels: out_cfg.channels(),
+            sample_format: format!("{:?}", out_cfg.sample_format()),
+            gain,
+            rate_converted: out_rate != self.src_rate,
+        };
+
+        let id = self.next_id;
+        self.next_id += 1;
+        // Hand the ring buffer over before publishing the target, so the first
+        // snapshot that mentions it is already being fed.
+        let _ = self.cap_tx.send(CaptureCmd::Add(id, prod));
+        self.shared.targets.lock().unwrap().push(TargetEntry {
+            info: info.clone(),
+            shared,
+        });
+        self.outputs.push((name.to_string(), id, stream));
+        Ok(info)
+    }
+
+    fn remove(&mut self, name: &str) -> Result<()> {
+        let pos = self
+            .outputs
+            .iter()
+            .position(|(n, _, _)| n == name)
+            .ok_or_else(|| anyhow!("not sending to \"{name}\""))?;
+
+        let (_, id, stream) = self.outputs.remove(pos);
+        let _ = self.cap_tx.send(CaptureCmd::Remove(id));
+        drop(stream); // stops and releases the device
+        self.shared
+            .targets
+            .lock()
+            .unwrap()
+            .retain(|t| t.info.name != name);
+        Ok(())
+    }
+}
+
+fn build_capture(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    format: SampleFormat,
+    cap_rx: mpsc::Receiver<CaptureCmd>,
+    shared: Arc<Shared>,
+) -> Result<Stream> {
+    let mut config = *config;
+    config.buffer_size = BufferSize::Default;
+
+    // WASAPI marks a loopback stream discontinuous every time the source device
+    // goes idle and starts again, which cpal surfaces as `Xrun`. On loopback
+    // that is routine — it just means nothing was playing — so count it instead
+    // of treating it as a fault.
+    let err_shared = shared.clone();
+    let err = move |e: cpal::Error| {
+        if e.kind() == ErrorKind::Xrun {
+            err_shared.gaps.fetch_add(1, Ordering::Relaxed);
+        } else {
+            *err_shared.fault.lock().unwrap() = Some(format!("capture: {e}"));
+        }
+    };
+
+    macro_rules! capture {
+        ($t:ty) => {{
+            let mut prods: Vec<(u64, ringbuf::HeapProd<f32>)> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::new();
+            device.build_input_stream::<$t, _, _>(
+                config,
+                move |data: &[$t], _| {
+                    drain(&cap_rx, &mut prods);
+                    scratch.clear();
+                    scratch.extend(data.iter().map(|s| s.to_sample::<f32>()));
+                    fanout(&mut prods, &scratch, &shared);
+                },
+                err,
+                None,
+            )?
+        }};
+    }
+
+    let stream = match format {
+        SampleFormat::F32 => {
+            let mut prods: Vec<(u64, ringbuf::HeapProd<f32>)> = Vec::new();
+            device.build_input_stream::<f32, _, _>(
+                config,
+                move |data: &[f32], _| {
+                    drain(&cap_rx, &mut prods);
+                    fanout(&mut prods, data, &shared);
+                },
+                err,
+                None,
+            )?
+        }
+        SampleFormat::I16 => capture!(i16),
+        SampleFormat::I32 => capture!(i32),
+        SampleFormat::U16 => capture!(u16),
+        SampleFormat::I8 => capture!(i8),
+        SampleFormat::U8 => capture!(u8),
+        other => bail!("unsupported capture sample format {other:?}"),
+    };
+    Ok(stream)
+}
+
+/// Apply any pending target changes. Never blocks: `try_recv` returns
+/// immediately when there is nothing to do, which is the usual case.
+fn drain(rx: &mpsc::Receiver<CaptureCmd>, prods: &mut Vec<(u64, ringbuf::HeapProd<f32>)>) {
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            CaptureCmd::Add(id, prod) => prods.push((id, prod)),
+            CaptureCmd::Remove(id) => prods.retain(|(i, _)| *i != id),
+        }
+    }
+}
+
+/// Copy one capture block into every target's ring buffer. A slow or stalled
+/// target only ever loses its own samples; the others are unaffected.
+fn fanout(prods: &mut [(u64, ringbuf::HeapProd<f32>)], data: &[f32], shared: &Shared) {
+    for (_, prod) in prods.iter_mut() {
+        let written = prod.push_slice(data);
+        if written < data.len() {
+            shared
+                .dropped
+                .fetch_add((data.len() - written) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+fn build_output(
+    device: &cpal::Device,
+    supported: &cpal::SupportedStreamConfig,
+    player: Player,
+    shared: Arc<TargetShared>,
+) -> Result<Stream> {
+    let mut config = supported.config();
+    config.buffer_size = BufferSize::Default;
+    let err = |e| eprintln!("output stream error: {e}");
+
+    // The player is only ever touched from this device's audio callback; the
+    // Mutex is there to satisfy Send and is never contended.
+    let player = Mutex::new(player);
+
+    macro_rules! output {
+        ($t:ty) => {{
+            let mut scratch: Vec<f32> = Vec::new();
+            device.build_output_stream::<$t, _, _>(
+                config,
+                move |data: &mut [$t], _| {
+                    scratch.clear();
+                    scratch.resize(data.len(), 0.0);
+                    let mut p = player.lock().unwrap();
+                    p.render(&mut scratch);
+                    shared.underruns.store(p.underruns(), Ordering::Relaxed);
+                    note_peak(&scratch, &shared.peak);
+                    for (o, s) in data.iter_mut().zip(&scratch) {
+                        *o = s.to_sample::<$t>();
+                    }
+                },
+                err,
+                None,
+            )?
+        }};
+    }
+
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
+            config,
+            move |data: &mut [f32], _| {
+                let mut p = player.lock().unwrap();
+                p.render(data);
+                shared.underruns.store(p.underruns(), Ordering::Relaxed);
+                note_peak(data, &shared.peak);
+            },
+            err,
+            None,
+        )?,
+        SampleFormat::I16 => output!(i16),
+        SampleFormat::I32 => output!(i32),
+        SampleFormat::U16 => output!(u16),
+        SampleFormat::I8 => output!(i8),
+        SampleFormat::U8 => output!(u8),
+        other => bail!("unsupported output sample format {other:?}"),
+    };
+    Ok(stream)
+}
+
+/// Record the loudest sample in a rendered block.
+fn note_peak(samples: &[f32], peak: &AtomicU32) {
+    let p = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    peak.fetch_max(p.to_bits(), Ordering::Relaxed);
+}

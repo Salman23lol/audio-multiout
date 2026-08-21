@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Audio MultiOut</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Audio MultiOut</h1>
+      <p class="sub">Play one device's audio through several headphones at once.</p>
+    </header>
+
+    <main>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Source</h2>
+          <button id="refresh" class="ghost" type="button">Refresh devices</button>
+        </div>
+        <p class="hint">
+          The device to copy audio from — normally your Windows default output.
+          It keeps playing on its own.
+        </p>
+        <select id="source"></select>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Send to</h2>
+          <span id="target-count" class="count"></span>
+        </div>
+        <p class="hint">
+          Tick every headphone that should hear the audio. While running you can
+          tick and untick freely — devices join and leave without interrupting
+          the others.
+        </p>
+        <div id="targets" class="targets"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>Buffer</h2></div>
+        <p class="hint">
+          Lower is tighter sync, higher is safer against dropouts. Raise it if
+          you see rebuffers.
+        </p>
+        <div class="slider-row">
+          <input id="latency" type="range" min="20" max="300" step="10" value="80" />
+          <output id="latency-value">80 ms</output>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button id="start" type="button" class="primary">Start</button>
+        <button id="stop" type="button" class="danger" disabled>Stop</button>
+      </div>
+
+      <p id="message" class="message" hidden></p>
+
+      <section id="meters-panel" class="panel" hidden>
+        <div class="panel-head">
+          <h2>Live</h2>
+          <span id="counters" class="count"></span>
+        </div>
+        <p class="hint">
+          Every device should move together. One stuck at <em>silent</em> while
+          the others show signal is the one to investigate.
+        </p>
+        <div id="meters"></div>
+      </section>
+    </main>
+
+    <script src="main.js"></script>
+  </body>
+</html>

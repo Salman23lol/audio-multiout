@@ -1,0 +1,9 @@
+[package]
+name = "multiout-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
