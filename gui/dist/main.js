@@ -13,6 +13,10 @@ const el = {
   metersPanel: document.getElementById("meters-panel"),
   meters: document.getElementById("meters"),
   counters: document.getElementById("counters"),
+  tray: document.getElementById("tray"),
+  optAutostart: document.getElementById("opt-autostart"),
+  optAutomirror: document.getElementById("opt-automirror"),
+  optHidden: document.getElementById("opt-hidden"),
 };
 
 let devices = [];
@@ -285,5 +289,97 @@ el.stop.addEventListener("click", async () => {
   say("");
 });
 
+async function loadSettings() {
+  let s;
+  try {
+    s = await invoke("get_settings");
+  } catch {
+    return null;
+  }
+  el.optAutostart.checked = s.start_with_windows;
+  el.optAutomirror.checked = s.auto_mirror;
+  el.optHidden.checked = s.start_hidden;
+  if (s.latency_ms) {
+    el.latency.value = String(s.latency_ms);
+    el.latencyValue.textContent = `${s.latency_ms} ms`;
+  }
+  return s;
+}
+
+async function saveSettings() {
+  try {
+    const s = await invoke("set_settings", {
+      startWithWindows: el.optAutostart.checked,
+      autoMirror: el.optAutomirror.checked,
+      startHidden: el.optHidden.checked,
+    });
+    // Reflect what was actually applied, not what was clicked.
+    el.optAutostart.checked = s.start_with_windows;
+    say("");
+  } catch (e) {
+    // Registering with Windows can fail; don't leave a tick that lies.
+    await loadSettings();
+    say(String(e));
+  }
+}
+
+for (const box of [el.optAutostart, el.optAutomirror, el.optHidden]) {
+  box.addEventListener("change", saveSettings);
+}
+
+el.tray.addEventListener("click", () => invoke("hide_window"));
+
+/// The engine may already be running — resumed at launch, or left running
+/// while the window was hidden. Adopt that state instead of showing "stopped".
+async function adoptEngineState(saved) {
+  let s;
+  try {
+    s = await invoke("status");
+  } catch {
+    return false;
+  }
+  if (!s.running) {
+    // Not running: pre-tick whatever was saved, ready for Start.
+    if (saved) {
+      const live = new Set(devices.map((d) => d.name));
+      selected = new Set(saved.targets.filter((n) => live.has(n)));
+      if (saved.source) {
+        const src = devices.find((d) => d.name === saved.source);
+        if (src) {
+          el.source.value = String(src.index);
+          el.source.dataset.pickName = src.name;
+          el.source.dataset.touched = "1";
+        }
+      }
+      renderTargets();
+    }
+    return false;
+  }
+
+  if (s.source_name) {
+    const src = devices.find((d) => d.name === s.source_name);
+    if (src) {
+      el.source.value = String(src.index);
+      el.source.dataset.pickName = src.name;
+      el.source.dataset.touched = "1";
+    }
+  }
+  selected = new Set(s.levels.map((l) => l.name));
+  setRunning(true);
+  say(
+    `Mirroring to ${s.levels.length} device${s.levels.length === 1 ? "" : "s"}.`,
+    true,
+  );
+  clearInterval(pollTimer);
+  pollTimer = setInterval(poll, 100);
+  return true;
+}
+
+async function init() {
+  const saved = await loadSettings();
+  await loadDevices();
+  await adoptEngineState(saved);
+}
+
 el.latencyValue.textContent = `${el.latency.value} ms`;
-loadDevices();
+init();

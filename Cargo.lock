@@ -111,6 +111,7 @@ name = "audio-multiout-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "multiout-autostart",
  "multiout-engine",
  "serde",
  "serde_json",
@@ -1953,6 +1954,13 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "multiout-autostart"
+version = "0.1.0"
+dependencies = [
+ "winreg",
 ]
 
 [[package]]

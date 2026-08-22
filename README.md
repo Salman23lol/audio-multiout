@@ -24,6 +24,35 @@ for everyone else. The live meters follow along.
 The **Live** panel shows one bar per device. They should all move together; one
 stuck at *silent* while the others show signal is the one to investigate.
 
+### Running in the background
+
+Closing the window does not stop the audio — it hides to the notification area
+and keeps playing. The tray icon's tooltip says what is happening; right-click
+it for **Open**, **Stop mirroring** and **Quit**. Only Quit actually ends it.
+
+### Starting automatically
+
+Three independent switches under **Startup**:
+
+| | |
+| --- | --- |
+| **Start with Windows** | registers the app to launch when you sign in |
+| **Resume mirroring on launch** | reconnects the saved devices as soon as it starts |
+| **Start hidden in the tray** | launches without opening the window |
+
+Tick all three and the machine boots straight into every headphone working,
+with no window and nothing to click.
+
+Your source, targets and buffer are saved whenever you start or change them,
+and devices are remembered **by name** — unplugging a headset and plugging it
+back into a different port does not confuse it. If a remembered device is
+missing at launch it is skipped and the rest still start.
+
+"Start with Windows" is a `Run` registry value under `HKCU`, so it needs no
+elevation and shows up in Task Manager's Startup tab like any other entry. Turn
+it off there and the app notices: the tick reflects what Windows actually has,
+not what was last saved.
+
 ## The CLI
 
 ```
@@ -107,9 +136,11 @@ glitch itself.
 ## Layout
 
 ```
-engine/    the audio engine, shared by both front ends
-cli/       terminal front end
-gui/       Tauri app: dist/ is the frontend, src-tauri/ the backend
+engine/     the audio engine, shared by both front ends
+autostart/  Windows login registration (its own crate so it is testable
+            without linking the whole GUI)
+cli/        terminal front end
+gui/        Tauri app: dist/ is the frontend, src-tauri/ the backend
 ```
 
 ## Tests
@@ -120,8 +151,11 @@ cargo test -- --ignored         # live device tests (needs real hardware)
 ```
 
 The unit tests cover conversion ratios, drift-correction bounds, channel
-mapping, gain and underrun behaviour. The `--ignored` tests open real endpoints
-and exercise adding/removing targets while running.
+mapping, gain and underrun behaviour, plus login registration being idempotent
+in both directions — turning autostart *off* when it was never *on* must
+succeed, which is where `tauri-plugin-autostart` failed and took every other
+startup preference down with it. The `--ignored` tests open real endpoints and
+exercise adding/removing targets while running.
 
 ## Building
 
@@ -148,3 +182,6 @@ neither applies.
   device, so several Bluetooth sets will not be tightly in sync with each other.
 - The GUI mirrors at unity gain. Per-device volume is CLI-only for now.
 - Changing the source device requires Stop and Start; targets do not.
+- Startup registration is per-user (`HKCU`), so it applies to your account
+  only, and it points at wherever the .exe currently lives — move the binary
+  and you need to re-tick the box.

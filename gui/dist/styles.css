@@ -157,3 +157,16 @@ button.ghost { padding: 4px 10px; font-size: 12px; }
 
 /* A device mid add/remove: briefly non-interactive while the engine works. */
 .device.busy { opacity: 0.6; }
+
+.opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 2px;
+  cursor: pointer;
+}
+.opt input { accent-color: var(--accent); width: 16px; height: 16px; margin-top: 2px; flex: none; }
+.opt .body { display: flex; flex-direction: column; }
+.opt .detail { color: var(--muted); font-size: 12px; }
+
+button.ghost-wide { margin-left: auto; }

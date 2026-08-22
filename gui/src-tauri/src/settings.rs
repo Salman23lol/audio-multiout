@@ -1,0 +1,64 @@
+//! Remembered configuration, stored as JSON in the app config directory.
+//!
+//! Devices are recorded by name, never by list position: indices shift the
+//! moment a headset is plugged in or unplugged, and a setting that is reloaded
+//! days later must survive that.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tauri::Manager;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Device to capture from. `None` means "whatever is default at the time".
+    pub source: Option<String>,
+    pub targets: Vec<String>,
+    pub latency_ms: u32,
+    /// Launch the app when Windows starts.
+    pub start_with_windows: bool,
+    /// Begin mirroring as soon as the app launches.
+    pub auto_mirror: bool,
+    /// Launch straight to the tray, without showing the window.
+    pub start_hidden: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            source: None,
+            targets: Vec::new(),
+            latency_ms: multiout_engine::DEFAULT_LATENCY_MS,
+            start_with_windows: false,
+            auto_mirror: false,
+            start_hidden: false,
+        }
+    }
+}
+
+fn path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_config_dir().ok()?;
+    Some(dir.join("settings.json"))
+}
+
+/// Read saved settings, falling back to defaults on anything unreadable —
+/// a corrupt file should never stop the app from starting.
+pub fn load(app: &tauri::AppHandle) -> Settings {
+    let Some(p) = path(app) else {
+        return Settings::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Settings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {
+    let p = path(app).ok_or("no config directory available")?;
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    std::fs::write(&p, text).map_err(|e| format!("writing {}: {e}", p.display()))
+}

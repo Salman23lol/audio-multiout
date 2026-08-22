@@ -50,9 +50,41 @@
         </div>
       </section>
 
+      <section class="panel">
+        <div class="panel-head"><h2>Startup</h2></div>
+        <p class="hint">
+          Closing the window leaves it running in the tray — audio keeps
+          playing. Right-click the tray icon to stop or quit.
+        </p>
+        <label class="opt">
+          <input id="opt-autostart" type="checkbox" />
+          <span class="body">
+            <span class="name">Start with Windows</span>
+            <span class="detail">Launch automatically when you sign in.</span>
+          </span>
+        </label>
+        <label class="opt">
+          <input id="opt-automirror" type="checkbox" />
+          <span class="body">
+            <span class="name">Resume mirroring on launch</span>
+            <span class="detail">
+              Reconnect the devices below as soon as the app starts.
+            </span>
+          </span>
+        </label>
+        <label class="opt">
+          <input id="opt-hidden" type="checkbox" />
+          <span class="body">
+            <span class="name">Start hidden in the tray</span>
+            <span class="detail">Launch without opening this window.</span>
+          </span>
+        </label>
+      </section>
+
       <div class="actions">
         <button id="start" type="button" class="primary">Start</button>
         <button id="stop" type="button" class="danger" disabled>Stop</button>
+        <button id="tray" type="button" class="ghost-wide">Hide to tray</button>
       </div>
 
       <p id="message" class="message" hidden></p>

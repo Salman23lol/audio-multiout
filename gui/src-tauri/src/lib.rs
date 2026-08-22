@@ -1,21 +1,30 @@
 //! Tauri backend: exposes the mirror engine to the web frontend.
 //!
-//! The engine owns the audio thread, so all this layer does is hold the running
-//! engine (or none) behind a mutex and translate to/from JSON.
+//! The engine owns the audio thread, so this layer holds the running engine
+//! (or none) behind a mutex and translates to/from JSON. It also runs the app
+//! as a background/tray program: closing the window hides it rather than
+//! stopping audio, and the last setup can be resumed automatically at login.
 //!
 //! Devices are addressed by name, never by list position: indices shift the
-//! moment a headset is plugged in or unplugged, and the frontend's view of the
-//! list can be a moment out of date.
+//! moment a headset is plugged in or unplugged.
+
+mod settings;
 
 use std::sync::Mutex;
 
+use multiout_autostart as autostart;
 use multiout_engine::devices;
 use multiout_engine::{Engine, EngineConfig};
 use serde::{Deserialize, Serialize};
+use settings::Settings;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
 
 #[derive(Default)]
 struct AppState {
     engine: Mutex<Option<Engine>>,
+    settings: Mutex<Settings>,
 }
 
 #[derive(Serialize)]
@@ -45,6 +54,7 @@ struct RunningDto {
 #[derive(Serialize)]
 struct StatusDto {
     running: bool,
+    source_name: Option<String>,
     fault: Option<String>,
     dropped: u64,
     gaps: u64,
@@ -109,19 +119,43 @@ fn list_devices() -> Result<Vec<DeviceDto>, String> {
 
 /// Start mirroring. Replaces any run already in progress.
 #[tauri::command]
-fn start(state: tauri::State<'_, AppState>, req: StartRequest) -> Result<RunningDto, String> {
-    let mut slot = state.engine.lock().unwrap();
-    // Release the old devices before claiming them again.
-    *slot = None;
+fn start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    req: StartRequest,
+) -> Result<RunningDto, String> {
+    let entries = devices::output_devices().map_err(|e| format!("{e:#}"))?;
 
-    let engine = Engine::start(EngineConfig {
-        source: req.source,
-        targets: req.targets.iter().map(|t| (t.index, t.gain)).collect(),
-        latency_ms: req.latency_ms,
-    })
-    .map_err(|e| format!("{e:#}"))?;
+    let running = {
+        let mut slot = state.engine.lock().unwrap();
+        // Release the old devices before claiming them again.
+        *slot = None;
+        let engine = Engine::start(EngineConfig {
+            source: req.source,
+            targets: req.targets.iter().map(|t| (t.index, t.gain)).collect(),
+            latency_ms: req.latency_ms,
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        let dto = describe(&engine);
+        *slot = Some(engine);
+        dto
+    };
 
-    let dto = RunningDto {
+    // Remember this setup by name, so it can be resumed at the next login.
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.source = entries.get(req.source).map(|e| e.name.clone());
+        s.targets = running.targets.iter().map(|t| t.name.clone()).collect();
+        s.latency_ms = req.latency_ms;
+        let _ = settings::save(&app, &s);
+    }
+
+    refresh_tray(&app);
+    Ok(running)
+}
+
+fn describe(engine: &Engine) -> RunningDto {
+    RunningDto {
         source_name: engine.source_name().to_string(),
         source_detail: format!(
             "{} Hz · {} ch",
@@ -130,34 +164,64 @@ fn start(state: tauri::State<'_, AppState>, req: StartRequest) -> Result<Running
         ),
         latency_ms: engine.latency_ms(),
         targets: engine.targets().iter().map(to_dto).collect(),
-    };
-
-    *slot = Some(engine);
-    Ok(dto)
+    }
 }
 
 /// Start sending to one more device without interrupting the others.
 #[tauri::command]
-fn add_target(state: tauri::State<'_, AppState>, name: String) -> Result<TargetDto, String> {
-    let slot = state.engine.lock().unwrap();
-    let engine = slot.as_ref().ok_or("not running")?;
-    engine
-        .add_target(&name, 1.0)
-        .map(|t| to_dto(&t))
-        .map_err(|e| format!("{e:#}"))
+fn add_target(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<TargetDto, String> {
+    let dto = {
+        let slot = state.engine.lock().unwrap();
+        let engine = slot.as_ref().ok_or("not running")?;
+        engine
+            .add_target(&name, 1.0)
+            .map(|t| to_dto(&t))
+            .map_err(|e| format!("{e:#}"))?
+    };
+    remember_targets(&app, &state);
+    refresh_tray(&app);
+    Ok(dto)
 }
 
 /// Stop sending to one device, leaving the rest playing.
 #[tauri::command]
-fn remove_target(state: tauri::State<'_, AppState>, name: String) -> Result<(), String> {
-    let slot = state.engine.lock().unwrap();
-    let engine = slot.as_ref().ok_or("not running")?;
-    engine.remove_target(&name).map_err(|e| format!("{e:#}"))
+fn remove_target(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    {
+        let slot = state.engine.lock().unwrap();
+        let engine = slot.as_ref().ok_or("not running")?;
+        engine.remove_target(&name).map_err(|e| format!("{e:#}"))?;
+    }
+    remember_targets(&app, &state);
+    refresh_tray(&app);
+    Ok(())
+}
+
+/// Keep the saved target list in step with what is actually playing.
+fn remember_targets(app: &tauri::AppHandle, state: &tauri::State<'_, AppState>) {
+    let names: Vec<String> = {
+        let slot = state.engine.lock().unwrap();
+        match slot.as_ref() {
+            Some(e) => e.targets().into_iter().map(|t| t.name).collect(),
+            None => return,
+        }
+    };
+    let mut s = state.settings.lock().unwrap();
+    s.targets = names;
+    let _ = settings::save(app, &s);
 }
 
 #[tauri::command]
-fn stop(state: tauri::State<'_, AppState>) {
+fn stop(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
     *state.engine.lock().unwrap() = None;
+    refresh_tray(&app);
 }
 
 /// Polled about ten times a second to drive the level meters.
@@ -167,6 +231,7 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
     let Some(engine) = slot.as_ref() else {
         return StatusDto {
             running: false,
+            source_name: None,
             fault: None,
             dropped: 0,
             gaps: 0,
@@ -177,6 +242,7 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
     let snap = engine.snapshot();
     StatusDto {
         running: true,
+        source_name: Some(engine.source_name().to_string()),
         fault: engine.fault(),
         dropped: snap.dropped,
         gaps: snap.gaps,
@@ -198,6 +264,123 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
     }
 }
 
+#[tauri::command]
+fn get_settings(state: tauri::State<'_, AppState>) -> Settings {
+    let mut s = state.settings.lock().unwrap().clone();
+    // Trust Windows over the file: the entry can be removed behind our back,
+    // e.g. from Task Manager's Startup tab.
+    s.start_with_windows = autostart::is_enabled();
+    s
+}
+
+/// Update the startup preferences. Returns what was actually applied, since
+/// registering with Windows can fail independently of the rest.
+#[tauri::command]
+fn set_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    start_with_windows: bool,
+    auto_mirror: bool,
+    start_hidden: bool,
+) -> Result<Settings, String> {
+    // Register with Windows first: if that fails, don't record a lie on disk.
+    // `start_hidden` is passed too, because it changes the command line that
+    // gets recorded, not just what a manual launch does.
+    autostart::apply(start_with_windows, start_hidden)
+        .map_err(|e| format!("could not update Windows startup: {e}"))?;
+
+    let mut s = state.settings.lock().unwrap();
+    s.start_with_windows = start_with_windows;
+    s.auto_mirror = auto_mirror;
+    s.start_hidden = start_hidden;
+    settings::save(&app, &s)?;
+    Ok(s.clone())
+}
+
+/// Hide to the tray. The audio keeps running.
+#[tauri::command]
+fn hide_window(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+}
+
+/// Quit for real, releasing every device.
+#[tauri::command]
+fn quit(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
+    *state.engine.lock().unwrap() = None;
+    app.exit(0);
+}
+
+fn show_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Keep the tray tooltip describing what is actually happening, so the app is
+/// legible while its window is hidden.
+fn refresh_tray(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let text = {
+        let slot = state.engine.lock().unwrap();
+        match slot.as_ref() {
+            Some(e) => {
+                let n = e.targets().len();
+                format!(
+                    "Audio MultiOut — mirroring to {n} device{}",
+                    if n == 1 { "" } else { "s" }
+                )
+            }
+            None => "Audio MultiOut — idle".to_string(),
+        }
+    };
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(&text));
+    }
+}
+
+/// Resume the saved setup at launch. Best effort: if a remembered device is
+/// gone, mirror to whatever is left rather than failing to start at all.
+fn auto_start(app: &tauri::AppHandle, s: &Settings) {
+    let Ok(entries) = devices::output_devices() else {
+        return;
+    };
+
+    let source = match &s.source {
+        Some(name) => entries.iter().position(|e| &e.name == name),
+        None => entries.iter().position(|e| e.is_default),
+    };
+    let Some(source) = source.or_else(|| entries.iter().position(|e| e.is_default)) else {
+        return;
+    };
+
+    let targets: Vec<(usize, f32)> = s
+        .targets
+        .iter()
+        .filter_map(|name| entries.iter().position(|e| &e.name == name))
+        .filter(|i| *i != source)
+        .map(|i| (i, 1.0))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+
+    match Engine::start(EngineConfig {
+        source,
+        targets,
+        latency_ms: s.latency_ms,
+    }) {
+        Ok(engine) => {
+            *app.state::<AppState>().engine.lock().unwrap() = Some(engine);
+            refresh_tray(app);
+        }
+        Err(e) => eprintln!("auto-start failed: {e:#}"),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -208,8 +391,77 @@ pub fn run() {
             stop,
             status,
             add_target,
-            remove_target
+            remove_target,
+            get_settings,
+            set_settings,
+            hide_window,
+            quit
         ])
+        .on_window_event(|window, event| {
+            // Closing the window must not stop the audio; hide to tray instead.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let saved = settings::load(&handle);
+            *app.state::<AppState>().settings.lock().unwrap() = saved.clone();
+
+            build_tray(&handle)?;
+
+            // Show the window unless we were told to start in the tray. The
+            // window is configured invisible so there is no flash either way.
+            let hidden = saved.start_hidden || std::env::args().any(|a| a == "--hidden");
+            if !hidden {
+                show_window(&handle);
+            }
+
+            if saved.auto_mirror {
+                auto_start(&handle, &saved);
+            }
+            refresh_tray(&handle);
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(app, "stop", "Stop mirroring", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &stop_item, &quit_item])?;
+
+    TrayIconBuilder::with_id("main")
+        .icon(app.default_window_icon().unwrap().clone())
+        .tooltip("Audio MultiOut")
+        .menu(&menu)
+        // Left click opens the window; the menu stays on right click.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_window(app),
+            "stop" => {
+                *app.state::<AppState>().engine.lock().unwrap() = None;
+                refresh_tray(app);
+            }
+            "quit" => {
+                *app.state::<AppState>().engine.lock().unwrap() = None;
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
 }
