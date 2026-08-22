@@ -9,10 +9,12 @@
 //! on its own clock and they drift apart.
 
 pub mod devices;
+pub mod dsp;
 pub mod engine;
 pub mod resample;
 
 pub use devices::{Entry, output_devices};
+pub use dsp::{BANDS_HZ, EqSettings, Equalizer};
 pub use engine::{Engine, EngineConfig, Snapshot, TargetInfo, TargetSnapshot};
 
 /// Buffer depth used when a caller doesn't specify one.

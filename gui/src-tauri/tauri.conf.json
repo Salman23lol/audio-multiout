@@ -11,21 +11,28 @@
     "windows": [
       {
         "title": "Audio MultiOut",
-        "width": 780,
-        "height": 820,
-        "minWidth": 520,
-        "minHeight": 460,
+        "width": 1520,
+        "height": 950,
+        "minWidth": 1040,
+        "minHeight": 680,
         "resizable": true,
-        "visible": false
+        "visible": false,
+        "decorations": false,
+        "transparent": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["msi", "nsis"],
-    "icon": ["icons/icon.ico"]
+    "icon": [
+      "icons/multiout-32.png",
+      "icons/multiout-128.png",
+      "icons/multiout-256.png",
+      "icons/icon.ico"
+    ]
   }
 }

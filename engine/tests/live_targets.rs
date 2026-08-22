@@ -38,6 +38,7 @@ fn targets_can_be_added_and_removed_while_running() {
     };
 
     let engine = Engine::start(EngineConfig {
+        eq: Default::default(),
         source,
         targets: vec![(index_of(&first), 1.0)],
         latency_ms: 80,
@@ -97,6 +98,7 @@ fn removing_every_target_leaves_the_engine_alive() {
     };
 
     let engine = Engine::start(EngineConfig {
+        eq: Default::default(),
         source,
         targets: vec![(index_of(&first), 1.0), (index_of(&second), 1.0)],
         latency_ms: 80,
@@ -126,6 +128,7 @@ fn a_bad_target_does_not_stop_the_good_ones() {
 
     // One valid index and one nonsense index: the run should still come up.
     let engine = Engine::start(EngineConfig {
+        eq: Default::default(),
         source,
         targets: vec![(index_of(&first), 1.0), (9999, 1.0)],
         latency_ms: 80,

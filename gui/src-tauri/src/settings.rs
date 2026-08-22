@@ -22,6 +22,9 @@ pub struct Settings {
     pub auto_mirror: bool,
     /// Launch straight to the tray, without showing the window.
     pub start_hidden: bool,
+    /// Equalisation applied to everything captured.
+    #[serde(default)]
+    pub eq: multiout_engine::EqSettings,
 }
 
 impl Default for Settings {
@@ -33,6 +36,7 @@ impl Default for Settings {
             start_with_windows: false,
             auto_mirror: false,
             start_hidden: false,
+            eq: multiout_engine::EqSettings::default(),
         }
     }
 }

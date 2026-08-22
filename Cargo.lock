@@ -113,10 +113,12 @@ dependencies = [
  "anyhow",
  "multiout-autostart",
  "multiout-engine",
+ "multiout-keys",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -1970,6 +1972,16 @@ dependencies = [
  "anyhow",
  "cpal",
  "ringbuf",
+ "serde",
+]
+
+[[package]]
+name = "multiout-keys"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]

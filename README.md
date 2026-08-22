@@ -1,161 +1,156 @@
-# audio-multiout
+# Audio MultiOut
 
-Play Windows audio through several output devices at the same time — e.g. five
-headphones all hearing the same thing. Windows only lets one device be the
-default; this mirrors that device's audio to as many others as you like.
-
-Two front ends over one shared engine:
+Windows plays to one output device at a time, and remaps nothing. This does
+both: it mirrors one device's audio to as many outputs as you like, processes
+it on the way through, and remaps your keyboard.
 
 | | |
 | --- | --- |
 | **GUI** | `target/release/audio-multiout-gui.exe` — Tauri desktop app |
-| **CLI** | `target/release/audio-multiout.exe` — same thing in a terminal |
+| **CLI** | `target/release/audio-multiout.exe` — audio mirroring in a terminal |
 
-No driver, no installer, nothing registered with the system — just run it.
+No driver, no installer, nothing registered with the system.
 
-## The GUI
+## Audio
 
-Pick a source, tick the headphones that should hear it, press **Start**.
+Pick a source, tick the outputs that should hear it, press Start. Devices can
+be ticked and unticked **while audio is playing** — one joins or leaves without
+interrupting any of the others.
 
-**You can tick and untick devices while audio is playing.** A device joins or
-leaves on its own without interrupting any of the others — no restart, no gap
-for everyone else. The live meters follow along.
+Each output row carries its own live level meter, so ticking a device and
+confirming it makes sound is one glance rather than two screens.
 
-The **Live** panel shows one bar per device. They should all move together; one
-stuck at *silent* while the others show signal is the one to investigate.
+### The one rule worth knowing
 
-### Running in the background
+**The source device keeps playing to its own speakers or headphones.** The
+outputs list *adds* destinations; it cannot take audio away from the device
+Windows is already feeding. If you can still hear the original, that is why.
 
-Closing the window does not stop the audio — it hides to the notification area
-and keeps playing. The tray icon's tooltip says what is happening; right-click
-it for **Open**, **Stop mirroring** and **Quit**. Only Quit actually ends it.
+To silence it, point Windows (or just that app) at a device nobody listens to,
+and let this app feed the ones you do:
 
-### Starting automatically
+```
+Windows default ─→ a device with nothing plugged into it
+                      └╌ captured here ╌→ [EQ] ─┬─→ headphones
+                                                └─→ speakers
+```
 
-Three independent switches under **Startup**:
+Everything you hear is then a mirrored output sharing one delay, so the devices
+stay in sync with each other — and unticking one genuinely silences it.
+
+### Equaliser and effects
+
+Ten ISO bands with a preamp, plus five voicing effects:
 
 | | |
 | --- | --- |
-| **Start with Windows** | registers the app to launch when you sign in |
-| **Resume mirroring on launch** | reconnects the saved devices as soon as it starts |
-| **Start hidden in the tray** | launches without opening the window |
+| **Bass Boost** | low shelf at 100 Hz |
+| **Clarity** | high shelf at 3.5 kHz |
+| **Surround Sound** | mid/side widening |
+| **Dynamic Boost** | compressor with make-up gain |
+| **Ambience** | short Schroeder reverb |
 
-Tick all three and the machine boots straight into every headphone working,
-with no window and nothing to click.
+Filters are IIR, so the EQ, compressor and widener add **no latency at all**;
+only ambience has a tail, by definition. A flat chain is bypassed entirely and
+is verified sample-for-sample identical, so it costs nothing when off.
 
-Your source, targets and buffer are saved whenever you start or change them,
-and devices are remembered **by name** — unplugging a headset and plugging it
-back into a different port does not confuse it. If a remembered device is
-missing at launch it is skipped and the rest still start.
+This is the part of FxSound that matters, without the driver — see
+[Limits](#limits).
 
-"Start with Windows" is a `Run` registry value under `HKCU`, so it needs no
-elevation and shows up in Task Manager's Startup tab like any other entry. Turn
-it off there and the app notices: the tick reflects what Windows actually has,
-not what was last saved.
+### Buffer
 
-## The CLI
+Lower is tighter sync between devices, higher is safer against dropouts.
+Default 80 ms. If the Health strip starts reporting rebuffers, raise it.
 
-```
-audio-multiout --list                     see your devices
-audio-multiout                            interactive picker
-audio-multiout -s 3 -t 0,1,2,4            capture device 3, mirror to the rest
-audio-multiout -s fxsound -t usb,realtek  same thing, by name
-```
+## Keyboard
 
-| flag | meaning |
-| --- | --- |
-| `-s, --source <d>` | device to capture from (normally your default output) |
-| `-t, --targets <list>` | comma-separated devices to mirror to |
-| `-g, --gain <f>` | volume for all targets, `1.0` = unchanged |
-| `--latency <ms>` | buffer depth, 10–2000, default 80 |
-| `-l, --list` | list devices and exit |
+Remap keys, globally or per application.
 
-Devices can be given as an index from `--list` **or** as part of the name.
-Prefer names in a saved shortcut: indices shift as soon as a headset is plugged
-in or unplugged. Per-device volume goes after a colon: `-t "usb:0.5,realtek"`.
+- **Remaps** — any key to any other key, with modifiers, to typed text, or to
+  nothing at all.
+- **Layers** — hold a trigger key and the whole board changes. Optionally the
+  trigger still does its old job when *tapped* rather than held.
+- **Double tap** — a second action when a key is tapped twice. The window
+  follows your Windows double-click speed, because that is what your fingers
+  are already trained on.
+- **Profiles** — different mappings depending on the focused executable, with a
+  fallback profile for everything else.
 
-The CLI prints a level meter that redraws in place, and a status line only when
-a counter moves:
+Setting a double-tap action necessarily **delays that key's single tap** until
+the window closes: until then there is no way to know which was meant. Keys
+without one stay instant.
 
-```
-[status] 0 frames dropped, 3 source gaps  Speakers (USB Audio Device): 1 rebuffers
-```
+### Getting out of trouble
 
-- **frames dropped** — a target stalled long enough to overflow its buffer.
-  Should stay at 0. If one device keeps dropping, raise the buffer.
-- **source gaps** — the source went quiet and started again. Normal: WASAPI
-  sends nothing at all while nothing is playing. Not an error.
-- **rebuffers** — a target refilled after a gap. Expect one per gap. No audio is
-  lost; the delay is just re-established.
+A bad mapping can make the keyboard hard to use, so the way out never needs the
+keyboard: the tray menu has **Disable keyboard mapping**, reachable with the
+mouse alone.
 
-## Recommended setup for several headphones
+## Running in the background
 
-The **source** device keeps playing on its own — it is the audio being copied,
-and it plays with normal system latency. The mirrored devices are one buffer
-behind it (~80 ms by default).
+Closing the window hides it to the tray and keeps everything running. The tray
+icon reports what is active; only **Quit** actually stops it.
 
-That gap doesn't matter if each person only hears one headset. But if you want
-all of them in step with each other, don't put anyone on the source:
+Under **Startup**: start with Windows, resume mirroring on launch, and start
+hidden in the tray. Tick all three and the machine boots straight into working
+audio with nothing to click.
 
-1. Set some device nobody listens to as the Windows default output — onboard
-   Realtek with nothing plugged into it works well.
-2. Run with that as the source and every headphone as a target.
-
-Now they all go through the same path and share the same delay.
-
-If you need tighter sync, drop the buffer to 30–40 ms. Lower means more risk of
-dropouts; if rebuffers start appearing, raise it again.
-
-## How it works
-
-Windows exposes *loopback capture*: an output device can be opened for reading,
-handing back exactly what is being mixed to it. That is the source. Each
-captured block is copied into one lock-free ring buffer per target, and each
-target's playback callback drains its own buffer.
-
-Two things drive the design:
-
-**Every device runs on its own clock.** Two devices that both report 48 000 Hz
-drift apart by a few samples per second, so a fixed copy would slowly overflow
-one buffer and starve another. `engine/src/resample.rs` interpolates at a ratio
-continuously nudged by how full the buffer actually is, capped at 0.2% — far
-below an audible pitch shift. It also converts sample rates outright when a
-device won't run at the source rate, and maps channel counts.
-
-**cpal's WASAPI streams are `!Send`.** They must be created, used and dropped on
-one thread. So `engine/src/engine.rs` owns a worker thread holding every stream;
-the `Engine` handle talks to it over channels and reads counters through
-atomics. Adding a target mid-run means building a stream on that thread and
-handing its ring buffer to the capture callback through a channel the callback
-drains without ever blocking — which is why toggling a device doesn't disturb
-the others.
-
-Because each target has its own buffer, one slow or flaky device can only
-glitch itself.
+Devices are remembered **by name**, so unplugging a headset and plugging it
+into another port still matches. A remembered device that is missing at launch
+is skipped, and the rest still start.
 
 ## Layout
 
 ```
-engine/     the audio engine, shared by both front ends
-autostart/  Windows login registration (its own crate so it is testable
-            without linking the whole GUI)
-cli/        terminal front end
-gui/        Tauri app: dist/ is the frontend, src-tauri/ the backend
+engine/     audio: loopback capture, per-device ring buffers, resampling, DSP
+keys/       keyboard: the mapper, and the Win32 hook around it
+autostart/  Windows login registration
+cli/        terminal front end for the audio side
+gui/        Tauri app — dist/ is the frontend, src-tauri/ the backend
 ```
+
+## How it works
+
+**Audio.** Windows can open an output device for *reading* (WASAPI loopback),
+handing back what is being mixed to it. Each captured block is equalised once,
+then copied into one lock-free ring buffer per target; each target's callback
+drains its own.
+
+Two constraints shape it. **Every device runs on its own clock** — two
+endpoints both reporting 48 kHz drift apart by a few samples a second, so a
+fixed copy would overflow one buffer and starve another. `engine/src/resample.rs`
+interpolates at a ratio continuously trimmed by actual buffer fill, capped at
+0.2%, far below an audible pitch shift. And **cpal's WASAPI streams are
+`!Send`**, so a worker thread owns every stream and serves add/remove commands,
+handing new ring buffers to the capture callback through a channel it drains
+without ever blocking.
+
+**Keyboard.** A `WH_KEYBOARD_LL` hook feeds `keys/src/mapper.rs`, which is pure
+— no Win32 call in sight — and therefore fully testable. The subtle requirement
+is symmetry: whatever a press emitted, its release must undo. A layer can drop
+or the foreground app can change while a key is still held, so each press
+records what it sent and the release replays that, rather than re-resolving
+from current state and stranding a key down.
+
+Windows silently removes a low-level hook whose callback runs slow, with no
+error and no way to ask. A watchdog reinstalls it every few seconds so a silent
+removal heals itself.
 
 ## Tests
 
 ```
-cargo test                      # resampler unit tests
-cargo test -- --ignored         # live device tests (needs real hardware)
+cargo test                      # everything
+cargo test -- --ignored         # live tests: real devices, a real hook
 ```
 
-The unit tests cover conversion ratios, drift-correction bounds, channel
-mapping, gain and underrun behaviour, plus login registration being idempotent
-in both directions — turning autostart *off* when it was never *on* must
-succeed, which is where `tauri-plugin-autostart` failed and took every other
-startup preference down with it. The `--ignored` tests open real endpoints and
-exercise adding/removing targets while running.
+Unit tests cover resampler ratios and drift bounds, channel mapping, underrun
+behaviour, every EQ band and effect (measured against sine waves, not
+eyeballed), the mapper's layers, profiles and double-tap timing, and login
+registration being idempotent in both directions.
+
+The `--ignored` tests open real audio endpoints and install a genuine
+system-wide keyboard hook, using F13–F15 — keys no physical keyboard produces
+and no application acts on — so they never type into whatever has focus.
 
 ## Building
 
@@ -165,23 +160,29 @@ cargo build --release
 
 `.cargo/config.toml` points the linker and `dlltool` at the winlibs MinGW-w64
 install, because the `windows-gnu` toolchain on this machine ships neither a
-working linker nor a working `dlltool`. On a machine with the MSVC toolchain, or
-a normal MinGW in `PATH`, delete that file.
+working linker nor a working `dlltool`. On a machine with MSVC, or a normal
+MinGW in `PATH`, delete that file.
 
 Two notes specific to the GNU toolchain: the Tauri crate is built as `rlib`
-only (a `cdylib` overflows the MinGW export table, and the `cdylib`/`staticlib`
-types are only needed for Tauri mobile), and the linker warns about
+only (a `cdylib` overflows the MinGW export table), and the linker warns about
 `.rsrc merge failure: multiple non-default manifests` because both rustc and
-`tauri-build` supply an application manifest. The build succeeds; on MSVC
-neither applies.
+`tauri-build` supply a manifest. The build succeeds; on MSVC neither applies.
+
+The UI ships the **Basic** typeface (SIL Open Font License) as two local
+`.woff2` files rather than linking Google Fonts — this app can start before any
+network is up, and a UI that needs the internet to draw its own text is a bad
+trade.
 
 ## Limits
 
-- Windows only — loopback capture is a WASAPI feature.
-- Bluetooth headsets add their own latency (often 100–200 ms) that varies by
-  device, so several Bluetooth sets will not be tightly in sync with each other.
-- The GUI mirrors at unity gain. Per-device volume is CLI-only for now.
-- Changing the source device requires Stop and Start; targets do not.
-- Startup registration is per-user (`HKCU`), so it applies to your account
-  only, and it points at wherever the .exe currently lives — move the binary
-  and you need to re-tick the box.
+- **Windows only.** Loopback capture and the keyboard hook are both Win32.
+- **No virtual audio device.** FxSound and friends install a signed kernel
+  driver so *every* app plays through them. That needs WHQL signing and an
+  elevated installer, so this captures a real device instead — which is why the
+  source keeps playing to its own output.
+- **One EQ curve, shared by all outputs.** Per-device voicing is the natural
+  next step.
+- **Bluetooth** headsets add their own latency, which varies by device, so
+  several of them will not be tightly in sync.
+- The keyboard hook cannot see input aimed at windows running elevated unless
+  this app is elevated too.

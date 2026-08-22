@@ -57,6 +57,8 @@ fn run() -> Result<()> {
     }
 
     let engine = Engine::start(EngineConfig {
+        // The CLI has no EQ controls; it mirrors the audio untouched.
+        eq: Default::default(),
         source,
         targets: resolved,
         latency_ms: args.latency_ms,

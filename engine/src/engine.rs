@@ -20,11 +20,16 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Producer, Split};
 
 use crate::devices::{self, Entry};
+use crate::dsp::{EqSettings, Equalizer};
 use crate::resample::Player;
 
 /// What to mirror where. Indices refer to [`crate::output_devices`] order.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    /// Applied once to the captured stream, so every output hears the same
+    /// processed audio — the same place FxSound sits in the chain.
+    #[allow(clippy::struct_field_names)]
+    pub eq: EqSettings,
     pub source: usize,
     /// Target device index paired with its gain (1.0 = unchanged).
     pub targets: Vec<(usize, f32)>,
@@ -48,6 +53,8 @@ pub struct TargetInfo {
 pub struct Snapshot {
     pub dropped: u64,
     pub gaps: u64,
+    /// Loudest sample arriving from the source since the previous snapshot.
+    pub source_peak: f32,
     pub targets: Vec<TargetSnapshot>,
 }
 
@@ -77,6 +84,14 @@ struct TargetEntry {
 struct Shared {
     dropped: AtomicU64,
     gaps: AtomicU64,
+    /// A new EQ curve waiting to be picked up by the capture callback.
+    /// `try_lock` there means the audio thread never waits on the UI.
+    pending_eq: Mutex<Option<EqSettings>>,
+    /// Loudest sample seen arriving from the source since the last snapshot,
+    /// as f32 bits. Lets the UI answer "is anything actually being sent to the
+    /// capture device?" — otherwise a silent output is indistinguishable from
+    /// a broken route.
+    source_peak: AtomicU32,
     /// Set if a stream fails after a successful start (device unplugged, etc).
     fault: Mutex<Option<String>>,
     /// Only ever locked by the control side, never by an audio callback.
@@ -251,12 +266,19 @@ impl Engine {
         self.shared.fault.lock().unwrap().clone()
     }
 
+    /// Swap the EQ curve without interrupting playback. Picked up by the
+    /// capture callback on its next block.
+    pub fn set_eq(&self, eq: EqSettings) {
+        *self.shared.pending_eq.lock().unwrap() = Some(eq);
+    }
+
     /// Read the counters. Peak levels are reset by this call, so each snapshot
     /// reports the loudest sample since the previous one.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             dropped: self.shared.dropped.load(Ordering::Relaxed),
             gaps: self.shared.gaps.load(Ordering::Relaxed),
+            source_peak: f32::from_bits(self.shared.source_peak.swap(0, Ordering::Relaxed)),
             targets: self
                 .shared
                 .targets
@@ -324,6 +346,8 @@ impl Worker {
         let shared = Arc::new(Shared {
             dropped: AtomicU64::new(0),
             gaps: AtomicU64::new(0),
+            source_peak: AtomicU32::new(0),
+            pending_eq: Mutex::new(None),
             fault: Mutex::new(None),
             targets: Mutex::new(Vec::new()),
         });
@@ -335,6 +359,7 @@ impl Worker {
             src_cfg.sample_format(),
             cap_rx,
             shared.clone(),
+            cfg.eq.clone(),
         )
         .context("opening loopback capture on the source device")?;
 
@@ -489,15 +514,28 @@ impl Worker {
     }
 }
 
+/// Take a new curve if one is waiting. Never blocks: a missed block just
+/// means the change lands a few milliseconds later.
+fn refresh_eq(eq: &mut Equalizer, shared: &Shared, rate: u32, channels: usize) {
+    if let Ok(mut slot) = shared.pending_eq.try_lock()
+        && let Some(settings) = slot.take()
+    {
+        *eq = Equalizer::new(&settings, rate, channels);
+    }
+}
+
 fn build_capture(
     device: &cpal::Device,
     config: &StreamConfig,
     format: SampleFormat,
     cap_rx: mpsc::Receiver<CaptureCmd>,
     shared: Arc<Shared>,
+    eq_settings: EqSettings,
 ) -> Result<Stream> {
     let mut config = *config;
     config.buffer_size = BufferSize::Default;
+    let eq_rate = config.sample_rate;
+    let eq_channels = config.channels as usize;
 
     // WASAPI marks a loopback stream discontinuous every time the source device
     // goes idle and starts again, which cpal surfaces as `Xrun`. On loopback
@@ -516,12 +554,15 @@ fn build_capture(
         ($t:ty) => {{
             let mut prods: Vec<(u64, ringbuf::HeapProd<f32>)> = Vec::new();
             let mut scratch: Vec<f32> = Vec::new();
+            let mut eq = Equalizer::new(&eq_settings, eq_rate, eq_channels);
             device.build_input_stream::<$t, _, _>(
                 config,
                 move |data: &[$t], _| {
                     drain(&cap_rx, &mut prods);
+                    refresh_eq(&mut eq, &shared, eq_rate, eq_channels);
                     scratch.clear();
                     scratch.extend(data.iter().map(|s| s.to_sample::<f32>()));
+                    eq.process(&mut scratch);
                     fanout(&mut prods, &scratch, &shared);
                 },
                 err,
@@ -533,11 +574,23 @@ fn build_capture(
     let stream = match format {
         SampleFormat::F32 => {
             let mut prods: Vec<(u64, ringbuf::HeapProd<f32>)> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::new();
+            let mut eq = Equalizer::new(&eq_settings, eq_rate, eq_channels);
             device.build_input_stream::<f32, _, _>(
                 config,
                 move |data: &[f32], _| {
                     drain(&cap_rx, &mut prods);
-                    fanout(&mut prods, data, &shared);
+                    refresh_eq(&mut eq, &shared, eq_rate, eq_channels);
+                    if eq.is_bypassed() {
+                        // Flat EQ costs nothing: hand the samples straight on
+                        // without copying them.
+                        fanout(&mut prods, data, &shared);
+                    } else {
+                        scratch.clear();
+                        scratch.extend_from_slice(data);
+                        eq.process(&mut scratch);
+                        fanout(&mut prods, &scratch, &shared);
+                    }
                 },
                 err,
                 None,
@@ -567,6 +620,13 @@ fn drain(rx: &mpsc::Receiver<CaptureCmd>, prods: &mut Vec<(u64, ringbuf::HeapPro
 /// Copy one capture block into every target's ring buffer. A slow or stalled
 /// target only ever loses its own samples; the others are unaffected.
 fn fanout(prods: &mut [(u64, ringbuf::HeapProd<f32>)], data: &[f32], shared: &Shared) {
+    // Measure what arrived before handing it on, so the level reflects the
+    // source even when there are no targets to copy it to.
+    let peak = data.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    shared
+        .source_peak
+        .fetch_max(peak.to_bits(), Ordering::Relaxed);
+
     for (_, prod) in prods.iter_mut() {
         let written = prod.push_slice(data);
         if written < data.len() {

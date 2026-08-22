@@ -8,6 +8,8 @@
 //! Devices are addressed by name, never by list position: indices shift the
 //! moment a headset is plugged in or unplugged.
 
+mod appinfo;
+mod keyboard;
 mod settings;
 
 use std::sync::Mutex;
@@ -55,6 +57,14 @@ struct RunningDto {
 struct StatusDto {
     running: bool,
     source_name: Option<String>,
+    /// Populated whenever routing is live, so the dashboard can describe the
+    /// graph without having been the thing that started it.
+    source_detail: Option<String>,
+    latency_ms: Option<u32>,
+    /// Level arriving from the source, so the UI can show whether anything is
+    /// being sent to the captured device at all.
+    source_peak: f32,
+    source_db: Option<f32>,
     fault: Option<String>,
     dropped: u64,
     gaps: u64,
@@ -65,6 +75,9 @@ struct StatusDto {
 #[derive(Serialize)]
 struct LevelDto {
     name: String,
+    /// "48000 Hz · 2 ch · F32", matching the target's opened format.
+    detail: String,
+    gain: f32,
     /// Loudest sample since the last poll, 0.0..=1.0.
     peak: f32,
     /// Same value in dBFS, or None when silent.
@@ -131,6 +144,7 @@ fn start(
         // Release the old devices before claiming them again.
         *slot = None;
         let engine = Engine::start(EngineConfig {
+            eq: state.settings.lock().unwrap().eq.clone(),
             source: req.source,
             targets: req.targets.iter().map(|t| (t.index, t.gain)).collect(),
             latency_ms: req.latency_ms,
@@ -150,6 +164,15 @@ fn start(
         let _ = settings::save(&app, &s);
     }
 
+    app.state::<appinfo::AppInfo>().record(
+        "audio",
+        format!(
+            "Routing {} to {} output{}",
+            running.source_name,
+            running.targets.len(),
+            if running.targets.len() == 1 { "" } else { "s" }
+        ),
+    );
     refresh_tray(&app);
     Ok(running)
 }
@@ -183,6 +206,8 @@ fn add_target(
             .map_err(|e| format!("{e:#}"))?
     };
     remember_targets(&app, &state);
+    app.state::<appinfo::AppInfo>()
+        .record("audio", format!("{} connected", dto.name));
     refresh_tray(&app);
     Ok(dto)
 }
@@ -194,12 +219,26 @@ fn remove_target(
     state: tauri::State<'_, AppState>,
     name: String,
 ) -> Result<(), String> {
-    {
-        let slot = state.engine.lock().unwrap();
+    let emptied = {
+        let mut slot = state.engine.lock().unwrap();
         let engine = slot.as_ref().ok_or("not running")?;
         engine.remove_target(&name).map_err(|e| format!("{e:#}"))?;
-    }
+        if engine.targets().is_empty() {
+            // Nothing left to route to, so stop rather than sit there
+            // capturing into the void and reporting "Running".
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    };
     remember_targets(&app, &state);
+    if emptied {
+        app.state::<appinfo::AppInfo>()
+            .record("audio", "Last output removed, routing stopped");
+    }
+    app.state::<appinfo::AppInfo>()
+        .record("audio", format!("{name} disconnected"));
     refresh_tray(&app);
     Ok(())
 }
@@ -221,6 +260,8 @@ fn remember_targets(app: &tauri::AppHandle, state: &tauri::State<'_, AppState>) 
 #[tauri::command]
 fn stop(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
     *state.engine.lock().unwrap() = None;
+    app.state::<appinfo::AppInfo>()
+        .record("audio", "Audio routing stopped");
     refresh_tray(&app);
 }
 
@@ -232,6 +273,10 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
         return StatusDto {
             running: false,
             source_name: None,
+            source_detail: None,
+            latency_ms: None,
+            source_peak: 0.0,
+            source_db: None,
             fault: None,
             dropped: 0,
             gaps: 0,
@@ -240,17 +285,38 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
     };
 
     let snap = engine.snapshot();
+    let targets = engine.targets();
     StatusDto {
         running: true,
         source_name: Some(engine.source_name().to_string()),
+        source_detail: Some(format!(
+            "{} Hz · {} ch",
+            engine.source_rate(),
+            engine.source_channels()
+        )),
+        latency_ms: Some(engine.latency_ms()),
+        source_peak: snap.source_peak,
+        source_db: if snap.source_peak > 0.0 {
+            Some(20.0 * snap.source_peak.log10())
+        } else {
+            None
+        },
         fault: engine.fault(),
         dropped: snap.dropped,
         gaps: snap.gaps,
         levels: snap
             .targets
             .iter()
-            .map(|t| LevelDto {
+            .map(|t| {
+                let info = targets.iter().find(|i| i.name == t.name);
+                LevelDto {
                 name: t.name.clone(),
+                detail: info
+                    .map(|i| {
+                        format!("{} Hz · {} ch · {}", i.sample_rate, i.channels, i.sample_format)
+                    })
+                    .unwrap_or_default(),
+                gain: info.map(|i| i.gain).unwrap_or(1.0),
                 peak: t.peak,
                 db: if t.peak > 0.0 {
                     Some(20.0 * t.peak.log10())
@@ -259,9 +325,29 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
                 },
                 underruns: t.underruns,
                 rate_converted: t.rate_converted,
+                }
             })
             .collect(),
     }
+}
+
+/// Update the EQ. Applied to a running engine immediately, so sliders move
+/// the sound as you drag them.
+#[tauri::command]
+fn set_eq(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    eq: multiout_engine::EqSettings,
+) -> Result<(), String> {
+    {
+        let slot = state.engine.lock().unwrap();
+        if let Some(engine) = slot.as_ref() {
+            engine.set_eq(eq.clone());
+        }
+    }
+    let mut s = state.settings.lock().unwrap();
+    s.eq = eq;
+    settings::save(&app, &s)
 }
 
 #[tauri::command]
@@ -309,6 +395,7 @@ fn hide_window(app: tauri::AppHandle) {
 #[tauri::command]
 fn quit(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
     *state.engine.lock().unwrap() = None;
+    keyboard::shutdown(&app.state::<keyboard::KeyboardState>());
     app.exit(0);
 }
 
@@ -320,23 +407,29 @@ fn show_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Shown in the tray tooltip and the startup registration.
+const APP_NAME: &str = "Audio MultiOut";
+
 /// Keep the tray tooltip describing what is actually happening, so the app is
 /// legible while its window is hidden.
 fn refresh_tray(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let text = {
+    let audio = {
         let slot = state.engine.lock().unwrap();
-        match slot.as_ref() {
-            Some(e) => {
-                let n = e.targets().len();
-                format!(
-                    "Audio MultiOut — mirroring to {n} device{}",
-                    if n == 1 { "" } else { "s" }
-                )
-            }
-            None => "Audio MultiOut — idle".to_string(),
-        }
+        slot.as_ref().map(|e| e.targets().len())
     };
+    let keys_on = keyboard::is_running(&app.state::<keyboard::KeyboardState>());
+
+    let mut parts = Vec::new();
+    match audio {
+        Some(n) => parts.push(format!(
+            "audio to {n} device{}",
+            if n == 1 { "" } else { "s" }
+        )),
+        None => parts.push("audio off".to_string()),
+    }
+    parts.push(if keys_on { "keys on" } else { "keys off" }.to_string());
+    let text = format!("{APP_NAME} — {}", parts.join(", "));
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(&text));
     }
@@ -369,6 +462,7 @@ fn auto_start(app: &tauri::AppHandle, s: &Settings) {
     }
 
     match Engine::start(EngineConfig {
+        eq: s.eq.clone(),
         source,
         targets,
         latency_ms: s.latency_ms,
@@ -385,6 +479,8 @@ fn auto_start(app: &tauri::AppHandle, s: &Settings) {
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .manage(keyboard::KeyboardState::default())
+        .manage(appinfo::AppInfo::default())
         .invoke_handler(tauri::generate_handler![
             list_devices,
             start,
@@ -394,8 +490,18 @@ pub fn run() {
             remove_target,
             get_settings,
             set_settings,
+            set_eq,
             hide_window,
-            quit
+            quit,
+            keyboard::keys_config,
+            keyboard::keys_save,
+            keyboard::keys_status,
+            keyboard::keys_available,
+            appinfo::app_stats,
+            appinfo::activity_log,
+            appinfo::win_minimize,
+            appinfo::win_toggle_maximize,
+            appinfo::win_hide
         ])
         .on_window_event(|window, event| {
             // Closing the window must not stop the audio; hide to tray instead.
@@ -421,6 +527,36 @@ pub fn run() {
             if saved.auto_mirror {
                 auto_start(&handle, &saved);
             }
+
+            // The keyboard mapper is independent of the audio module: it
+            // starts whenever its own config says it is enabled.
+            let keys_cfg = keyboard::load(&handle);
+            let keys_state = app.state::<keyboard::KeyboardState>();
+            keyboard::log(
+                &handle,
+                &format!(
+                    "startup: enabled={} profiles={}",
+                    keys_cfg.enabled,
+                    keys_cfg.profiles.len()
+                ),
+            );
+            let info = app.state::<appinfo::AppInfo>();
+            info.record("app", "Application started");
+            if keys_cfg.enabled {
+                info.record(
+                    "keys",
+                    format!("Keyboard mapper enabled ({} profiles)", keys_cfg.profiles.len()),
+                );
+            }
+            match keyboard::apply(&keys_state, &keys_cfg) {
+                Ok(()) => keyboard::log(
+                    &handle,
+                    &format!("hook installed = {}", keyboard::is_running(&keys_state)),
+                ),
+                Err(e) => keyboard::log(&handle, &format!("hook FAILED: {e}")),
+            }
+            keyboard::set_initial(&keys_state, keys_cfg);
+
             refresh_tray(&handle);
             Ok(())
         })
@@ -431,8 +567,16 @@ pub fn run() {
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
     let stop_item = MenuItem::with_id(app, "stop", "Stop mirroring", true, None::<&str>)?;
+    // The way out of a bad key mapping must not need the keyboard.
+    let keys_off = MenuItem::with_id(
+        app,
+        "keys_off",
+        "Disable keyboard mapping",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &stop_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open, &stop_item, &keys_off, &quit_item])?;
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
@@ -446,8 +590,17 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 *app.state::<AppState>().engine.lock().unwrap() = None;
                 refresh_tray(app);
             }
+            "keys_off" => {
+                let state = app.state::<keyboard::KeyboardState>();
+                keyboard::disable(app, &state);
+                refresh_tray(app);
+            }
             "quit" => {
                 *app.state::<AppState>().engine.lock().unwrap() = None;
+                // Drop the hook explicitly; otherwise exit() can take the
+                // process down with the keyboard still hooked.
+                let keys = app.state::<keyboard::KeyboardState>();
+                keyboard::shutdown(&keys);
                 app.exit(0);
             }
             _ => {}
