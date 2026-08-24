@@ -18,8 +18,27 @@ const S = {
   keyNames: [],
   // Per-application routing, read only while its page is open.
   appSessions: [],
+  // Outputs as Windows sees them, and whether a virtual cable is in play.
+  vin: null,
+  vinLoading: false,
+  // The real output Windows used before the cable took over, so the chain can
+  // be handed back to exactly where it came from.
+  vinPrevious: null,
+  // Which step of the driver install is running, for the progress line.
+  cableStage: null,
   // UI-only
   view: "dashboard",
+  // Install state read from the machine by setup_status, never assumed.
+  setup: null,
+  setupBusy: null,
+  setupLoading: false,
+  setupTried: false,
+  // Which walkthrough step is showing, or null when it is closed.
+  onboard: null,
+  // What the uninstall screen has ticked, and what a run of it reported.
+  removePick: { startup: true, shortcuts: true, config: false },
+  removeConfirm: false,
+  removeResults: null,
   profileIndex: 0,
   selectedKey: "F5",
   selectedDevices: new Set(),
@@ -30,6 +49,12 @@ const S = {
 };
 
 let saveTimer = null;
+/// True from the moment the equaliser is touched until its save lands, so the
+/// poll knows not to overwrite a value that has not been written yet.
+let eqDirty = false;
+/// Set once the buffer has been changed by hand: the saved value stays stale
+/// until routing starts and writes it, and must not be adopted before then.
+let latencyTouched = false;
 let pollTimer = null;
 let meterTimer = null;
 let watchdogTimer = null;
@@ -170,6 +195,109 @@ function btn(cls, label, onClick, iconName, iconSize = 15) {
   return b;
 }
 
+/* ---------------------------------------------------------------- stepper --
+ *
+ * Numbers are changed by pressing, not by dragging.
+ *
+ * A slider is a poor control for a value you want to *set*: it has no visible
+ * step, it needs a steady hand, and on a trackpad landing on a particular
+ * number is genuinely hard. Arrows move by a fixed amount, holding one repeats,
+ * and the value is spelled out in the middle where it can be read at a glance.
+ */
+
+/// True while an arrow is held down, so the one-second poll does not replace
+/// the DOM out from under a finger.
+let stepperHeld = false;
+
+function stepper(cfg) {
+  const {
+    min,
+    max,
+    step,
+    format = (v) => String(v),
+    onChange,
+    disabled = false,
+    vertical = false,
+    title,
+  } = cfg;
+
+  // Rounding to the step keeps halves honest: repeated 0.5s on a float
+  // otherwise drift into 4.499999999 and print as the wrong number.
+  const snap = (v) => {
+    const n = Math.round((v - min) / step) * step + min;
+    return Number(Math.min(max, Math.max(min, n)).toFixed(4));
+  };
+
+  let current = snap(cfg.value);
+
+  const box = h("div", `stepper${vertical ? " vert" : ""}${disabled ? " off" : ""}`);
+  if (title) box.title = title;
+  const read = h("div", "stepper-value", format(current));
+  const less = h("button", "stepper-btn");
+  const more = h("button", "stepper-btn");
+  less.append(icon(vertical ? "caretDown" : "caretLeft", 12));
+  more.append(icon(vertical ? "caretUp" : "caretRight", 12));
+
+  const paint = () => {
+    read.textContent = format(current);
+    less.disabled = disabled || current <= min;
+    more.disabled = disabled || current >= max;
+  };
+
+  const nudge = (delta) => {
+    const next = snap(current + delta);
+    if (next === current) return false;
+    current = next;
+    paint();
+    onChange(current);
+    return true;
+  };
+
+  // Press, then hold to keep going. The repeat stops on pointer-up anywhere,
+  // not just on the button — and gives up if a re-render has replaced the row
+  // it belongs to, so a detached node can never keep counting.
+  const hold = (button, delta) => {
+    let delay = null;
+    let repeat = null;
+    const stop = () => {
+      clearTimeout(delay);
+      clearInterval(repeat);
+      delay = repeat = null;
+      stepperHeld = false;
+      window.removeEventListener("pointerup", stop);
+    };
+    button.addEventListener("pointerdown", (e) => {
+      if (button.disabled) return;
+      e.preventDefault();
+      nudge(delta);
+      stepperHeld = true;
+      window.addEventListener("pointerup", stop);
+      delay = setTimeout(() => {
+        repeat = setInterval(() => {
+          if (!box.isConnected || !nudge(delta)) stop();
+        }, 70);
+      }, 380);
+    });
+    button.addEventListener("pointerleave", stop);
+    button.addEventListener("pointercancel", stop);
+  };
+  hold(less, -step);
+  hold(more, step);
+
+  // The readout takes the keyboard, so arrow keys work like the buttons do.
+  read.tabIndex = disabled ? -1 : 0;
+  read.addEventListener("keydown", (e) => {
+    const by = { ArrowLeft: -step, ArrowDown: -step, ArrowRight: step, ArrowUp: step }[e.key];
+    if (by === undefined) return;
+    e.preventDefault();
+    nudge(by);
+  });
+
+  paint();
+  box.append(vertical ? more : less, read, vertical ? less : more);
+  return box;
+}
+
 function say(text, ok = false) {
   S.message = text || null;
   S.messageOk = ok;
@@ -199,7 +327,14 @@ async function refresh(force = true) {
   S.audio = audio;
   S.keysStatus = keysStatus;
   S.stats = stats;
+
+  // Adopting the backend's settings wholesale would undo a change made in the
+  // last fraction of a second: the equaliser saves on a short debounce, and a
+  // poll landing in that window used to overwrite the new value with the old
+  // one and then save *that*. Anything still on its way out stays ours.
+  const pendingEq = eqDirty ? S.settings.eq : null;
   S.settings = settings;
+  if (pendingEq) S.settings.eq = pendingEq;
 
   if (force || slowCountdown-- <= 0) {
     slowCountdown = 5;
@@ -211,10 +346,16 @@ async function refresh(force = true) {
     S.devices = devices;
     S.keys = keys;
     S.log = log;
+    // Endpoint enumeration walks every device's property store, so it belongs
+    // here with the rest of the once-in-a-while reads rather than on the
+    // one-second tick.
+    if (S.view === "audio") await refreshVin(true);
   }
 
   if (S.view === "apps") await refreshApps(true);
-  if (settings.latency_ms) S.latency = settings.latency_ms;
+  // The buffer is only written to disk when routing starts, so until then the
+  // saved value is the old one and adopting it would undo what was just set.
+  if (settings.latency_ms && !latencyTouched) S.latency = settings.latency_ms;
   if (settings.theme && document.documentElement.dataset.theme !== settings.theme) {
     applyTheme(settings.theme);
   }
@@ -265,7 +406,8 @@ function stateSignature() {
     a.running, a.source_name, a.latency_ms,
     a.levels.map((l) => [l.name, l.rate_converted, l.muted, l.gain, l.delay_ms]),
     k.running, k.foreground, k.profile, k.layers,
-    S.appSessions,
+    S.appSessions, S.vin, S.cableStage,
+    S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
   ]);
 }
 
@@ -411,6 +553,8 @@ const NAV = [
   { id: "activity", label: "Activity Log", icon: "log" },
   { sep: true },
   { id: "settings", label: "Settings", icon: "gear" },
+  { id: "setup", label: "Setup", icon: "install" },
+  { id: "uninstall", label: "Uninstall", icon: "trash" },
   { id: "about", label: "About", icon: "info" },
 ];
 
@@ -1142,6 +1286,10 @@ function viewAudio() {
   v.append(pageHead("Audio", "Route one device's audio to as many outputs as you like"));
 
   v.append(flowHero());
+  // Ahead of the device lists: on a one-output machine this panel is the only
+  // thing on the page that can change the situation at all, and on any other
+  // it is what puts the app in front of the audio rather than beside it.
+  v.append(vinPanel());
 
   const grid = h("div", "audio-grid");
   grid.append(sourcePanel());
@@ -1303,23 +1451,22 @@ function sourcePanel() {
 
   const sub = h("div", "sub-head");
   sub.append(h("span", null, "Buffer"));
-  sub.append(h("span", "buf-value", `${S.latency} ms`));
+  sub.append(
+    stepper({
+      value: S.latency,
+      min: 20,
+      max: 300,
+      step: 10,
+      format: (v) => `${v} ms`,
+      disabled: running,
+      title: running ? "Stop routing to change the buffer" : "Buffer size",
+      onChange: (v) => {
+        S.latency = v;
+        latencyTouched = true;
+      },
+    }),
+  );
   body.append(sub);
-
-  const range = document.createElement("input");
-  range.type = "range";
-  range.min = "20";
-  range.max = "300";
-  range.step = "10";
-  range.value = String(S.latency);
-  range.className = "buf-range";
-  range.disabled = running;
-  range.addEventListener("input", () => {
-    S.latency = Number(range.value);
-    const out = body.querySelector(".buf-value");
-    if (out) out.textContent = `${S.latency} ms`;
-  });
-  body.append(range);
   body.append(
     h("div", "hint",
       running
@@ -1388,6 +1535,12 @@ function outputCard(d, isSource) {
   nameRow.append(h("span", "out-name", d.name));
   if (isSource) nameRow.append(h("span", "tag", "source"));
   else if (lvl?.rate_converted) nameRow.append(h("span", "tag", "converted"));
+  // A cable is a destination nobody listens to: sending audio there is how you
+  // feed another program, not how you hear anything. Saying so beats leaving
+  // someone to tick it and wonder where the sound went.
+  if (!isSource && S.vin?.cables.includes(d.name)) {
+    nameRow.append(h("span", "tag", "cable"));
+  }
   text.append(nameRow);
   text.append(h("div", "out-sub", lvl?.detail || d.detail));
   top.append(text);
@@ -1425,36 +1578,31 @@ function deviceControls(name, lvl) {
   mute.addEventListener("click", () => setTarget(name, { muted: !lvl.muted }));
   wrap.append(mute);
 
-  const vol = document.createElement("input");
-  vol.type = "range";
-  vol.className = "dev-vol";
-  vol.min = "0";
-  vol.max = "150";
-  vol.step = "5";
-  vol.value = String(lvl.gain_pct);
-  vol.disabled = lvl.muted;
-  vol.title = "Volume";
-  const volNum = h("span", "dev-num", `${lvl.gain_pct}%`);
-  vol.addEventListener("input", () => {
-    volNum.textContent = `${vol.value}%`;
-    setTarget(name, { gain: Number(vol.value) / 100 }, true);
-  });
-  wrap.append(vol, volNum);
+  wrap.append(
+    stepper({
+      value: lvl.gain_pct,
+      min: 0,
+      max: 150,
+      step: 5,
+      format: (v) => `${v}%`,
+      disabled: lvl.muted,
+      title: "Volume",
+      onChange: (v) => setTarget(name, { gain: v / 100 }, true),
+    }),
+  );
 
-  const delay = document.createElement("input");
-  delay.type = "range";
-  delay.className = "dev-delay";
-  delay.min = "0";
-  delay.max = "300";
-  delay.step = "5";
-  delay.value = String(lvl.delay_ms);
-  delay.title = "Hold this device back, to line it up with a slower one";
-  const delayNum = h("span", "dev-num", `${lvl.delay_ms} ms`);
-  delay.addEventListener("input", () => {
-    delayNum.textContent = `${delay.value} ms`;
-    setTarget(name, { delay_ms: Number(delay.value) }, true);
-  });
-  wrap.append(h("span", "dev-sep", "delay"), delay, delayNum);
+  wrap.append(h("span", "dev-sep", "delay"));
+  wrap.append(
+    stepper({
+      value: lvl.delay_ms,
+      min: 0,
+      max: 300,
+      step: 5,
+      format: (v) => `${v} ms`,
+      title: "Hold this device back, to line it up with a slower one",
+      onChange: (v) => setTarget(name, { delay_ms: v }, true),
+    }),
+  );
 
   return wrap;
 }
@@ -1515,6 +1663,7 @@ function eqLabel(hz) {
 /// Send the whole curve. The backend applies it to a running engine straight
 /// away, so dragging a slider is audible immediately.
 function saveEq() {
+  eqDirty = true;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     try {
@@ -1523,6 +1672,7 @@ function saveEq() {
     } catch (e) {
       S.message = String(e);
     }
+    eqDirty = false;
     drawEqCurve();
   }, 120);
 }
@@ -1592,8 +1742,13 @@ function eqPanel() {
 
   const head = h("div", "eq-top");
   const sw = h("button", `switch${eq.enabled ? " on" : ""}`);
+  // `ensureEq()` again inside the handler, not the `eq` above: the poll swaps
+  // `S.settings` for a fresh object every second, and a handler that kept the
+  // old one would write the change somewhere nothing ever saves. That is what
+  // made the effects look dead — the number moved, the audio never did.
   sw.addEventListener("click", () => {
-    eq.enabled = !eq.enabled;
+    const live = ensureEq();
+    live.enabled = !live.enabled;
     saveEq();
     render();
   });
@@ -1608,8 +1763,9 @@ function eqPanel() {
     const active = gains.every((g, i) => Math.abs((eq.gains_db[i] ?? 0) - g) < 0.01);
     presets.append(
       btn(`chip${active ? " active" : ""}`, name, () => {
-        eq.gains_db = [...gains];
-        eq.enabled = true;
+        const live = ensureEq();
+        live.gains_db = [...gains];
+        live.enabled = true;
         saveEq();
         render();
       }),
@@ -1637,25 +1793,28 @@ function eqPanel() {
     const row = h("div", "fx-row");
     const top = h("div", "fx-top");
     top.append(h("span", "fx-name", label));
-    const num = h("span", "fx-num", String(Math.round(eq[key])));
-    top.append(num);
     row.append(top);
 
-    const r = document.createElement("input");
-    r.type = "range";
-    r.className = "fx-slider";
-    r.min = "0";
-    r.max = "10";
-    r.step = "1";
-    r.value = String(eq[key]);
-    r.disabled = !eq.enabled;
-    r.title = why;
-    r.addEventListener("input", () => {
-      eq[key] = Number(r.value);
-      num.textContent = String(eq[key]);
-      saveEq();
-    });
-    row.append(r);
+    // The stepper prints the value itself, so the row needs no readout.
+    row.append(
+      stepper({
+        value: eq[key],
+        min: 0,
+        max: 10,
+        // 5% of the full range, in the engine's 0..10 units.
+        step: 0.5,
+        format: (v) => `${Math.round(v * 10)}%`,
+        disabled: !eq.enabled,
+        title: why,
+        // Resolved at press time, never captured: the poll replaces
+        // `S.settings` wholesale, and a handler holding the old object would
+        // write the change into a copy nothing ever saves.
+        onChange: (v) => {
+          ensureEq()[key] = v;
+          saveEq();
+        },
+      }),
+    );
     fxCol.append(row);
   }
   stack.append(fxCol);
@@ -1663,21 +1822,25 @@ function eqPanel() {
   const sliders = h("div", "eq-bands");
   EQ_BANDS.forEach((hz, i) => {
     const col = h("div", "eq-band");
-    const readout = h("div", "eq-db", `${(eq.gains_db[i] ?? 0) > 0 ? "+" : ""}${(eq.gains_db[i] ?? 0).toFixed(0)}`);
-    const r = document.createElement("input");
-    r.type = "range";
-    r.className = "eq-slider";
-    r.min = String(-EQ_MAX_DB);
-    r.max = String(EQ_MAX_DB);
-    r.step = "1";
-    r.value = String(eq.gains_db[i] ?? 0);
-    r.disabled = !eq.enabled;
-    r.addEventListener("input", () => {
-      eq.gains_db[i] = Number(r.value);
-      readout.textContent = `${eq.gains_db[i] > 0 ? "+" : ""}${eq.gains_db[i]}`;
-      saveEq();
-    });
-    col.append(readout, r, h("div", "eq-hz", eqLabel(hz)));
+    col.append(
+      stepper({
+        value: eq.gains_db[i] ?? 0,
+        min: -EQ_MAX_DB,
+        max: EQ_MAX_DB,
+        step: 1,
+        // Decibels, not percent: this is the one place the unit is the point.
+        format: (v) => `${v > 0 ? "+" : ""}${v}`,
+        disabled: !eq.enabled,
+        vertical: true,
+        title: `${eqLabel(hz)} band`,
+        onChange: (v) => {
+          const live = ensureEq();
+          live.gains_db[i] = v;
+          saveEq();
+        },
+      }),
+      h("div", "eq-hz", eqLabel(hz)),
+    );
     sliders.append(col);
   });
   stack.append(sliders);
@@ -1685,26 +1848,28 @@ function eqPanel() {
 
   const foot = h("div", "eq-foot");
   const pre = h("div", "field");
-  pre.append(h("label", null, `Preamp ${eq.preamp_db > 0 ? "+" : ""}${eq.preamp_db.toFixed(0)} dB`));
-  const pr = document.createElement("input");
-  pr.type = "range";
-  pr.min = String(-EQ_MAX_DB);
-  pr.max = String(EQ_MAX_DB);
-  pr.step = "1";
-  pr.value = String(eq.preamp_db);
-  pr.disabled = !eq.enabled;
-  pr.addEventListener("input", () => {
-    eq.preamp_db = Number(pr.value);
-    const l = pre.querySelector("label");
-    if (l) l.textContent = `Preamp ${eq.preamp_db > 0 ? "+" : ""}${eq.preamp_db} dB`;
-    saveEq();
-  });
-  pre.append(pr);
+  pre.append(h("label", null, "Preamp"));
+  pre.append(
+    stepper({
+      value: eq.preamp_db,
+      min: -EQ_MAX_DB,
+      max: EQ_MAX_DB,
+      step: 1,
+      format: (v) => `${v > 0 ? "+" : ""}${v} dB`,
+      disabled: !eq.enabled,
+      title: "Headroom before the bands, for when boosting clips",
+      onChange: (v) => {
+        ensureEq().preamp_db = v;
+        saveEq();
+      },
+    }),
+  );
   foot.append(pre);
   foot.append(btn("btn sm", "Reset", () => {
-    eq.gains_db = EQ_BANDS.map(() => 0);
-    eq.preamp_db = 0;
-    for (const [key] of EQ_EFFECTS) eq[key] = 0;
+    const live = ensureEq();
+    live.gains_db = EQ_BANDS.map(() => 0);
+    live.preamp_db = 0;
+    for (const [key] of EQ_EFFECTS) live[key] = 0;
     saveEq();
     render();
   }, "restart", 13));
@@ -2395,6 +2560,21 @@ function viewSettings() {
     body.append(row);
   }
   v.append(panel("STARTUP", "power", [], body));
+
+  // --- first run, and everything the app registers with Windows
+  const setup = h("div", "panel-body");
+  setup.append(
+    h("div", null, "The walkthrough that runs on a fresh install."),
+    h("div", "empty", "It picks a source and outputs, and offers the startup and shortcut steps."),
+  );
+  const row = h("div", "act-row");
+  row.append(
+    btn("btn primary", "Run the walkthrough", openOnboarding, "arrowRight"),
+    btn("btn", "Setup page", () => { S.view = "setup"; render(); }, "install"),
+    btn("btn danger", "Uninstall", () => { S.view = "uninstall"; render(); }, "trash"),
+  );
+  setup.append(row);
+  v.append(panel("SETUP", "install", [], setup));
   return v;
 }
 
@@ -2421,6 +2601,612 @@ function viewAbout() {
   return v;
 }
 
+/* ----------------------------------------------------- setup & uninstall
+ *
+ * Nothing here trusts its own bookkeeping: every action asks the backend to
+ * re-read the machine afterwards, so a shortcut deleted in Explorer or a
+ * startup entry switched off in Task Manager shows up as gone.
+ */
+
+async function refreshSetup() {
+  // Guarded because the one-second poll re-renders any screen that asks for
+  // this on sight; without it a failing read would be retried every frame.
+  S.setupLoading = true;
+  try {
+    S.setup = await invoke("setup_status");
+  } catch (e) {
+    S.setup = null;
+    S.message = String(e);
+    S.messageOk = false;
+  }
+  S.setupLoading = false;
+  S.setupTried = true;
+}
+
+async function applyStep(step, enable) {
+  S.setupBusy = step;
+  render();
+  try {
+    S.setup = await invoke("setup_apply", { step, enable });
+    S.message = null;
+  } catch (e) {
+    S.message = String(e);
+    S.messageOk = false;
+    await refreshSetup();
+  }
+  S.setupBusy = null;
+  // Startup registration is also a setting, so the switches elsewhere in the
+  // app must not be left showing the old answer.
+  await refresh();
+  render();
+}
+
+/// Do every step a fresh install wants, skipping the ones already done.
+async function runRecommended() {
+  if (!S.setup) await refreshSetup();
+  const todo = (S.setup?.checks || []).filter(
+    (c) => c.actionable && c.recommended && c.state !== "done",
+  );
+  if (!todo.length) return say("Everything recommended is already set up.", true);
+  for (const c of todo) await applyStep(c.id, true);
+  const left = (S.setup?.checks || []).filter(
+    (c) => c.actionable && c.recommended && c.state !== "done",
+  );
+  say(
+    left.length ? `${left.length} step(s) could not be completed.` : "Setup complete.",
+    !left.length,
+  );
+}
+
+async function reveal(path) {
+  try {
+    await invoke("reveal_path", { path });
+  } catch (e) {
+    say(String(e));
+  }
+}
+
+const STEP_ICON = {
+  config_dir: "folder", autostart: "power", start_menu: "windows",
+  desktop: "monitor", devices: "speaker", keys: "keyboard",
+};
+
+function setupRow(c) {
+  const row = h("div", `setup-row ${c.state}`);
+
+  const mark = h("div", `setup-mark ${c.state}`);
+  mark.append(icon(c.state === "done" ? "check" : c.state === "info" ? "info" : "circle", 13));
+  row.append(mark);
+
+  const lead = h("div", "setup-lead");
+  lead.append(icon(STEP_ICON[c.id] || "wrench", 15));
+  row.append(lead);
+
+  const body = h("div", "setup-body");
+  body.append(h("div", "setup-label", c.label));
+  body.append(h("div", "setup-detail", c.detail));
+  row.append(body);
+
+  const acts = h("div", "setup-acts");
+  // Anything that names a real path gets a way to go and look at it.
+  if (c.state === "done" && ["config_dir", "start_menu", "desktop"].includes(c.id)) {
+    acts.append(btn("btn sm", "Show", () => reveal(c.detail), "folder", 13));
+  }
+  const done = c.state === "done";
+  // The settings folder is created here but only ever deleted from Uninstall,
+  // where the consequence is spelled out and confirmed.
+  if (c.actionable && !(done && c.id === "config_dir")) {
+    const busy = S.setupBusy === c.id;
+    const b = btn(
+      `btn sm${done ? "" : " primary"}`,
+      busy ? "Working…" : done ? "Remove" : "Install",
+      () => applyStep(c.id, !done),
+      busy ? null : done ? "close" : "plus",
+      13,
+    );
+    b.disabled = busy || !!S.setupBusy;
+    acts.append(b);
+  } else if (c.id === "keys") {
+    acts.append(btn("btn sm", "Keyboard", () => { S.view = "keyboard"; render(); }, "arrowRight", 13));
+  }
+  row.append(acts);
+  return row;
+}
+
+function viewSetup() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Setup", "What this app has put on the machine, and what it has not"));
+
+  if (!S.setup) {
+    // Asked for once, not once per poll: a failed read waits for the button.
+    if (!S.setupLoading && !S.setupTried) refreshSetup().then(render);
+    const body = h("div", "panel-body");
+    body.append(h("div", "empty", S.setupTried ? "Could not read the machine." : "Reading the machine…"));
+    if (S.setupTried) body.append(btn("btn", "Try again", () => refreshSetup().then(render), "refresh"));
+    v.append(panel("SETUP", "install", [], body));
+    return v;
+  }
+
+  // --- where the program is, and how it got here
+  const head = h("div", "panel-body");
+  const grid = h("div", "install-grid");
+  const portable = S.setup.install_kind === "portable";
+  for (const [k, val] of [
+    ["Version", `v${S.setup.version}`],
+    ["Install", portable ? "Portable executable" : "Installed program"],
+    ["Program", S.setup.exe],
+    ["Settings", S.setup.config_dir || "—"],
+  ]) {
+    const cell = h("div", "install-cell");
+    cell.append(h("div", "k", k));
+    const value = h("div", "v");
+    value.textContent = val;
+    value.title = val;
+    cell.append(value);
+    grid.append(cell);
+  }
+  head.append(grid);
+  head.append(
+    h(
+      "div",
+      "hint",
+      portable
+        ? "This copy was not installed by Windows: it runs from wherever it sits, and the " +
+          "steps below are the only marks it leaves. Each one can be undone from Uninstall."
+        : "This copy is registered with Windows, so it also appears in Apps & features.",
+    ),
+  );
+
+  const actions = h("div", "act-row");
+  actions.append(
+    btn("btn primary", "Run all recommended steps", runRecommended, "install"),
+    btn("btn", "Re-check", () => refreshSetup().then(render), "refresh"),
+    btn("btn", "Open settings folder", () => reveal(S.setup.config_dir), "folder"),
+    btn("btn", "Walkthrough", () => openOnboarding(), "arrowRight"),
+  );
+  head.append(actions);
+
+  const ready = S.setup.ready;
+  v.append(
+    panel(
+      "INSTALLATION",
+      "install",
+      [
+        el(
+          "span",
+          "count",
+          h("span", `dot ${ready ? "green" : "amber"}`),
+          h("span", null, ready ? "Fully set up" : "Steps remaining"),
+        ),
+      ],
+      head,
+    ),
+  );
+
+  // --- the checklist itself
+  const list = h("div", "panel-body");
+  for (const c of S.setup.checks) list.append(setupRow(c));
+  v.append(panel("STEPS", "check", [], list));
+  return v;
+}
+
+/* ------------------------------------------------------------- uninstall */
+
+const REMOVE_ITEMS = [
+  ["startup", "Windows startup entry", "The registry value that launches the app when you sign in."],
+  ["shortcuts", "Shortcuts", "The Start menu entry and the desktop shortcut, if they exist."],
+  ["config", "Settings, profiles and log", "Devices, EQ, key mappings — everything under the settings folder. This cannot be undone."],
+];
+
+async function runUninstall() {
+  const pick = S.removePick;
+  S.removeConfirm = false;
+  S.removeResults = null;
+  render();
+  try {
+    S.removeResults = await invoke("uninstall", {
+      startup: pick.startup,
+      shortcuts: pick.shortcuts,
+      config: pick.config,
+    });
+    const failed = S.removeResults.filter((r) => !r.ok).length;
+    S.message = failed ? `${failed} step(s) failed.` : "Removed.";
+    S.messageOk = !failed;
+  } catch (e) {
+    S.message = String(e);
+    S.messageOk = false;
+  }
+  await refresh();
+  await refreshSetup();
+  render();
+}
+
+function viewUninstall() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Uninstall", "Take the app back off this machine"));
+
+  // --- what to remove
+  const body = h("div", "panel-body");
+  for (const [key, label, note] of REMOVE_ITEMS) {
+    const row = h("label", `remove-row${S.removePick[key] ? " on" : ""}`);
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = S.removePick[key];
+    box.addEventListener("change", () => {
+      S.removePick[key] = box.checked;
+      // A changed selection invalidates a confirmation given for the old one.
+      S.removeConfirm = false;
+      render();
+    });
+    row.append(box);
+    const text = h("div", "remove-body");
+    text.append(h("div", "remove-label", label));
+    text.append(h("div", "remove-note", note));
+    row.append(text);
+    body.append(row);
+  }
+
+  const picked = REMOVE_ITEMS.filter(([k]) => S.removePick[k]).length;
+  const acts = h("div", "act-row");
+  if (!S.removeConfirm) {
+    const go = btn("btn danger", "Remove selected", () => {
+      S.removeConfirm = true;
+      render();
+    }, "trash");
+    go.disabled = !picked;
+    acts.append(go);
+  } else {
+    // Deleting settings is not recoverable, so the second click is the one
+    // that acts, and it says exactly what it is about to take.
+    acts.append(
+      btn("btn danger", `Yes, remove ${picked} item(s)`, runUninstall, "alert"),
+      btn("btn", "Cancel", () => {
+        S.removeConfirm = false;
+        render();
+      }, "close"),
+    );
+  }
+  body.append(acts);
+
+  if (S.removeResults) {
+    const list = h("div", "result-list");
+    for (const r of S.removeResults) {
+      const row = h("div", `result-row${r.ok ? "" : " bad"}`);
+      row.append(icon(r.ok ? "check" : "alert", 13));
+      row.append(h("span", "k", r.step));
+      row.append(h("span", "v", r.detail));
+      list.append(row);
+    }
+    body.append(list);
+  }
+  v.append(panel("WHAT TO REMOVE", "trash", [], body));
+
+  // --- the program file itself
+  const prog = h("div", "panel-body");
+  // Whether Windows owns the removal is a fact about the machine, so this page
+  // waits for the same read the Setup page uses rather than guessing.
+  if (!S.setup) {
+    if (!S.setupLoading && !S.setupTried) refreshSetup().then(render);
+    prog.append(h("div", "empty", S.setupTried ? "Could not read the machine." : "Reading the machine…"));
+    if (S.setupTried) prog.append(btn("btn", "Try again", () => refreshSetup().then(render), "refresh"));
+    v.append(panel("PROGRAM FILES", "folder", [], prog));
+    return v;
+  }
+  const entry = S.setup.uninstaller;
+  if (entry) {
+    prog.append(
+      h("div", null, `Windows lists this app as "${entry.display_name}".`),
+      h(
+        "div",
+        "hint",
+        "Its own uninstaller removes the program files. The app has to close for that, " +
+          "so it will quit as soon as the uninstaller starts.",
+      ),
+    );
+    const row = h("div", "act-row");
+    row.append(
+      btn("btn danger", "Run the Windows uninstaller", async () => {
+        try {
+          await invoke("run_windows_uninstaller");
+        } catch (e) {
+          say(String(e));
+        }
+      }, "windows"),
+    );
+    prog.append(row);
+  } else {
+    prog.append(
+      h("div", null, "This copy is a portable executable, so there is nothing for Windows to uninstall."),
+      h(
+        "div",
+        "hint",
+        "Once the items above are removed, quit the app and delete the file itself. " +
+          "A running program cannot delete its own executable, which is why this screen " +
+          "will not do it for you.",
+      ),
+    );
+    const row = h("div", "act-row");
+    if (S.setup.exe) {
+      row.append(btn("btn", "Show the program file", () => reveal(S.setup.exe), "folder"));
+    }
+    row.append(btn("btn danger", "Quit the app", () => invoke("quit"), "power"));
+    prog.append(row);
+  }
+  v.append(panel("PROGRAM FILES", "folder", [], prog));
+  return v;
+}
+
+/* ------------------------------------------------------------ onboarding
+ *
+ * Shown once, over the top of the app, the first time it starts with no saved
+ * settings. It drives the same controls the normal pages use rather than a
+ * parallel set, so finishing it leaves the app in a state the rest of the UI
+ * already understands.
+ */
+
+const ONBOARD = [
+  { id: "welcome", title: "Welcome", sub: "What this app does" },
+  { id: "audio", title: "Pick your audio", sub: "One source, as many outputs as you like" },
+  { id: "keyboard", title: "Keyboard mapper", sub: "Optional, and off until you say otherwise" },
+  { id: "system", title: "Make it convenient", sub: "Startup and shortcuts" },
+  { id: "finish", title: "Ready", sub: "Here is what will happen" },
+];
+
+function openOnboarding() {
+  S.onboard = 0;
+  S.message = null;
+  refreshSetup().then(render);
+  render();
+}
+
+async function finishOnboarding(startNow) {
+  try {
+    S.settings = await invoke("set_onboarded", { done: true });
+  } catch (e) {
+    // Not being able to record it is no reason to trap someone in the wizard;
+    // it will simply appear again next launch.
+    S.message = String(e);
+    S.messageOk = false;
+  }
+  S.onboard = null;
+  if (startNow) await startAudio();
+  S.view = "dashboard";
+  await refresh();
+  render();
+}
+
+function obWelcome() {
+  const c = h("div", "ob-copy");
+  c.append(
+    h("p", null,
+      "Windows plays to one output device at a time. This app captures one device and " +
+      "mirrors it to as many others as you tick — speakers and a headset together, or " +
+      "every room at once."),
+    h("p", null,
+      "It also remaps your keyboard, with layers and per-app profiles. The two halves are " +
+      "independent: use one, the other, or both."),
+  );
+  const note = h("div", "ob-note");
+  note.append(icon("info", 15));
+  note.append(
+    h("span", null,
+      "The one rule worth knowing: the source device keeps playing to its own speakers. " +
+      "Ticking outputs adds destinations — it cannot take audio away from the device " +
+      "Windows is already feeding."),
+  );
+  c.append(note);
+  return c;
+}
+
+function obAudio() {
+  const c = h("div", "ob-copy");
+  const f = h("div", "field");
+  f.append(h("label", null, "Capture from"));
+  f.append(
+    dropdown(
+      S.devices.map((d) => ({
+        value: d.name,
+        label: d.is_default ? `${d.name}  (default)` : d.name,
+        detail: d.detail,
+      })),
+      currentSourceName(),
+      (v) => {
+        S.sourceName = v;
+        S.selectedDevices.delete(v);
+        render();
+      },
+      { wide: true },
+    ),
+  );
+  c.append(f);
+
+  const src = currentSourceName();
+  const others = S.devices.filter((d) => d.name !== src);
+  c.append(h("div", "ob-sub", `Send it to${others.length ? "" : " — no other output devices found"}`));
+
+  const list = h("div", "ob-list");
+  for (const d of others) {
+    const on = S.selectedDevices.has(d.name);
+    const row = h("label", `device${on ? " checked" : ""}`);
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = on;
+    box.addEventListener("change", () => toggleTarget(d.name, box.checked));
+    row.append(box);
+    const b = h("div", "body");
+    b.append(h("div", "name", d.name));
+    b.append(h("div", "sub", d.detail));
+    row.append(b);
+    if (d.is_default) row.append(h("span", "tag", "default"));
+    list.append(row);
+  }
+  if (others.length) c.append(list);
+  c.append(h("div", "hint", "Nothing starts yet — you can change all of this later on the Audio page."));
+  return c;
+}
+
+function obKeyboard() {
+  const c = h("div", "ob-copy");
+  const row = h("div", "row-wrap");
+  const sw = h("button", `switch${S.keys.enabled ? " on" : ""}`);
+  sw.addEventListener("click", async () => {
+    S.keys.enabled = !S.keys.enabled;
+    clearTimeout(saveTimer);
+    await saveKeys();
+    await refresh();
+    render();
+  });
+  row.append(sw);
+  const t = h("div");
+  t.append(h("div", null, "Enable keyboard mapping"));
+  t.append(h("div", "empty", `${countMappings()} mapping(s) in ${S.keys.profiles.length} profile(s) to start from.`));
+  row.append(t);
+  c.append(row);
+  c.append(
+    h("div", "hint",
+      "A low-level hook watches key presses and rewrites them. If a mapping ever gets in " +
+      "your way, the tray menu turns it off without needing the keyboard."),
+  );
+  return c;
+}
+
+/// One switch row in the walkthrough: a live toggle with its own note.
+function obToggle(label, note, on, onClick, disabled = false) {
+  const row = h("div", "row-wrap");
+  row.style.padding = "6px 0";
+  const sw = h("button", `switch${on ? " on" : ""}`);
+  sw.disabled = disabled;
+  sw.addEventListener("click", onClick);
+  row.append(sw);
+  const t = h("div");
+  t.append(h("div", null, label));
+  t.append(h("div", "empty", note));
+  row.append(t);
+  return row;
+}
+
+function obSystem() {
+  const c = h("div", "ob-copy");
+  if (!S.setup) {
+    c.append(h("div", "empty", "Reading the machine…"));
+    return c;
+  }
+  for (const check of S.setup.checks.filter((k) => k.actionable && k.id !== "config_dir")) {
+    const on = check.state === "done";
+    c.append(obToggle(check.label, check.detail, on, () => applyStep(check.id, !on), !!S.setupBusy));
+  }
+  c.append(
+    obToggle(
+      "Start hidden in the tray",
+      "Launch without opening this window. Closing the window never stops the audio.",
+      S.settings.start_hidden,
+      () => saveSettings("start_hidden", !S.settings.start_hidden),
+    ),
+  );
+  c.append(
+    obToggle(
+      "Resume mirroring on launch",
+      "Reconnect the outputs you picked as soon as the app starts.",
+      S.settings.auto_mirror,
+      () => saveSettings("auto_mirror", !S.settings.auto_mirror),
+    ),
+  );
+  return c;
+}
+
+function obFinish() {
+  const c = h("div", "ob-copy");
+  const src = currentSourceName();
+  const outs = [...S.selectedDevices].filter((n) => n !== src);
+  const spec = h("div", "spec-table");
+  for (const [k, val] of [
+    ["Source", src || "none picked"],
+    ["Outputs", outs.length ? outs.join(", ") : "none picked yet"],
+    ["Keyboard mapper", S.keys.enabled ? "on" : "off"],
+    ["Start with Windows", S.settings.start_with_windows ? "yes" : "no"],
+    ["Resume on launch", S.settings.auto_mirror ? "yes" : "no"],
+  ]) {
+    const r = h("div", "spec-row");
+    r.append(h("span", "k", k), h("span", "v", val));
+    spec.append(r);
+  }
+  c.append(spec);
+  c.append(
+    h("div", "hint",
+      "You can re-run this walkthrough at any time from Settings, and the Setup page " +
+      "shows everything the app has put on the machine."),
+  );
+  return c;
+}
+
+const OB_BODY = {
+  welcome: obWelcome,
+  audio: obAudio,
+  keyboard: obKeyboard,
+  system: obSystem,
+  finish: obFinish,
+};
+
+function renderOverlay() {
+  const root = document.getElementById("overlay");
+  root.innerHTML = "";
+  root.classList.toggle("on", S.onboard !== null);
+  if (S.onboard === null) return;
+
+  const step = ONBOARD[S.onboard];
+  const card = h("div", "ob-card");
+
+  const head = h("div", "ob-head");
+  const mark = h("div", "ob-mark");
+  mark.append(icon("wave", 20));
+  head.append(mark);
+  const titles = h("div");
+  titles.append(h("div", "ob-title", step.title));
+  titles.append(h("div", "ob-sub-title", step.sub));
+  head.append(titles);
+  head.append(h("div", "grow"));
+  head.append(h("div", "ob-count", `${S.onboard + 1} of ${ONBOARD.length}`));
+  card.append(head);
+
+  const dots = h("div", "ob-steps");
+  ONBOARD.forEach((s, i) => {
+    const d = h("span", `ob-dot${i === S.onboard ? " active" : i < S.onboard ? " done" : ""}`);
+    d.title = s.title;
+    dots.append(d);
+  });
+  card.append(dots);
+
+  card.append(el("div", "ob-body", OB_BODY[step.id]()));
+
+  const foot = h("div", "ob-foot");
+  if (S.onboard > 0) {
+    foot.append(btn("btn", "Back", () => {
+      S.onboard -= 1;
+      render();
+    }, "arrowLeft"));
+  }
+  foot.append(h("div", "grow"));
+  foot.append(btn("btn", "Skip setup", () => finishOnboarding(false)));
+  if (S.onboard < ONBOARD.length - 1) {
+    foot.append(btn("btn primary", "Continue", () => {
+      S.onboard += 1;
+      if (ONBOARD[S.onboard].id === "system" && !S.setup) refreshSetup().then(render);
+      render();
+    }, "arrowRight"));
+  } else {
+    const src = currentSourceName();
+    const outs = [...S.selectedDevices].filter((n) => n !== src);
+    foot.append(btn("btn", "Finish", () => finishOnboarding(false), "check"));
+    const go = btn("btn primary", "Finish & start mirroring", () => finishOnboarding(true), "power");
+    go.disabled = !outs.length;
+    foot.append(go);
+  }
+  card.append(foot);
+
+  root.append(card);
+  paintIcons(root);
+}
+
 /* --------------------------------------------------------------- actions */
 
 async function startAudio() {
@@ -2428,16 +3214,19 @@ async function startAudio() {
     S.devices.find((d) => d.is_default)?.name;
   const source = S.devices.find((d) => d.name === srcName);
   if (!source) return say("No source device selected.");
+  // By name: the backend resolves against its own fresh enumeration, because
+  // a position taken here can mean a different device by the time it lands.
   const targets = [...S.selectedDevices]
-    .map((n) => S.devices.find((d) => d.name === n))
-    .filter((d) => d && d.index !== source.index)
-    .map((d) => ({ index: d.index, gain: 1.0 }));
+    .filter((n) => n !== source.name)
+    .map((n) => ({ name: n, gain: 1.0 }));
   if (!targets.length) return say("Tick at least one output device first.");
 
   try {
     S.routing = await invoke("start", {
-      req: { source: source.index, targets, latency_ms: S.latency },
+      req: { source: source.name, targets, latency_ms: S.latency },
     });
+    // Starting writes the buffer to disk, so the saved value is ours again.
+    latencyTouched = false;
     await refresh();
     say(`Mirroring to ${S.routing.targets.length} device(s).`, true);
   } catch (e) {
@@ -2604,6 +3393,344 @@ async function refreshApps(force) {
   S.appSessions = await invoke("app_sessions").catch(() => []);
 }
 
+/* ----------------------------------------------------------- virtual input --
+ *
+ * The app can only sit between an app and the speakers if something plays into
+ * it. Loopback capture taps an output; it cannot become one. On a machine with
+ * a single output — most laptops — that leaves the mirror with nothing to add,
+ * and this panel is what says so and offers the way round it: a virtual cable
+ * as the default output, captured here, processed, and pushed to the speakers.
+ */
+
+async function refreshVin(force) {
+  if (!force && S.view !== "audio") return;
+  S.vin = await invoke("virtual_input").catch(() => null);
+}
+
+/// What the backend is doing right now, while it installs the driver.
+const CABLE_STAGE = {
+  downloading: "Downloading the driver…",
+  extracting: "Unpacking…",
+  installing: "Installing — answer the Windows prompt…",
+  waiting: "Waiting for Windows to publish the device…",
+  removing: "Removing the driver…",
+  done: "Done.",
+};
+
+/// Fetch and install the cable, then set the whole chain up in one go.
+///
+/// One button and one Windows prompt: nobody should have to go and find a
+/// driver on a website to make an equaliser work.
+async function installCable() {
+  S.cableStage = "downloading";
+  S.busy.add("vin");
+  render();
+  try {
+    const name = await invoke("install_cable");
+    await refreshVin(true);
+    S.cableStage = null;
+    S.busy.delete("vin");
+    // It exists; there is no reason to make them press a second button.
+    await routeThroughCable(name);
+    return;
+  } catch (e) {
+    say(String(e));
+  }
+  S.cableStage = null;
+  S.busy.delete("vin");
+  await refreshVin(true);
+  render();
+}
+
+/// Take the driver back off, for someone who tried it and wants it gone.
+async function removeCable() {
+  S.cableStage = "removing";
+  S.busy.add("vin");
+  render();
+  try {
+    if (S.audio.running) await stopAudio();
+    await invoke("uninstall_cable");
+    say("The virtual cable has been removed.", true);
+  } catch (e) {
+    say(String(e));
+  }
+  S.cableStage = null;
+  S.busy.delete("vin");
+  await refreshVin(true);
+  await refresh();
+  render();
+}
+
+/// Which real devices the chain should feed.
+///
+/// Not "all of them": taking over the default output must not turn every
+/// speaker in the house on. The device you were already listening to is the
+/// one you meant, so that is the default — and anything ticked by hand wins
+/// over it, because that is a decision already made.
+function cableTargets(vin) {
+  const physical = vin?.physical || [];
+  const only = (list) => list.filter((n) => physical.includes(n));
+
+  const ticked = only([...S.selectedDevices]);
+  if (ticked.length) return ticked;
+
+  // What Windows was feeding before the cable took over.
+  const current = only(vin?.default_output ? [vin.default_output] : []);
+  if (current.length) return current;
+
+  // Restarting with the cable already default: the remembered pair is the
+  // best evidence of what this was set up to do.
+  const remembered = only(S.vinPrevious ? [S.vinPrevious] : []);
+  if (remembered.length) return remembered;
+  const saved = only(S.settings.targets || []);
+  if (saved.length) return saved;
+
+  return physical.slice(0, 1);
+}
+
+/// Point Windows at the cable, then run the chain into the real outputs.
+async function routeThroughCable(cable) {
+  S.busy.add("vin");
+  render();
+  try {
+    // Worked out before the switch: afterwards the default *is* the cable.
+    const outs = cableTargets(S.vin);
+    // The device to hand back to when the chain is taken down again.
+    const back = S.vin?.default_output;
+    if (back && !S.vin.cables.includes(back)) S.vinPrevious = back;
+
+    await invoke("set_default_output", { name: cable });
+    // Switching the default output reshuffles Windows' device list, so read it
+    // again before starting: the page's copy is one moment out of date.
+    S.devices = await invoke("list_devices").catch(() => S.devices);
+    // Capture the cable, play out to hardware. Cables are excluded from the
+    // physical list, so this can never send the cable back into itself.
+    S.sourceName = cable;
+    S.selectedDevices = new Set(outs);
+    await startAudio();
+    await refreshVin(true);
+    if (S.audio.running) say("Everything now plays through this app.", true);
+  } catch (e) {
+    say(String(e));
+  }
+  S.busy.delete("vin");
+  await refresh();
+  render();
+}
+
+/// Put Windows back the way it was: speakers as the default, chain stopped.
+async function restoreDirectOutput(device) {
+  S.busy.add("vin");
+  render();
+  try {
+    await stopAudio();
+    await invoke("set_default_output", { name: device });
+    S.sourceName = device;
+    await refreshVin(true);
+    say(`Windows plays straight to ${device} again.`, true);
+  } catch (e) {
+    say(String(e));
+  }
+  S.busy.delete("vin");
+  await refresh();
+  render();
+}
+
+/// The chain, drawn as text so it reads the same everywhere it appears.
+function vinChain(cable, outs) {
+  const line = h("div", "vin-chain");
+  const step = (label, kind) => {
+    const box = h("span", `vin-step ${kind || ""}`);
+    box.textContent = label;
+    return box;
+  };
+  line.append(step("every app", "soft"));
+  line.append(icon("arrowRight", 13));
+  line.append(step(cable, "cable"));
+  line.append(icon("arrowRight", 13));
+  line.append(step("equaliser", "fx"));
+  line.append(icon("arrowRight", 13));
+  line.append(step(outs.length ? outs.join(" + ") : "no output", "out"));
+  return line;
+}
+
+function vinPanel() {
+  const body = h("div", "panel-body");
+  const vin = S.vin;
+
+  if (!vin) {
+    // The slow half of the poll keeps this current, but the first visit to the
+    // page happens before that comes round: ask once, on sight.
+    if (!S.vinLoading) {
+      S.vinLoading = true;
+      refreshVin(true).then(() => {
+        S.vinLoading = false;
+        render();
+      });
+    }
+    body.append(h("div", "empty", "Reading the machine…"));
+    return panel("VIRTUAL INPUT", "import", [], body);
+  }
+
+  const cable = vin.cables[0];
+  const outs = vin.physical;
+  // What the chain would actually feed — one device, unless more were ticked.
+  const chainOuts = cableTargets(vin);
+  const single = outs.length <= 1;
+  const busy = S.busy.has("vin");
+  const capturingCable = S.audio.running && vin.cable_is_default &&
+    vin.cables.includes(S.audio.source_name);
+
+  // --- state 3: the chain is up
+  if (vin.cable_is_default && cable) {
+    body.append(vinChain(cable, S.audio.running ? S.audio.levels.map((l) => l.name) : chainOuts));
+    body.append(
+      h(
+        "div",
+        "hint",
+        capturingCable
+          ? "Windows sends everything to the cable, this app reads it, and what you hear is " +
+            "the processed copy. Unticking an output below genuinely silences it."
+          : "Windows is sending everything to the cable, but nothing is reading it — so there " +
+            "is no sound at all until the chain starts.",
+      ),
+    );
+    // With the cable as the default output, this app is the only thing between
+    // Windows and the speakers. If it is not running, nothing is — so say so
+    // once, with the switch that fixes it, rather than leaving someone to
+    // discover it in silence after a reboot.
+    if (capturingCable && !S.settings.auto_mirror) {
+      const warn = h("div", "ob-note");
+      warn.append(icon("alert", 15));
+      const text = h("span", null);
+      text.append(
+        h("span", null,
+          "Sound now depends on this app running. Turn on Resume mirroring on launch so it " +
+          "comes back by itself after a restart. "),
+      );
+      const fix = btn("btn sm", "Turn it on", () => saveSettings("auto_mirror", true), "power", 13);
+      text.append(fix);
+      warn.append(text);
+      body.append(warn);
+    }
+
+    const row = h("div", "act-row");
+    if (!capturingCable) {
+      const go = btn("btn primary", busy ? "Working…" : "Start the chain",
+        () => routeThroughCable(cable), "power");
+      go.disabled = busy || !outs.length;
+      row.append(go);
+    }
+    // Hand back to the device Windows had before the cable took over, not to
+    // whichever output happens to be first in the list.
+    const home = S.vinPrevious && outs.includes(S.vinPrevious) ? S.vinPrevious : chainOuts[0];
+    const back = btn("btn", busy ? "Working…" : `Restore direct output`,
+      () => restoreDirectOutput(home), "restart");
+    back.disabled = busy || !outs.length;
+    row.append(back);
+    row.append(btn("btn", "Re-check", () => refreshVin(true).then(render), "refresh"));
+    body.append(row);
+    return panel(
+      "VIRTUAL INPUT",
+      "import",
+      [el("span", "count", h("span", `dot ${capturingCable ? "green" : "amber"}`),
+        h("span", null, capturingCable ? "Chain live" : "Cable idle"))],
+      body,
+    );
+  }
+
+  // --- state 2: a cable is installed, but Windows is not using it
+  if (cable) {
+    body.append(
+      h("div", null, `${cable} is installed and can act as the input.`),
+      h(
+        "div",
+        "hint",
+        `Switching to it makes every program play into this app instead of straight at the ` +
+          `hardware — which is what puts the equaliser in the path. It will then feed ` +
+          `${chainOuts.length ? chainOuts.join(" and ") : "your output"}, and one click puts it ` +
+          `back. Tick more outputs below to send it to several at once.`,
+      ),
+    );
+    body.append(vinChain(cable, chainOuts));
+    const row = h("div", "act-row");
+    if (vin.can_set_default) {
+      const go = btn("btn primary", busy ? "Working…" : "Send all audio through this app",
+        () => routeThroughCable(cable), "import");
+      go.disabled = busy || !outs.length;
+      row.append(go);
+    } else {
+      body.append(
+        h("div", "hint",
+          "This Windows build will not let the app change the default output, so that part " +
+          "has to be done by hand."),
+      );
+    }
+    row.append(btn("btn", "Windows sound settings", () => invoke("open_output_settings"), "gear"));
+    row.append(btn("btn", "Re-check", () => refreshVin(true).then(render), "refresh"));
+    const drop = btn("btn danger", busy ? "Working…" : "Remove the cable", removeCable, "trash");
+    drop.disabled = busy;
+    row.append(drop);
+    body.append(row);
+    if (busy) {
+      body.append(
+        el("div", "vin-progress",
+          h("span", "spin"),
+          h("span", null, CABLE_STAGE[S.cableStage] || "Working…")),
+      );
+    }
+    return panel("VIRTUAL INPUT", "import",
+      [el("span", "count", h("span", "dot grey"), h("span", null, "Cable idle"))], body);
+  }
+
+  // --- state 1: no cable at all. On a one-output machine this is the whole story.
+  if (single) {
+    const note = h("div", "ob-note");
+    note.append(icon("alert", 15));
+    note.append(
+      h("span", null,
+        `This machine has one output — ${outs[0] || "none detected"} — and nothing else to ` +
+        `mirror to. Loopback capture taps an output, so on its own it cannot take sound out ` +
+        `of the speakers and put it back through the equaliser first.`),
+    );
+    body.append(note);
+  }
+  body.append(
+    h("div", null, "Set up the input device"),
+    h(
+      "div",
+      "hint",
+      "Windows only lets a driver create an audio device, so the app installs one: a cable " +
+        "that looks like an output to Windows and like an input here. Programs play into it, " +
+        "this app reads it, and the equaliser finally has somewhere to sit. One click, one " +
+        "Windows prompt — the driver is VB-Audio's, free for personal use, and the Uninstall " +
+        "page takes it away again.",
+    ),
+  );
+  body.append(vinChain("virtual cable", outs));
+
+  if (busy) {
+    // A download, an elevated installer and a wait for Windows: say which.
+    body.append(
+      el("div", "vin-progress",
+        h("span", "spin"),
+        h("span", null, CABLE_STAGE[S.cableStage] || "Working…")),
+    );
+  }
+
+  const row = h("div", "act-row");
+  const go = btn("btn primary", busy ? "Installing…" : "Install the virtual cable",
+    installCable, "install");
+  go.disabled = busy;
+  row.append(go);
+  row.append(btn("btn", "Download page", () => invoke("open_cable_download"), "cloud"));
+  row.append(btn("btn", "Re-check", () => refreshVin(true).then(render), "refresh"));
+  body.append(row);
+  return panel("VIRTUAL INPUT", "import",
+    [el("span", "count", h("span", "dot grey"), h("span", null, single ? "One output only" : "Not installed"))],
+    body);
+}
+
 /* ---------------------------------------------------------------- render */
 
 const VIEWS = {
@@ -2625,6 +3752,8 @@ const VIEWS = {
   profiles: viewProfiles,
   activity: viewActivity,
   settings: viewSettings,
+  setup: viewSetup,
+  uninstall: viewUninstall,
   about: viewAbout,
 };
 
@@ -2643,6 +3772,7 @@ function render() {
   view.append((VIEWS[S.view] || viewDashboard)());
   paintIcons(view);
   fitBoards();
+  renderOverlay();
   if (S.view === "audio") drawEqCurve();
 
   // chrome that reflects state
@@ -2722,7 +3852,7 @@ function startTicking() {
     // A re-render replaces the DOM, which would close an open menu or steal
     // focus mid-edit. Wait until the user is done.
     const tag = document.activeElement?.tagName;
-    if (ddOpen || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (ddOpen || stepperHeld || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
     await refresh(false);
     // Numbers that tick over are written straight into their elements. A full
     // redraw only happens when something else actually changed.
@@ -2783,11 +3913,26 @@ async function boot() {
   wireChrome();
   S.keyNames = await invoke("keys_available").catch(() => []);
   await refresh();
+
+  // A settings file that has never recorded an answer means a first run — the
+  // flag is absent from older files too, so an existing user sees it once.
+  if (!S.settings.onboarded) {
+    S.onboard = 0;
+    refreshSetup().then(render);
+  }
   render();
   startTicking();
 
   const ev = window.__TAURI__ && window.__TAURI__.event;
-  if (ev) await ev.listen("window-visible", (e) => setWindowVisible(!!e.payload));
+  if (ev) {
+    await ev.listen("window-visible", (e) => setWindowVisible(!!e.payload));
+    // Installing the driver is minutes of work in the backend; this is how it
+    // says which minute it is on.
+    await ev.listen("cable-stage", (e) => {
+      S.cableStage = e.payload;
+      render();
+    });
+  }
 }
 
 boot();

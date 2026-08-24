@@ -13,6 +13,9 @@ mod appinfo;
 mod apps;
 mod keyboard;
 mod settings;
+mod setup;
+#[cfg(windows)]
+mod vcable;
 
 use std::sync::Mutex;
 
@@ -91,16 +94,23 @@ struct LevelDto {
     rate_converted: bool,
 }
 
+/// Devices are named here, never numbered.
+///
+/// The page enumerates once and the engine enumerates again a moment later,
+/// and in between a device can appear, vanish or — as happens when the default
+/// output is switched — simply change places in the list. A position sent
+/// across that gap silently means a different device on arrival, which is how
+/// "start the chain" ended up capturing the wrong endpoint. Names survive it.
 #[derive(Deserialize)]
 struct StartRequest {
-    source: usize,
+    source: String,
     targets: Vec<TargetRequest>,
     latency_ms: u32,
 }
 
 #[derive(Deserialize)]
 struct TargetRequest {
-    index: usize,
+    name: String,
     gain: f32,
 }
 
@@ -144,14 +154,36 @@ fn start(
 ) -> Result<RunningDto, String> {
     let entries = devices::output_devices().map_err(|e| format!("{e:#}"))?;
 
+    // Positions are resolved here, against the list the engine is about to use
+    // — not against whatever the page was looking at when the button was hit.
+    let find = |name: &str| {
+        entries
+            .iter()
+            .position(|e| e.name == name)
+            .ok_or_else(|| format!("{name} is not available right now"))
+    };
+    let source = find(&req.source)?;
+    let mut targets = Vec::new();
+    for t in &req.targets {
+        let index = find(&t.name)?;
+        // The source cannot also be a destination: it would be captured and
+        // played back into itself.
+        if index != source {
+            targets.push((index, t.gain));
+        }
+    }
+    if targets.is_empty() {
+        return Err("none of the chosen outputs are available".into());
+    }
+
     let running = {
         let mut slot = state.engine.lock().unwrap();
         // Release the old devices before claiming them again.
         *slot = None;
         let engine = Engine::start(EngineConfig {
             eq: state.settings.lock().unwrap().eq.clone(),
-            source: req.source,
-            targets: req.targets.iter().map(|t| (t.index, t.gain)).collect(),
+            source,
+            targets,
             latency_ms: req.latency_ms,
         })
         .map_err(|e| format!("{e:#}"))?;
@@ -163,7 +195,7 @@ fn start(
     // Remember this setup by name, so it can be resumed at the next login.
     {
         let mut s = state.settings.lock().unwrap();
-        s.source = entries.get(req.source).map(|e| e.name.clone());
+        s.source = Some(running.source_name.clone());
         s.targets = running.targets.iter().map(|t| t.name.clone()).collect();
         s.latency_ms = req.latency_ms;
         let _ = settings::save(&app, &s);
@@ -472,6 +504,70 @@ fn open_sound_settings() -> Result<(), String> {
     apps::open_windows_sound_settings()
 }
 
+/* ------------------------------------------------------- virtual input --- */
+
+/// What the machine's outputs look like, and whether a cable is in play.
+#[tauri::command]
+#[cfg(windows)]
+fn virtual_input() -> Result<vcable::VirtualInput, String> {
+    vcable::status()
+}
+
+/// Point Windows at one output, so everything plays into it.
+#[tauri::command]
+#[cfg(windows)]
+fn set_default_output(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    let applied = vcable::set_default_output(&name)?;
+    app.state::<appinfo::AppInfo>()
+        .record("audio", format!("Windows output switched to {applied}"));
+    Ok(applied)
+}
+
+/// Where to get a virtual cable, for a machine that has none.
+#[tauri::command]
+#[cfg(windows)]
+fn open_cable_download() -> Result<(), String> {
+    vcable::open_download_page()
+}
+
+/// Fetch and install the virtual cable, so nobody has to go and find it.
+///
+/// Async, and the work itself is handed to a blocking thread: this downloads a
+/// driver, waits on an elevated installer and then waits again for Windows to
+/// publish the device, which is minutes of not returning. Doing that on the
+/// main thread would freeze the window it is reporting progress to.
+#[tauri::command]
+#[cfg(windows)]
+async fn install_cable(app: tauri::AppHandle) -> Result<String, String> {
+    let handle = app.clone();
+    let name = tauri::async_runtime::spawn_blocking(move || vcable::install(&handle))
+        .await
+        .map_err(|e| format!("the installer task did not finish: {e}"))??;
+    app.state::<appinfo::AppInfo>()
+        .record("audio", format!("Virtual cable installed: {name}"));
+    Ok(name)
+}
+
+/// Remove the cable again, with the same installer that put it there.
+#[tauri::command]
+#[cfg(windows)]
+async fn uninstall_cable(app: tauri::AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || vcable::uninstall(&handle))
+        .await
+        .map_err(|e| format!("the uninstaller task did not finish: {e}"))??;
+    app.state::<appinfo::AppInfo>()
+        .record("audio", "Virtual cable removed");
+    Ok(())
+}
+
+/// Windows' own output picker — the fallback whenever we cannot do it.
+#[tauri::command]
+#[cfg(windows)]
+fn open_output_settings() -> Result<(), String> {
+    vcable::open_sound_settings()
+}
+
 #[tauri::command]
 fn get_settings(state: tauri::State<'_, AppState>) -> Settings {
     let mut s = state.settings.lock().unwrap().clone();
@@ -502,6 +598,24 @@ fn set_settings(
     s.auto_mirror = auto_mirror;
     s.start_hidden = start_hidden;
     settings::save(&app, &s)?;
+    Ok(s.clone())
+}
+
+/// Record that the first-run walkthrough is finished — or that it should be
+/// shown again, which is how "Run the walkthrough" on the Settings page works.
+#[tauri::command]
+fn set_onboarded(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    done: bool,
+) -> Result<Settings, String> {
+    let mut s = state.settings.lock().unwrap();
+    s.onboarded = done;
+    settings::save(&app, &s)?;
+    if done {
+        app.state::<appinfo::AppInfo>()
+            .record("app", "First-run setup completed");
+    }
     Ok(s.clone())
 }
 
@@ -615,6 +729,12 @@ pub fn run() {
             remove_target,
             get_settings,
             set_settings,
+            set_onboarded,
+            setup::setup_status,
+            setup::setup_apply,
+            setup::reveal_path,
+            setup::uninstall,
+            setup::run_windows_uninstaller,
             set_eq,
             eq_response,
             set_theme,
@@ -631,7 +751,13 @@ pub fn run() {
             appinfo::win_hide,
             appinfo::win_visible,
             app_sessions,
-            open_sound_settings
+            open_sound_settings,
+            virtual_input,
+            set_default_output,
+            install_cable,
+            uninstall_cable,
+            open_cable_download,
+            open_output_settings
         ])
         .on_window_event(|window, event| {
             match event {

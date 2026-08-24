@@ -30,6 +30,11 @@ pub struct Settings {
     /// Equalisation applied to everything captured.
     #[serde(default)]
     pub eq: multiout_engine::EqSettings,
+    /// Whether the first-run walkthrough has been finished or skipped. Absent
+    /// from an older settings file, which is exactly right: an existing user
+    /// gets the walkthrough once, then never again.
+    #[serde(default)]
+    pub onboarded: bool,
     /// Per-device volume, mute and delay, keyed by device name. Kept separate
     /// from `targets` so older config files still load unchanged.
     #[serde(default)]
@@ -67,6 +72,7 @@ impl Default for Settings {
             start_hidden: false,
             theme: default_theme(),
             eq: multiout_engine::EqSettings::default(),
+            onboarded: false,
             target_settings: BTreeMap::new(),
         }
     }

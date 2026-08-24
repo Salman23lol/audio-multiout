@@ -38,6 +38,33 @@ Windows default ─→ a device with nothing plugged into it
 Everything you hear is then a mirrored output sharing one delay, so the devices
 stay in sync with each other — and unticking one genuinely silences it.
 
+### Virtual input, for machines with one output
+
+That trick needs a device nobody listens to. A laptop with a single pair of
+speakers has none, and on it mirroring has nothing to add: the only output is
+both the source and the only destination, so there is nowhere for the equaliser
+to sit.
+
+The missing piece is an *input* — something applications play into. Windows
+only lets a **driver** create one, which is why no user-mode app can conjure it
+up. So the Audio page installs one: press **Install the virtual cable** and the
+app downloads VB-Audio's driver, runs it elevated, waits for Windows to publish
+the device, makes it the default output and starts the chain. One button, one
+Windows prompt.
+
+```
+every app ─→ CABLE Input (default output) ─╌ captured here ╌→ [EQ] ─→ speakers
+```
+
+With that in place the caveat above disappears: nothing reaches the speakers
+except what this app sends there, so the equaliser applies to everything and
+unticking an output really does silence it.
+
+The driver is VB-Audio's, not ours — free for personal use, fetched from their
+site when asked for, and removed again by **Remove the cable** on the same
+panel. Any cable already installed is detected and used instead: VB-CABLE,
+VoiceMeeter and Virtual Audio Cable are all recognised.
+
 ### Equaliser and effects
 
 Ten ISO bands with a preamp, plus five voicing effects:
@@ -139,6 +166,38 @@ the interface stops entirely — with a slow watchdog that asks the backend
 directly, so a missed event can never leave it frozen. Idle in the tray costs
 about 4% of one core, most of it the audio engine doing real work.
 
+## Setting up, and taking it off again
+
+The first launch opens a five-step **walkthrough**: what the app does, pick a
+source and its outputs, switch the keyboard mapper on or off, decide about
+startup and shortcuts, then finish — optionally starting the mirroring there
+and then. Skipping it is one click, and Settings can run it again later.
+
+**Setup** lists everything the app can put on this machine and what is actually
+there right now, each row read from the machine rather than remembered:
+
+| | |
+| --- | --- |
+| Settings folder | `%APPDATA%\com.audiomultiout.app` |
+| Start with Windows | one `Run` value under HKCU |
+| Start menu entry | a `.lnk` in the per-user Programs folder |
+| Desktop shortcut | the same, on the desktop |
+
+The audio device count and the keyboard hook appear as read-only rows, so a
+machine with no outputs or a hook that failed to install says so here rather
+than looking merely idle. **Run all recommended steps** does the missing ones;
+each row can also be installed or removed on its own.
+
+**Uninstall** is the exact inverse: tick the startup entry, the shortcuts, the
+settings and profiles — or all three — and remove them, with a second click to
+confirm because deleting the settings cannot be undone. Every part reports
+separately, so a shortcut that is locked open does not stop the rest.
+
+The program file itself is left alone. A running executable cannot delete
+itself on Windows, so a portable copy tells you to quit and delete it; a copy
+that came from the MSI or NSIS bundle is detected in the uninstall registry and
+offers to hand over to the real uninstaller, quitting so it can do its work.
+
 ## Layout
 
 ```
@@ -208,18 +267,26 @@ only (a `cdylib` overflows the MinGW export table), and the linker warns about
 `.rsrc merge failure: multiple non-default manifests` because both rustc and
 `tauri-build` supply a manifest. The build succeeds; on MSVC neither applies.
 
-The UI ships the **Basic** typeface (SIL Open Font License) as two local
+The UI ships **Space Grotesk** (SIL Open Font License) as two local variable
 `.woff2` files rather than linking Google Fonts — this app can start before any
 network is up, and a UI that needs the internet to draw its own text is a bad
-trade.
+trade. Being variable files, every weight from 300 to 700 is one the designer
+drew, rather than something the renderer thickens by hand.
 
 ## Limits
 
 - **Windows only.** Loopback capture and the keyboard hook are both Win32.
-- **No virtual audio device.** FxSound and friends install a signed kernel
-  driver so *every* app plays through them. That needs WHQL signing and an
-  elevated installer, so this captures a real device instead — which is why the
-  source keeps playing to its own output.
+- **No virtual audio device of its own.** FxSound and friends ship a signed
+  kernel driver so *every* app plays through them. That needs WHQL signing, a
+  certificate and an elevated installer, none of which this build has — so it
+  installs [VB-Audio's](https://vb-audio.com/Cable/) on request instead, and
+  otherwise captures a real device, which is why the source keeps playing to
+  its own output. Bundling that driver rather than fetching it, or shipping one
+  of our own, is the difference between this and a product.
+- **Per-process capture would need Windows 11.** Capturing one application
+  before the mixer — a middle-man with no driver at all — is
+  `AUDIOCLIENT_ACTIVATION_PARAMS`, and Microsoft document it as build 20348 or
+  later. On Windows 10 there is no such route.
 - **One EQ curve, shared by all outputs.** Per-device voicing is the natural
   next step.
 - **Bluetooth** headsets add their own latency, which varies by device, so

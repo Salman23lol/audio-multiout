@@ -2,29 +2,30 @@
    Dark control-room palette: near-black chrome, panels a step lighter, and one
    accent hue per subsystem so a glance tells you which is which. */
 
-/* "Basic" (Google Fonts), self-hosted rather than linked.
-   This app sits in the background and may launch before any network is up, so
-   fetching its own typeface from a CDN would mean a flash of fallback text — or
-   none at all offline. The two subsets are the same files Google serves.
+/* "Space Grotesk" (Google Fonts, SIL Open Font License), self-hosted rather
+   than linked. This app sits in the background and may launch before any
+   network is up, so fetching its own typeface from a CDN would mean a flash of
+   fallback text — or none at all offline. The two subsets are the same files
+   Google serves.
 
-   Note: the family ships a single 400 weight. Heavier text in this UI is
-   therefore synthesised by the renderer; see the weight notes further down. */
+   These are the variable files, so 300 through 700 are real weights cut by the
+   designer rather than something the renderer thickens by hand. */
 @font-face {
-  font-family: "Basic";
+  font-family: "Space Grotesk";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 300 700;
   font-display: swap;
-  src: url("fonts/basic-latin.woff2") format("woff2");
+  src: url("fonts/space-grotesk-latin.woff2") format("woff2");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
     U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
     U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
-  font-family: "Basic";
+  font-family: "Space Grotesk";
   font-style: normal;
-  font-weight: 400;
+  font-weight: 300 700;
   font-display: swap;
-  src: url("fonts/basic-latin-ext.woff2") format("woff2");
+  src: url("fonts/space-grotesk-latin-ext.woff2") format("woff2");
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
     U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
     U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
@@ -75,8 +76,8 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
 body {
   background: var(--bg);
   color: var(--text);
-  font: 13px/1.5 "Basic", "Segoe UI", system-ui, -apple-system, sans-serif;
-  /* Basic is a light, geometric face; smoothing keeps it crisp at UI sizes. */
+  font: 13px/1.5 "Space Grotesk", "Segoe UI", system-ui, -apple-system, sans-serif;
+  /* A geometric face with tall figures; smoothing keeps it crisp at UI sizes. */
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   -webkit-user-select: none;
@@ -881,7 +882,6 @@ input[type="range"] { accent-color: var(--blue); }
 
 /* The sub-head is uppercased; the unit must not be, or "80 ms" reads "80 MS". */
 .buf-value { color: var(--text); font-variant-numeric: tabular-nums; text-transform: none; }
-.buf-range { width: 100%; margin-top: 4px; }
 
 .transport { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 16px; }
 .transport .btn { flex: 1; justify-content: center; min-width: 104px; }
@@ -1055,18 +1055,11 @@ input[type="range"] { accent-color: var(--blue); }
 .eq-bands.off { opacity: 0.4; }
 
 .eq-band { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; min-width: 0; }
-.eq-db { font-size: 10.5px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .eq-hz { font-size: 10px; color: var(--text-faint); }
 
-/* Vertical sliders read as a curve, the way a graphic EQ should. */
-.eq-slider {
-  -webkit-appearance: slider-vertical;
-  writing-mode: vertical-lr;
-  direction: rtl;
-  width: 20px;
-  height: 116px;
-  accent-color: var(--blue);
-}
+/* Each band is a column of its own: raise, read, lower. The curve above the
+   bands is what shows the shape — these are for setting exact numbers. */
+.eq-band .stepper.vert { width: 100%; }
 
 .eq-foot { display: flex; align-items: flex-end; gap: 16px; margin-top: 14px; }
 .eq-foot .field { flex: 1; max-width: 320px; }
@@ -1091,8 +1084,6 @@ input[type="range"] { accent-color: var(--blue); }
 .fx-row { display: flex; flex-direction: column; gap: 5px; }
 .fx-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .fx-name { font-size: 11.5px; color: var(--text-dim); }
-.fx-num { font-size: 11px; color: var(--blue-bright); font-variant-numeric: tabular-nums; }
-.fx-slider { width: 100%; accent-color: var(--blue); }
 
 @media (max-width: 1180px) {
   .eq-stack { flex-direction: column; }
@@ -1121,8 +1112,6 @@ input[type="range"] { accent-color: var(--blue); }
 .dev-mute:hover { color: var(--text); border-color: #2a394f; }
 .dev-mute.on { color: #fca5a5; border-color: #4a2222; background: #1d1113; }
 
-.dev-vol { flex: 1.3; min-width: 60px; accent-color: var(--blue); }
-.dev-delay { flex: 1; min-width: 50px; accent-color: var(--amber); }
 .dev-num {
   flex: none;
   width: 46px;
@@ -1581,3 +1570,343 @@ input[type="range"] { accent-color: var(--blue); }
   white-space: nowrap;
   user-select: text;
 }
+
+/* ========================================================= setup screens */
+
+/* Every colour here is mixed from the theme's own tokens, so these pages
+   follow Daylight into the light and Synthwave into the neon. */
+
+.install-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.install-cell { background: var(--panel); padding: 11px 13px; min-width: 0; }
+.install-cell .k {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 4px;
+}
+/* Paths are long and must not push the panel wide; they elide instead. */
+.install-cell .v {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.setup-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.setup-row:last-child { margin-bottom: 0; }
+.setup-row.done {
+  border-color: color-mix(in srgb, var(--green) 32%, var(--panel));
+  background: color-mix(in srgb, var(--green) 10%, var(--panel-2));
+}
+.setup-row.missing {
+  border-color: color-mix(in srgb, var(--amber) 30%, var(--panel));
+  background: color-mix(in srgb, var(--amber) 8%, var(--panel-2));
+}
+
+.setup-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--raised);
+  color: var(--text-faint);
+}
+.setup-mark.done { background: color-mix(in srgb, var(--green) 26%, var(--panel)); color: var(--green-bright); }
+.setup-mark.missing { background: color-mix(in srgb, var(--amber) 26%, var(--panel)); color: var(--amber-bright); }
+.setup-mark.info { background: color-mix(in srgb, var(--blue) 26%, var(--panel)); color: var(--blue-bright); }
+
+.setup-lead { display: flex; color: var(--text-dim); flex: none; }
+.setup-body { flex: 1; min-width: 0; }
+.setup-label { font-size: 12.5px; font-weight: 500; }
+.setup-detail {
+  font-size: 10.5px;
+  color: var(--text-faint);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setup-acts { display: flex; gap: 7px; flex: none; }
+.setup-acts .btn { white-space: nowrap; }
+
+/* Action rows on these pages: buttons keep their own width, unlike the audio
+   transport where three equal buttons fill the panel. */
+.act-row { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 16px; }
+
+/* A disabled action must not look like a live one — "Finish & start mirroring"
+   is off until at least one output is ticked. */
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn:disabled:hover { background: var(--panel-2); border-color: var(--line); }
+.btn.primary:disabled:hover { background: var(--blue); border-color: var(--blue); }
+
+/* The setup panel puts a live dot next to its count, so it lays out inline. */
+.panel-head .count { display: inline-flex; align-items: center; gap: 6px; }
+
+/* ------------------------------------------------------------- uninstall */
+
+.remove-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  cursor: pointer;
+}
+.remove-row.on {
+  border-color: color-mix(in srgb, var(--red) 35%, var(--panel));
+  background: color-mix(in srgb, var(--red) 10%, var(--panel-2));
+}
+.remove-row input { margin-top: 2px; flex: none; }
+.remove-body { min-width: 0; }
+.remove-label { font-size: 12.5px; font-weight: 500; }
+.remove-note { font-size: 10.5px; color: var(--text-faint); margin-top: 2px; line-height: 1.45; }
+
+.result-list { margin-top: 14px; border-top: 1px solid var(--line-soft); padding-top: 10px; }
+.result-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 0;
+  font-size: 11.5px;
+  color: var(--green-bright);
+}
+.result-row.bad { color: var(--red); }
+.result-row .k { min-width: 78px; color: var(--text-dim); }
+.result-row .v { color: var(--text-faint); min-width: 0; }
+
+/* ------------------------------------------------------------ onboarding */
+
+/* Covers the whole window, title bar included: on a first run there is
+   nothing behind it worth reaching yet. */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  backdrop-filter: blur(3px);
+}
+.overlay.on { display: flex; }
+
+.ob-card {
+  width: min(620px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 60px color-mix(in srgb, var(--bg) 70%, transparent);
+  overflow: hidden;
+  animation: view-in var(--dur-slow) var(--ease) both;
+}
+
+.ob-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.ob-head .grow { flex: 1; }
+.ob-mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: color-mix(in srgb, var(--blue) 26%, var(--panel));
+  color: var(--blue-bright);
+}
+.ob-title { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.ob-sub-title { font-size: 11.5px; color: var(--text-dim); margin-top: 2px; }
+.ob-count { font-size: 11px; color: var(--text-faint); flex: none; }
+
+.ob-steps { display: flex; gap: 6px; padding: 12px 18px 0; }
+.ob-dot { height: 3px; flex: 1; border-radius: 2px; background: var(--raised); }
+.ob-dot.done { background: color-mix(in srgb, var(--blue) 45%, var(--panel)); }
+.ob-dot.active { background: var(--blue); }
+
+.ob-body { padding: 16px 18px; overflow-y: auto; min-height: 0; }
+.ob-copy { display: flex; flex-direction: column; gap: 12px; }
+.ob-copy p { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--text-dim); }
+.ob-sub { font-size: 10.5px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.05em; }
+.ob-list { display: flex; flex-direction: column; gap: 7px; max-height: 230px; overflow-y: auto; }
+.ob-list .device { margin-bottom: 0; }
+
+.ob-note {
+  display: flex;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid color-mix(in srgb, var(--blue) 35%, var(--panel));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--blue) 12%, var(--panel));
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+.ob-note svg { flex: none; color: var(--blue-bright); }
+
+.ob-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 13px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--sidebar);
+}
+.ob-foot .grow { flex: 1; }
+
+/* ---------------------------------------------------------- virtual input */
+
+/* The signal path as one line of text: apps → cable → EQ → speakers. */
+.vin-chain {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+.vin-chain svg { color: var(--text-faint); flex: none; }
+.vin-step {
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font-size: 11.5px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vin-step.soft { color: var(--text-dim); }
+.vin-step.cable {
+  border-color: color-mix(in srgb, var(--blue) 40%, var(--panel));
+  background: color-mix(in srgb, var(--blue) 16%, var(--panel));
+  color: var(--blue-bright);
+}
+.vin-step.fx {
+  border-color: color-mix(in srgb, var(--purple) 40%, var(--panel));
+  background: color-mix(in srgb, var(--purple) 16%, var(--panel));
+  color: var(--purple-bright);
+}
+.vin-step.out {
+  border-color: color-mix(in srgb, var(--green) 35%, var(--panel));
+  background: color-mix(in srgb, var(--green) 12%, var(--panel));
+  color: var(--green-bright);
+}
+
+/* Installing the driver takes a minute or two, so the button says where it is. */
+.vin-progress {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.vin-progress .spin {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--blue) 30%, transparent);
+  border-top-color: var(--blue-bright);
+  animation: vin-spin 700ms linear infinite;
+}
+@keyframes vin-spin { to { transform: rotate(360deg); } }
+
+/* =============================================================== stepper */
+
+/* Press to change, hold to keep going. Replaces every slider in the app: a
+   drag cannot be aimed, and these values are ones people want exactly. */
+.stepper {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  overflow: hidden;
+  flex: none;
+}
+.stepper-btn {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+  padding: 0;
+}
+.stepper-btn:hover:not(:disabled) { background: var(--raised); color: var(--text); }
+.stepper-btn:active:not(:disabled) { background: color-mix(in srgb, var(--blue) 30%, var(--panel-2)); }
+.stepper-btn:disabled { color: color-mix(in srgb, var(--text-faint) 45%, transparent); cursor: default; }
+
+.stepper-value {
+  min-width: 58px;
+  padding: 5px 4px;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+}
+.stepper-value:focus-visible { outline: none; color: var(--blue-bright); background: color-mix(in srgb, var(--blue) 14%, transparent); }
+.stepper.off { opacity: 0.45; }
+.stepper.off .stepper-value { color: var(--text-faint); }
+
+/* Stacked, for the equaliser bands: up on top, down underneath. */
+.stepper.vert { flex-direction: column; align-items: stretch; }
+.stepper.vert .stepper-btn { width: auto; height: 30px; }
+.stepper.vert .stepper-value {
+  min-width: 0;
+  padding: 8px 2px;
+  border-left: none;
+  border-right: none;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+
+/* In a row of device controls the value is the widest part, so it may shrink. */
+.dev-ctl .stepper { min-width: 0; }
+.dev-ctl .stepper-value { min-width: 52px; font-size: 11px; }
+.fx-row .stepper { width: 100%; }
+.fx-row .stepper .stepper-value { flex: 1; }
+
+/* The band columns are short now that they are steppers, so they sit in the
+   middle of the panel rather than clinging to its top edge. */
+.eq-bands { align-items: center; }
+/* A stepper in a form field takes the width it needs, not the field's. */
+.field > .stepper { align-self: flex-start; }

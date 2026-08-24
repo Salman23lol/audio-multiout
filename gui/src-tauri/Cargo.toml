@@ -21,6 +21,10 @@ serde_json = "1"
 multiout-autostart.workspace = true
 multiout-keys.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Reading the uninstall list, to tell a bundled install from a loose exe.
+winreg = "0.55"
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
@@ -35,6 +39,9 @@ features = [
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
   "Win32_UI_Shell",
+  # SHELLEXECUTEINFOW carries an HKEY, so running the cable installer elevated
+  # and waiting on it needs the registry types too.
+  "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Devices_FunctionDiscovery",
 ]
