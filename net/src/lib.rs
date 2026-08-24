@@ -17,11 +17,13 @@ pub mod host;
 pub mod jitter;
 pub mod lan;
 pub mod protocol;
+pub mod rendezvous;
 pub mod receiver;
 
 pub use crypto::{RoomKey, Session};
 pub use discovery::{Discovery, Found};
 pub use host::{Room, RoomConfig, RoomStatus};
 pub use jitter::{JitterBuffer, Stats as JitterStats};
+pub use rendezvous::{RoomId, Role};
 pub use protocol::{Advert, AudioHeader, Format, PacketError, ReceiverReport, Request, Response};
 pub use receiver::{Connection, Joined, Listener, ReceiverStatus};

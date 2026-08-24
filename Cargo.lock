@@ -2132,12 +2132,20 @@ name = "multiout-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake2",
  "getrandom 0.4.3",
  "multiout-engine",
  "ringbuf",
  "serde",
  "serde_json",
  "snow",
+]
+
+[[package]]
+name = "multiout-rendezvous"
+version = "0.1.0"
+dependencies = [
+ "multiout-net",
 ]
 
 [[package]]

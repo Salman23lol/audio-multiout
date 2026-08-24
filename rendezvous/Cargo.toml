@@ -1,0 +1,11 @@
+[package]
+name = "multiout-rendezvous"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rendezvous"
+path = "src/main.rs"
+
+[dependencies]
+multiout-net.workspace = true

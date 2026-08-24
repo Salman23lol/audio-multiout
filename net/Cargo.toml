@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake2 = "0.10.6"
 getrandom = "0.4.3"
 ringbuf.workspace = true
 serde = { workspace = true, features = ["derive"] }
