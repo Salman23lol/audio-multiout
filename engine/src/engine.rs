@@ -21,7 +21,7 @@ use ringbuf::traits::{Producer, Split};
 
 use crate::devices::{self, Entry};
 use crate::dsp::{EqSettings, Equalizer};
-use crate::resample::Player;
+use crate::resample::{Controls, Player};
 
 /// What to mirror where. Indices refer to [`crate::output_devices`] order.
 #[derive(Clone, Debug)]
@@ -44,7 +44,11 @@ pub struct TargetInfo {
     pub sample_rate: u32,
     pub channels: u16,
     pub sample_format: String,
+    /// Live volume, 1.0 being unchanged.
     pub gain: f32,
+    pub muted: bool,
+    /// Extra delay, for lining this device up against a slower one.
+    pub delay_ms: u32,
     pub rate_converted: bool,
 }
 
@@ -79,6 +83,11 @@ struct TargetShared {
 struct TargetEntry {
     info: TargetInfo,
     shared: Arc<TargetShared>,
+    /// Shared with this device's audio callback, so changes land without
+    /// disturbing playback.
+    controls: Arc<Controls>,
+    /// Needed to turn a delay in milliseconds into frames.
+    out_rate: u32,
 }
 
 struct Shared {
@@ -108,6 +117,14 @@ enum Cmd {
     Remove {
         name: String,
         reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Volume, mute and delay for one device.
+    Configure {
+        name: String,
+        gain: Option<f32>,
+        muted: Option<bool>,
+        delay_ms: Option<u32>,
+        reply: mpsc::Sender<Result<TargetInfo, String>>,
     },
 }
 
@@ -237,6 +254,32 @@ impl Engine {
             .send(Cmd::Add {
                 name: name.to_string(),
                 gain,
+                reply,
+            })
+            .map_err(|_| anyhow!("audio thread is gone"))?;
+        rx.recv()
+            .map_err(|_| anyhow!("audio thread did not answer"))?
+            .map_err(|e| anyhow!(e))
+    }
+
+    /// Set volume, mute and/or delay for one output. `None` leaves that
+    /// setting alone.
+    pub fn configure_target(
+        &self,
+        name: &str,
+        gain: Option<f32>,
+        muted: Option<bool>,
+        delay_ms: Option<u32>,
+    ) -> Result<TargetInfo> {
+        let (reply, rx) = mpsc::channel();
+        self.cmd
+            .as_ref()
+            .ok_or_else(|| anyhow!("engine is stopped"))?
+            .send(Cmd::Configure {
+                name: name.to_string(),
+                gain,
+                muted,
+                delay_ms,
                 reply,
             })
             .map_err(|_| anyhow!("audio thread is gone"))?;
@@ -419,6 +462,18 @@ impl Worker {
                 Cmd::Add { name, gain, reply } => {
                     let _ = reply.send(self.add(&name, gain).map_err(|e| format!("{e:#}")));
                 }
+                Cmd::Configure {
+                    name,
+                    gain,
+                    muted,
+                    delay_ms,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.configure(&name, gain, muted, delay_ms)
+                            .map_err(|e| format!("{e:#}")),
+                    );
+                }
                 Cmd::Remove { name, reply } => {
                     let _ = reply.send(self.remove(&name).map_err(|e| format!("{e:#}")));
                 }
@@ -451,13 +506,14 @@ impl Worker {
 
         let rb = HeapRb::<f32>::new(self.target_fill * 4 * self.src_ch);
         let (prod, cons) = rb.split();
+        let controls = Arc::new(Controls::new(gain));
         let player = Player::new(
             cons,
             self.src_ch,
             out_ch,
             self.src_rate,
             out_rate,
-            gain,
+            controls.clone(),
             self.target_fill,
         );
 
@@ -479,6 +535,8 @@ impl Worker {
             channels: out_cfg.channels(),
             sample_format: format!("{:?}", out_cfg.sample_format()),
             gain,
+            muted: false,
+            delay_ms: 0,
             rate_converted: out_rate != self.src_rate,
         };
 
@@ -490,9 +548,40 @@ impl Worker {
         self.shared.targets.lock().unwrap().push(TargetEntry {
             info: info.clone(),
             shared,
+            controls,
+            out_rate,
         });
         self.outputs.push((name.to_string(), id, stream));
         Ok(info)
+    }
+
+    /// Adjust one device's volume, mute or delay while it plays.
+    fn configure(
+        &mut self,
+        name: &str,
+        gain: Option<f32>,
+        muted: Option<bool>,
+        delay_ms: Option<u32>,
+    ) -> Result<TargetInfo> {
+        let mut targets = self.shared.targets.lock().unwrap();
+        let entry = targets
+            .iter_mut()
+            .find(|t| t.info.name == name)
+            .ok_or_else(|| anyhow!("\"{name}\" is not one of the outputs"))?;
+
+        if let Some(g) = gain {
+            entry.controls.set_gain(g);
+            entry.info.gain = entry.controls.gain();
+        }
+        if let Some(m) = muted {
+            entry.controls.set_muted(m);
+            entry.info.muted = m;
+        }
+        if let Some(d) = delay_ms {
+            entry.controls.set_delay_ms(d, entry.out_rate);
+            entry.info.delay_ms = entry.controls.delay_ms(entry.out_rate);
+        }
+        Ok(entry.info.clone())
     }
 
     fn remove(&mut self, name: &str) -> Result<()> {

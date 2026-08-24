@@ -6,8 +6,73 @@
 //! conversion ratio would slowly empty or overflow the buffer. We correct for
 //! that by nudging the ratio based on how full the buffer actually is.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
+
+/// Longest per-device delay offered. Enough to line a Bluetooth headset up
+/// with a wired one, which is what this is for.
+pub const MAX_DELAY_MS: u32 = 500;
+
+/// Live per-device controls, shared between the UI and the audio callback.
+///
+/// Atomics rather than a lock: the callback reads these on every block and
+/// must never wait on whoever is dragging a slider.
+#[derive(Debug)]
+pub struct Controls {
+    /// Linear gain, as f32 bits.
+    gain: AtomicU32,
+    muted: AtomicBool,
+    /// Extra delay in output frames.
+    delay_frames: AtomicUsize,
+}
+
+impl Controls {
+    pub fn new(gain: f32) -> Self {
+        Self {
+            gain: AtomicU32::new(gain.to_bits()),
+            muted: AtomicBool::new(false),
+            delay_frames: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+
+    pub fn set_gain(&self, gain: f32) {
+        let g = if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 1.0 };
+        self.gain.store(g.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn delay_frames(&self) -> usize {
+        self.delay_frames.load(Ordering::Relaxed)
+    }
+
+    /// Set the delay in milliseconds, given the device's output rate.
+    pub fn set_delay_ms(&self, ms: u32, out_rate: u32) {
+        let ms = ms.min(MAX_DELAY_MS);
+        let frames = (out_rate as u64 * ms as u64 / 1000) as usize;
+        self.delay_frames.store(frames, Ordering::Relaxed);
+    }
+
+    pub fn delay_ms(&self, out_rate: u32) -> u32 {
+        if out_rate == 0 {
+            return 0;
+        }
+        (self.delay_frames() as u64 * 1000 / out_rate as u64) as u32
+    }
+}
 
 /// How hard to correct clock drift. The ratio is scaled by at most
 /// `MAX_TRIM` (0.2%), which is far below the audible pitch-shift threshold.
@@ -27,7 +92,15 @@ pub struct Player {
     /// Output channel -> source channel. Empty when downmixing to mono.
     map: Vec<usize>,
     downmix_mono: bool,
-    gain: f32,
+    /// Volume, mute and delay, adjustable while playing.
+    controls: Arc<Controls>,
+    /// Ring holding recent output frames, so a device can be held back to
+    /// line up with a slower one.
+    delay_buf: Vec<f32>,
+    /// Write position, in frames.
+    delay_pos: usize,
+    /// Delay in force last block, to notice a change.
+    delay_applied: usize,
     /// Buffer fill (in source frames) we steer towards.
     target_fill: usize,
     /// While priming we emit silence and wait for the buffer to reach
@@ -43,7 +116,7 @@ impl Player {
         out_ch: usize,
         src_rate: u32,
         out_rate: u32,
-        gain: f32,
+        controls: Arc<Controls>,
         target_fill: usize,
     ) -> Self {
         let downmix_mono = out_ch == 1 && src_ch >= 2;
@@ -52,6 +125,10 @@ impl Player {
         } else {
             (0..out_ch).map(|i| i % src_ch).collect()
         };
+
+        // One allocation up front covers any delay the user can dial in;
+        // resizing inside the audio callback is not an option.
+        let capacity = (out_rate as u64 * MAX_DELAY_MS as u64 / 1000) as usize + 1;
 
         Self {
             cons,
@@ -63,7 +140,10 @@ impl Player {
             nxt: vec![0.0; src_ch],
             map,
             downmix_mono,
-            gain,
+            controls,
+            delay_buf: vec![0.0; capacity * out_ch],
+            delay_pos: 0,
+            delay_applied: 0,
             target_fill,
             priming: true,
             underruns: 0,
@@ -94,6 +174,21 @@ impl Player {
     pub fn render(&mut self, out: &mut [f32]) {
         let frames_avail = self.fill_frames();
 
+        // Read once per block: the values cannot change mid-block, and this
+        // keeps the per-sample path free of atomics.
+        let gain = if self.controls.muted() {
+            0.0
+        } else {
+            self.controls.gain()
+        };
+        let delay = self.controls.delay_frames();
+        if delay != self.delay_applied {
+            // Changing the delay jumps the read position, so drop the stale
+            // audio rather than replaying a fragment of it.
+            self.delay_buf.fill(0.0);
+            self.delay_applied = delay;
+        }
+
         if self.priming {
             if frames_avail < self.target_fill {
                 out.fill(0.0);
@@ -115,6 +210,8 @@ impl Player {
         let step = self.base_ratio * (1.0 + trim);
 
         let out_ch = self.out_ch;
+        let capacity = self.delay_buf.len() / out_ch;
+        let delay = if capacity > 0 { delay.min(capacity - 1) } else { 0 };
         for f in 0..out.len() / out_ch {
             while self.pos >= 1.0 {
                 if !self.advance() {
@@ -133,15 +230,28 @@ impl Player {
             if self.downmix_mono {
                 let l = self.cur[0] + (self.nxt[0] - self.cur[0]) * t;
                 let r = self.cur[1] + (self.nxt[1] - self.cur[1]) * t;
-                frame[0] = (l + r) * 0.5 * self.gain;
+                frame[0] = (l + r) * 0.5 * gain;
             } else {
                 for (o, &src) in frame.iter_mut().zip(&self.map) {
                     let a = self.cur[src];
                     let b = self.nxt[src];
-                    *o = (a + (b - a) * t) * self.gain;
+                    *o = (a + (b - a) * t) * gain;
                 }
             }
             self.pos += step;
+
+            // Delay last, so it holds back exactly what would have played.
+            if capacity > 0 {
+                let start = f * out_ch;
+                let w = self.delay_pos * out_ch;
+                self.delay_buf[w..w + out_ch].copy_from_slice(&out[start..start + out_ch]);
+
+                let read = (self.delay_pos + capacity - delay) % capacity;
+                let r = read * out_ch;
+                out[start..start + out_ch].copy_from_slice(&self.delay_buf[r..r + out_ch]);
+
+                self.delay_pos = (self.delay_pos + 1) % capacity;
+            }
         }
     }
 }

@@ -21,8 +21,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -79,6 +79,9 @@ pub struct Stats {
     pub profile: Mutex<Option<String>>,
     /// Layers currently held down.
     pub layers: Mutex<Vec<String>>,
+    /// Keys physically down right now, by name. Lets the UI light up the
+    /// on-screen keyboard as you type.
+    pub pressed: Mutex<Vec<String>>,
     /// How many times the hook has been reinstalled by the watchdog.
     pub rehooks: AtomicU64,
 }
@@ -168,6 +171,21 @@ impl KeyEngine {
 
     pub fn stats(&self) -> &Stats {
         &self.shared.stats
+    }
+
+    /// Keys held right now, checked against the real keyboard.
+    ///
+    /// The hook only sees a key go up if it is still installed and the event
+    /// reaches it; a key released during a focus change, or while the hook was
+    /// being reinstalled, would otherwise stay lit on screen forever. Windows
+    /// knows the truth, so ask it and drop anything that has since come up.
+    pub fn held_keys(&self) -> Vec<String> {
+        let mut held = self.shared.stats.pressed.lock().unwrap();
+        held.retain(|name| match Key::parse(name) {
+            Some(k) => unsafe { GetAsyncKeyState(k.code() as i32) as u16 & 0x8000 != 0 },
+            None => false,
+        });
+        held.clone()
     }
 
     pub fn stop(mut self) {
@@ -359,6 +377,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         None => Decision::default(),
         Some(st) => {
             st.shared.stats.seen.fetch_add(1, Ordering::Relaxed);
+            // Track what is held so the UI can mirror the real keyboard.
+            {
+                let mut held = st.shared.stats.pressed.lock().unwrap();
+                let name = key.name();
+                if down {
+                    if !held.iter().any(|k| *k == name) {
+                        held.push(name);
+                    }
+                } else {
+                    held.retain(|k| *k != name);
+                }
+            }
+
             let d = st.mapper.on_key_at(key, down, info.time as u64);
             if d.swallow {
                 st.shared.stats.remapped.fetch_add(1, Ordering::Relaxed);

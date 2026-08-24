@@ -27,6 +27,8 @@ pub struct KeysStatus {
     layers: Vec<String>,
     /// Key events changed or swallowed since the hook started.
     remapped: u64,
+    /// Keys held down right now, for lighting up the on-screen board.
+    pressed: Vec<String>,
     /// Every key event the hook was handed. Distinguishes "hook is dead" from
     /// "hook is alive but your mapping does not match anything".
     seen: u64,
@@ -166,6 +168,7 @@ pub fn keys_status(state: tauri::State<'_, KeyboardState>) -> KeysStatus {
             profile: None,
             layers: Vec::new(),
             remapped: 0,
+            pressed: Vec::new(),
             seen: 0,
             rehooks: 0,
         },
@@ -177,6 +180,7 @@ pub fn keys_status(state: tauri::State<'_, KeyboardState>) -> KeysStatus {
                 profile: s.profile.lock().unwrap().clone(),
                 layers: s.layers.lock().unwrap().clone(),
                 remapped: s.remapped.load(std::sync::atomic::Ordering::Relaxed),
+                pressed: engine.held_keys(),
                 seen: s.seen.load(std::sync::atomic::Ordering::Relaxed),
                 rehooks: s.rehooks.load(std::sync::atomic::Ordering::Relaxed),
             }

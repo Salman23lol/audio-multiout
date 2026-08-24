@@ -36,6 +36,9 @@ fn settings(gains: Vec<f32>) -> EqSettings {
         enabled: true,
         preamp_db: 0.0,
         gains_db: gains,
+        // Off here so these tests measure the filter itself, not the filter
+        // plus the headroom trim. The trim has its own tests.
+        auto_headroom: false,
         ..Default::default()
     }
 }
@@ -496,4 +499,376 @@ fn effect_amounts_are_clamped() {
     assert!(s.bass_boost <= MAX_EFFECT);
     assert!(s.clarity >= 0.0);
     assert!(s.ambience.abs() < 0.01, "NaN should become zero");
+}
+
+// ============================================================== distortion
+//
+// These exist because the first version of the reverb ran ~40% past full
+// scale and the chain hard-clipped it, which is audible as harsh cracking.
+// Level and clipping were never asserted, so nothing failed.
+
+/// Energy at one frequency, via the Goertzel algorithm. Enough to compare a
+/// fundamental against its harmonics without pulling in an FFT.
+fn energy_at(samples: &[f32], hz: f32) -> f32 {
+    let k = std::f32::consts::TAU * hz / FS as f32;
+    let coeff = 2.0 * k.cos();
+    let (mut s1, mut s2) = (0.0f32, 0.0f32);
+    for x in samples {
+        let s0 = x + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt()
+}
+
+/// Harmonic distortion of a processed sine, as a share of the fundamental.
+fn distortion(settings: &EqSettings, hz: f32, amp: f32) -> f32 {
+    let mut audio = sine(hz, amp);
+    Processor::new(settings, FS, 1).process(&mut audio);
+    // Skip the settling time so the reverb tail and filter transients are not
+    // mistaken for distortion.
+    let tail = &audio[FS as usize / 2..];
+    let fundamental = energy_at(tail, hz);
+    let harmonics =
+        energy_at(tail, hz * 2.0) + energy_at(tail, hz * 3.0) + energy_at(tail, hz * 5.0);
+    harmonics / fundamental.max(1e-9)
+}
+
+fn count_clipped(samples: &[f32]) -> usize {
+    samples.iter().filter(|s| s.abs() >= 0.9999).count()
+}
+
+#[test]
+fn ambience_does_not_raise_the_output_level() {
+    // A comb's steady-state gain is 1/(1 - feedback). Without normalising
+    // that away, the reverb alone multiplied the signal several times over.
+    let input = sine(500.0, 0.5);
+    let mut out = input.clone();
+    Processor::new(&fx(|s| s.ambience = 10.0), FS, 1).process(&mut out);
+
+    let peak_in = input.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let peak_out = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(
+        peak_out < peak_in * 1.3,
+        "ambience should not inflate the level: {peak_in:.3} -> {peak_out:.3}"
+    );
+}
+
+#[test]
+fn a_loud_signal_is_not_hard_clipped() {
+    // Hard clipping shows up as samples pinned at exactly full scale. The
+    // limiter should duck the gain instead, leaving none.
+    let mut out = sine(200.0, 0.85);
+    Processor::new(&fx(|s| s.ambience = 10.0), FS, 1).process(&mut out);
+    assert_eq!(
+        count_clipped(&out),
+        0,
+        "output is being clipped rather than limited"
+    );
+}
+
+#[test]
+fn everything_at_maximum_still_does_not_clip() {
+    let s = fx(|s| {
+        s.clarity = 10.0;
+        s.ambience = 10.0;
+        s.surround = 10.0;
+        s.dynamic_boost = 10.0;
+        s.bass_boost = 10.0;
+    });
+    let mut out: Vec<f32> = sine(300.0, 0.8).iter().flat_map(|v| [*v, *v * 0.8]).collect();
+    Processor::new(&s, FS, 2).process(&mut out);
+
+    assert_eq!(count_clipped(&out), 0, "every effect at once clips the output");
+    assert!(out.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn the_eq_stays_clean_on_a_loud_signal() {
+    // A pure sine through a boosted band should come out a pure sine. Any
+    // meaningful harmonic content means the chain is distorting it.
+    //
+    // Headroom on, as it is in the app: that is what gives the boost somewhere
+    // to go on material this loud.
+    let mut s = only(4, 10.0);
+    s.auto_headroom = true;
+    let thd = distortion(&s, 500.0, 0.8);
+    assert!(
+        thd < 0.02,
+        "EQ is distorting a loud sine: harmonics are {:.1}% of the fundamental",
+        thd * 100.0
+    );
+}
+
+#[test]
+fn a_quiet_signal_passes_through_the_limiter_untouched() {
+    // Nothing near full scale, so the limiter must not be reducing gain and
+    // colouring quiet material.
+    let input = sine(1000.0, 0.2);
+    let mut out = input.clone();
+    let mut s = fx(|_| {});
+    s.preamp_db = 0.0;
+    s.gains_db[5] = 0.0;
+    s.bass_boost = 0.0;
+    s.clarity = 0.1; // engage the chain without changing much
+    Processor::new(&s, FS, 1).process(&mut out);
+
+    let peak_in = input.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let peak_out = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(
+        peak_out > peak_in * 0.9,
+        "the limiter is pulling down audio that never approached full scale"
+    );
+}
+
+#[test]
+fn auto_headroom_makes_room_for_the_biggest_boost() {
+    let mut s = only(4, 9.0);
+    s.auto_headroom = true;
+    // A +9 dB band means the chain is pulled down by 9 dB first, so the
+    // boosted band lands back at roughly the original level.
+    assert!((s.headroom_db() + 9.0).abs() < 0.01, "got {}", s.headroom_db());
+
+    let at_band = gain_at(&s, 500.0);
+    assert!(
+        at_band.abs() < 1.5,
+        "the boosted band should end up near unity, measured {at_band:.2} dB"
+    );
+
+    // Everything else drops instead — a boost changes tone, not level.
+    let elsewhere = gain_at(&s, 4000.0);
+    assert!(
+        elsewhere < -5.0,
+        "untouched frequencies should sit below the boost, measured {elsewhere:.2} dB"
+    );
+}
+
+#[test]
+fn cuts_alone_need_no_headroom() {
+    // Nothing is boosted, so there is nothing to make room for.
+    let mut s = only(4, -9.0);
+    s.auto_headroom = true;
+    assert!(s.headroom_db().abs() < 0.01, "cuts should not trim the level");
+}
+
+// The complaint that produced these: turning an effect up made everything
+// quieter, because headroom was being applied to the effect shelves too.
+
+/// Effect settings with the app's real defaults, headroom included.
+fn fx_live(f: impl Fn(&mut EqSettings)) -> EqSettings {
+    let mut s = EqSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    f(&mut s);
+    assert!(s.auto_headroom, "these test the shipping configuration");
+    s
+}
+
+#[test]
+fn bass_boost_adds_bass_rather_than_lowering_everything_else() {
+    let s = fx_live(|s| s.bass_boost = 10.0);
+    let low = gain_at(&s, 60.0);
+    let mid = gain_at(&s, 1000.0);
+
+    assert!(low > 3.0, "60 Hz should actually rise, measured {low:.2} dB");
+    assert!(
+        mid > -1.5,
+        "the rest of the spectrum should stay put, measured {mid:.2} dB"
+    );
+}
+
+#[test]
+fn clarity_adds_treble_rather_than_lowering_everything_else() {
+    let s = fx_live(|s| s.clarity = 10.0);
+    let high = gain_at(&s, 8000.0);
+    let mid = gain_at(&s, 300.0);
+
+    assert!(high > 3.0, "8 kHz should actually rise, measured {high:.2} dB");
+    assert!(
+        mid > -1.5,
+        "the rest of the spectrum should stay put, measured {mid:.2} dB"
+    );
+}
+
+#[test]
+fn dynamic_boost_makes_quiet_material_louder_in_the_shipping_config() {
+    let s = fx_live(|s| s.dynamic_boost = 10.0);
+    let quiet = sine(1000.0, 0.03);
+    let mut out = quiet.clone();
+    Processor::new(&s, FS, 1).process(&mut out);
+
+    let lift = rms_db(&out[4800..]) - rms_db(&quiet[4800..]);
+    assert!(lift > 2.0, "expected a lift, measured {lift:.2} dB");
+}
+
+#[test]
+fn ambience_is_audible_in_the_shipping_config() {
+    // Normalising the combs must not have made the effect inaudible.
+    let s = fx_live(|s| s.ambience = 10.0);
+    let mut audio = sine(1000.0, 0.3);
+    audio.extend(std::iter::repeat_n(0.0, FS as usize / 2));
+    let mut out = audio.clone();
+    Processor::new(&s, FS, 1).process(&mut out);
+
+    let tail = rms_db(&out[FS as usize + 2_000..]);
+    assert!(tail > -70.0, "no audible tail, measured {tail:.1} dBFS");
+}
+
+#[test]
+fn manual_bands_still_get_their_headroom() {
+    // The trim belongs here and must not have been lost.
+    let mut s = EqSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    s.gains_db[5] = 9.0;
+    assert!((s.headroom_db() + 9.0).abs() < 0.01, "got {}", s.headroom_db());
+}
+
+// Turning a control up must not turn the sound down. Each of these failed at
+// some point: headroom was applied to the effect shelves, the compressor's
+// make-up did not match its own gain reduction, and the ambience crossfade
+// was linear so the dry signal dropped in proportion to the wet.
+
+/// Level change for a steady tone at a realistic listening level.
+fn level_change(s: &EqSettings, hz: f32, amp: f32) -> f32 {
+    let input = sine(hz, amp);
+    let mut out = input.clone();
+    Processor::new(s, FS, 1).process(&mut out);
+    rms_db(&out[8_000..]) - rms_db(&input[8_000..])
+}
+
+#[test]
+fn dynamic_boost_does_not_make_loud_material_quieter() {
+    // Compression without matching make-up reads as "the control lowers the
+    // volume", which is not what it says on the slider.
+    let s = fx_live(|s| s.dynamic_boost = 10.0);
+    let loud = level_change(&s, 1000.0, 0.6);
+    assert!(
+        loud > -3.0,
+        "loud material dropped {loud:.1} dB with dynamic boost at maximum"
+    );
+
+    let quiet = level_change(&s, 1000.0, 0.03);
+    assert!(
+        quiet > 4.0,
+        "quiet material should rise clearly, measured {quiet:+.1} dB"
+    );
+}
+
+#[test]
+fn ambience_costs_almost_no_level() {
+    // Some drop is inherent to any wet/dry mix; a lot means the crossfade is
+    // wrong.
+    let s = fx_live(|s| s.ambience = 10.0);
+    let change = level_change(&s, 1000.0, 0.3);
+    assert!(
+        change > -3.0,
+        "ambience cost {change:.1} dB, which is audible as a volume drop"
+    );
+}
+
+#[test]
+fn no_effect_at_maximum_lowers_the_volume_much() {
+    // A blanket guard: whatever else changes, turning any single control to
+    // maximum must not quietly duck the signal.
+    for (name, s) in [
+        ("clarity", fx_live(|s| s.clarity = 10.0)),
+        ("ambience", fx_live(|s| s.ambience = 10.0)),
+        ("surround", fx_live(|s| s.surround = 10.0)),
+        ("dynamic_boost", fx_live(|s| s.dynamic_boost = 10.0)),
+        ("bass_boost", fx_live(|s| s.bass_boost = 10.0)),
+    ] {
+        let change = level_change(&s, 1000.0, 0.3);
+        assert!(
+            change > -3.0,
+            "{name} at 10 dropped a 1 kHz tone by {change:.1} dB"
+        );
+    }
+}
+
+#[test]
+fn surround_needs_a_stereo_difference_to_work_on() {
+    // Not a defect, but the reason it can feel dead: centred material has no
+    // side signal, so there is nothing to widen. Worth asserting so the
+    // behaviour is understood rather than rediscovered.
+    let tone = sine(440.0, 0.3);
+    let mut centred: Vec<f32> = tone.iter().flat_map(|s| [*s, *s]).collect();
+    Processor::new(&fx_live(|s| s.surround = 10.0), FS, 2).process(&mut centred);
+    assert!(
+        centred.chunks(2).all(|f| (f[0] - f[1]).abs() < 1e-6),
+        "centred content cannot be widened"
+    );
+
+    // Give it a real stereo difference and it does work.
+    let other = sine(660.0, 0.3);
+    let stereo: Vec<f32> = tone.iter().zip(&other).flat_map(|(a, b)| [*a, *b]).collect();
+    let mut wide = stereo.clone();
+    Processor::new(&fx_live(|s| s.surround = 10.0), FS, 2).process(&mut wide);
+    let spread = |v: &[f32]| v.chunks(2).map(|f| (f[0] - f[1]).abs()).fold(0.0f32, f32::max);
+    assert!(
+        spread(&wide) > spread(&stereo) * 1.2,
+        "true stereo should widen"
+    );
+}
+
+// ------------------------------------------------------------- response curve
+
+#[test]
+fn the_drawn_curve_matches_what_the_filters_do() {
+    // The curve is only worth showing if it agrees with the audio. Compare
+    // the analytic response against a measured sine at the same frequency.
+    let mut s = only(5, 8.0);
+    s.auto_headroom = false;
+
+    // Includes the low end, where an f32 magnitude formula loses precision
+    // badly enough to draw a visibly jagged curve.
+    for hz in [31.25f32, 62.5, 125.0, 500.0, 1000.0, 4000.0] {
+        let drawn = s.response_db(FS, &[hz])[0];
+        let measured = gain_at(&s, hz);
+        assert!(
+            (drawn - measured).abs() < 1.0,
+            "at {hz} Hz the curve says {drawn:+.2} dB but the filter does {measured:+.2} dB"
+        );
+    }
+}
+
+#[test]
+fn the_curve_includes_headroom_and_preamp() {
+    // What is drawn has to account for the trim, or a boosted band would look
+    // like a lift when it actually leaves the level alone.
+    let mut s = only(5, 9.0);
+    s.auto_headroom = true;
+    let at_band = s.response_db(FS, &[1000.0])[0];
+    assert!(
+        at_band.abs() < 1.5,
+        "with headroom the boosted band should sit near unity, curve says {at_band:+.2} dB"
+    );
+
+    let elsewhere = s.response_db(FS, &[60.0])[0];
+    assert!(
+        elsewhere < -5.0,
+        "untouched frequencies should sit below it, curve says {elsewhere:+.2} dB"
+    );
+}
+
+#[test]
+fn a_flat_chain_draws_a_flat_line() {
+    let s = settings(vec![0.0; BANDS_HZ.len()]);
+    for db in s.response_db(FS, &[31.25, 200.0, 1000.0, 9000.0]) {
+        assert!(db.abs() < 0.01, "flat should be flat, got {db:+.3} dB");
+    }
+}
+
+#[test]
+fn the_response_is_finite_everywhere_including_the_edges() {
+    let s = fx_live(|s| {
+        s.bass_boost = 10.0;
+        s.clarity = 10.0;
+    });
+    let freqs = [1.0f32, 20.0, 1000.0, 20_000.0, 24_000.0, 48_000.0];
+    for (hz, db) in freqs.iter().zip(s.response_db(FS, &freqs)) {
+        assert!(db.is_finite(), "response at {hz} Hz was {db}");
+    }
 }

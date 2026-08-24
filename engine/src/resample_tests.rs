@@ -1,6 +1,6 @@
 //! Tests for the per-target playback engine.
 
-use super::Player;
+use super::{Controls, Player};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Producer, Split};
 
@@ -21,7 +21,15 @@ fn player_with(
     }
     // Leak the producer so the buffer keeps the data we pushed.
     std::mem::forget(prod);
-    Player::new(cons, src_ch, out_ch, src_rate, out_rate, 1.0, target_fill)
+    Player::new(
+        cons,
+        src_ch,
+        out_ch,
+        src_rate,
+        out_rate,
+        std::sync::Arc::new(Controls::new(1.0)),
+        target_fill,
+    )
 }
 
 fn ramp(n: usize, ch: usize) -> Vec<Vec<f32>> {
@@ -152,7 +160,15 @@ fn gain_scales_the_output() {
     prod.push_slice(&block);
     std::mem::forget(prod);
 
-    let mut p = Player::new(cons, 2, 2, 48_000, 48_000, 0.25, 8);
+    let mut p = Player::new(
+        cons,
+        2,
+        2,
+        48_000,
+        48_000,
+        std::sync::Arc::new(Controls::new(0.25)),
+        8,
+    );
     let mut out = vec![0.0f32; 40 * 2];
     p.render(&mut out);
 
@@ -227,5 +243,146 @@ fn drift_correction_is_bounded_when_buffer_is_near_target() {
     assert!(
         (consumed as i64 - 1_000).abs() <= 5,
         "near target the ratio should be ~1.0, consumed {consumed}"
+    );
+}
+
+// ------------------------------------------------------ per-device controls
+
+/// A player wired to controls we can change mid-flight, fed `frames`.
+fn player_with_controls(
+    controls: std::sync::Arc<Controls>,
+    frames: &[Vec<f32>],
+) -> Player {
+    let ch = 1;
+    let rb = HeapRb::<f32>::new(frames.len().max(1) * ch + ch);
+    let (mut prod, cons) = rb.split();
+    for f in frames {
+        prod.push_slice(f);
+    }
+    std::mem::forget(prod);
+    Player::new(cons, ch, ch, 48_000, 48_000, controls, frames.len())
+}
+
+#[test]
+fn muting_silences_the_device_without_stopping_it() {
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    let frames = ramp(400, 1);
+    let mut p = player_with_controls(controls.clone(), &frames);
+
+    controls.set_muted(true);
+    let mut out = vec![0.0f32; 64];
+    p.render(&mut out);
+    assert!(out.iter().all(|s| *s == 0.0), "muted output must be silent");
+
+    // The stream is still consuming, so unmuting resumes immediately rather
+    // than having to re-prime.
+    controls.set_muted(false);
+    let mut out2 = vec![0.0f32; 64];
+    p.render(&mut out2);
+    assert!(out2.iter().any(|s| *s != 0.0), "unmuting should restore audio");
+}
+
+#[test]
+fn gain_changes_apply_to_the_next_block() {
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    let frames: Vec<Vec<f32>> = (0..400).map(|_| vec![1.0]).collect();
+    let mut p = player_with_controls(controls.clone(), &frames);
+
+    let mut full = vec![0.0f32; 32];
+    p.render(&mut full);
+    assert!((full[8] - 1.0).abs() < 1e-6, "expected unity gain");
+
+    controls.set_gain(0.25);
+    let mut quiet = vec![0.0f32; 32];
+    p.render(&mut quiet);
+    assert!(
+        (quiet[8] - 0.25).abs() < 1e-6,
+        "expected 0.25 after the change, got {}",
+        quiet[8]
+    );
+}
+
+#[test]
+fn gain_is_clamped_to_something_sane() {
+    let c = Controls::new(1.0);
+    c.set_gain(-3.0);
+    assert!(c.gain() >= 0.0, "negative gain would invert the signal");
+    c.set_gain(1e9);
+    assert!(c.gain() <= 4.0, "runaway gain must be capped");
+    c.set_gain(f32::NAN);
+    assert!(c.gain().is_finite(), "NaN gain must not reach the audio path");
+}
+
+#[test]
+fn delay_holds_the_output_back_by_the_requested_frames() {
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    // 10 ms at 48 kHz is 480 frames.
+    controls.set_delay_ms(10, 48_000);
+    assert_eq!(controls.delay_frames(), 480);
+
+    let frames = ramp(2_000, 1);
+    let mut p = player_with_controls(controls.clone(), &frames);
+
+    let mut out = vec![0.0f32; 1_000];
+    p.render(&mut out);
+
+    // The first 480 frames are the empty delay line, then the ramp appears.
+    assert!(
+        out[..480].iter().all(|s| *s == 0.0),
+        "the delay should start with silence"
+    );
+    assert!(
+        (out[480] - 0.0).abs() < 1e-3,
+        "ramp should begin right after the delay, got {}",
+        out[480]
+    );
+    assert!(
+        (out[600] - 120.0).abs() < 1e-3,
+        "sample 600 should carry ramp value 120, got {}",
+        out[600]
+    );
+}
+
+#[test]
+fn zero_delay_passes_straight_through() {
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    let frames = ramp(400, 1);
+    let mut p = player_with_controls(controls, &frames);
+
+    let mut out = vec![0.0f32; 100];
+    p.render(&mut out);
+    // Same expectation as a player with no delay line at all.
+    for (i, v) in out.iter().enumerate() {
+        assert!((v - i as f32).abs() < 1e-3, "frame {i} was {v}");
+    }
+}
+
+#[test]
+fn delay_is_capped_rather_than_overrunning_its_buffer() {
+    let c = Controls::new(1.0);
+    c.set_delay_ms(10_000, 48_000);
+    assert!(
+        c.delay_ms(48_000) <= crate::resample::MAX_DELAY_MS,
+        "delay must be clamped to the allocated buffer"
+    );
+}
+
+#[test]
+fn changing_the_delay_does_not_replay_stale_audio() {
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    let frames: Vec<Vec<f32>> = (0..4_000).map(|_| vec![1.0]).collect();
+    let mut p = player_with_controls(controls.clone(), &frames);
+
+    let mut out = vec![0.0f32; 500];
+    p.render(&mut out);
+
+    // Introducing a delay mid-stream jumps the read position; the buffer is
+    // cleared so nothing from before is heard twice.
+    controls.set_delay_ms(5, 48_000);
+    let mut out2 = vec![0.0f32; 500];
+    p.render(&mut out2);
+    assert!(
+        out2[..240].iter().all(|s| *s == 0.0),
+        "a fresh delay should start silent, not replay old audio"
     );
 }

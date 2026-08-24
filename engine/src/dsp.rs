@@ -56,6 +56,18 @@ pub struct EqSettings {
     /// Low shelf under the bass.
     #[serde(default)]
     pub bass_boost: f32,
+
+    /// Automatically pull the level down by the largest boost in the chain.
+    ///
+    /// Without it, boosting a band on material that is already near full
+    /// scale has nowhere to go and the limiter has to work, which is audible.
+    /// With it, a boost changes the tone rather than the level.
+    #[serde(default = "yes")]
+    pub auto_headroom: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn flat_gains() -> Vec<f32> {
@@ -73,6 +85,7 @@ impl Default for EqSettings {
             surround: 0.0,
             dynamic_boost: 0.0,
             bass_boost: 0.0,
+            auto_headroom: true,
         }
     }
 }
@@ -117,7 +130,62 @@ impl EqSettings {
             surround: clamp_effect(self.surround),
             dynamic_boost: clamp_effect(self.dynamic_boost),
             bass_boost: clamp_effect(self.bass_boost),
+            auto_headroom: self.auto_headroom,
         }
+    }
+
+    /// The chain's magnitude response at each frequency, in decibels.
+    ///
+    /// Includes the preamp and the automatic headroom, so the drawn curve
+    /// matches what the audio actually does — including the fact that boosting
+    /// a band pulls everything else down.
+    pub fn response_db(&self, sample_rate: u32, freqs: &[f32]) -> Vec<f32> {
+        let s = self.sanitised();
+        let fs = sample_rate as f32;
+
+        let mut chain: Vec<Biquad> = BANDS_HZ
+            .iter()
+            .zip(&s.gains_db)
+            .map(|(hz, gain)| Biquad::peaking(fs, *hz, BAND_Q, *gain))
+            .collect();
+        if s.bass_boost > 0.0 {
+            chain.push(Biquad::low_shelf(fs, 100.0, s.bass_boost * 1.1));
+        }
+        if s.clarity > 0.0 {
+            chain.push(Biquad::high_shelf(fs, 3500.0, s.clarity * 0.9));
+        }
+
+        let offset = s.preamp_db + s.headroom_db();
+        freqs
+            .iter()
+            .map(|hz| {
+                if *hz <= 0.0 || *hz >= fs * 0.5 {
+                    return offset;
+                }
+                let w = std::f32::consts::TAU * hz / fs;
+                offset + chain.iter().map(|b| b.magnitude_db(w)).sum::<f32>()
+            })
+            .collect()
+    }
+
+    /// How far the chain is pulled down to make room for its biggest boost.
+    ///
+    /// Only the manual bands count. Shaping a curve should change tone rather
+    /// than level, so trimming there is right — but Bass Boost and Clarity are
+    /// asking for *more* of something, and trimming those just makes
+    /// everything else quieter, which is not what the control says. The
+    /// limiter handles whatever they overshoot by.
+    pub fn headroom_db(&self) -> f32 {
+        if !self.auto_headroom {
+            return 0.0;
+        }
+        let peak = self
+            .sanitised()
+            .gains_db
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        -peak.max(0.0)
     }
 }
 
@@ -254,6 +322,34 @@ impl Biquad {
         self.z1 = 0.0;
         self.z2 = 0.0;
     }
+
+    /// Magnitude response at angular frequency `w`, in decibels.
+    ///
+    /// Evaluated straight from the coefficients, so a curve drawn from this is
+    /// the filter that is actually running rather than a redrawing of the
+    /// slider positions.
+    pub fn magnitude_db(&self, w: f32) -> f32 {
+        // In f64. At low frequencies the coefficients approach (1, -2, 1) and
+        // this expression subtracts nearly equal numbers — in f32 the
+        // cancellation is large enough to show as visible noise on a drawn
+        // curve below a few hundred hertz.
+        let (b0, b1, b2) = (self.b0 as f64, self.b1 as f64, self.b2 as f64);
+        let (a1, a2) = (self.a1 as f64, self.a2 as f64);
+        let w = w as f64;
+        let (cos_w, cos_2w) = (w.cos(), (2.0 * w).cos());
+
+        let num = b0 * b0 + b1 * b1 + b2 * b2
+            + 2.0 * (b0 * b1 + b1 * b2) * cos_w
+            + 2.0 * b0 * b2 * cos_2w;
+        let den = 1.0 + a1 * a1 + a2 * a2
+            + 2.0 * (a1 + a1 * a2) * cos_w
+            + 2.0 * a2 * cos_2w;
+
+        if den <= 0.0 || num <= 0.0 {
+            return 0.0;
+        }
+        (10.0 * (num / den).log10()) as f32
+    }
 }
 
 /* -------------------------------------------------------------- compressor */
@@ -274,11 +370,18 @@ struct Compressor {
 
 impl Compressor {
     fn new(sample_rate: f32, amount: f32) -> Self {
-        // More "boost" means reaching further down for quiet material, and
-        // more make-up to bring the result back up.
-        let threshold_db = -6.0 - amount * 2.0;
-        let ratio = 1.0 + amount * 0.35;
-        let makeup_db = amount * 0.55;
+        // Make-up has to cancel the reduction this compressor actually
+        // applies, or turning the control up makes everything quieter. It is
+        // derived from the threshold and ratio rather than guessed: at a
+        // typical listening level the loud parts come out roughly where they
+        // went in, and the quiet parts rise toward them.
+        let threshold_db = -12.0 - amount * 1.2;
+        let ratio = 1.0 + amount * 0.2;
+        let makeup_db = if ratio > 1.0 {
+            (1.0 - 1.0 / ratio) * (-threshold_db) * 0.7
+        } else {
+            0.0
+        };
         Self {
             threshold: 10f32.powf(threshold_db / 20.0),
             ratio,
@@ -324,6 +427,11 @@ struct Comb {
     buf: Vec<f32>,
     pos: usize,
     feedback: f32,
+    /// A feedback comb has a steady-state gain of 1/(1 - feedback) — at 0.8
+    /// that is five times the input. Scaling the input back by (1 - feedback)
+    /// keeps the section at unity, which is what stops the reverb piling up
+    /// past full scale and clipping.
+    norm: f32,
 }
 
 impl Comb {
@@ -332,13 +440,14 @@ impl Comb {
             buf: vec![0.0; len.max(1)],
             pos: 0,
             feedback,
+            norm: 1.0 - feedback,
         }
     }
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
         let out = self.buf[self.pos];
-        self.buf[self.pos] = x + out * self.feedback;
+        self.buf[self.pos] = x * self.norm + out * self.feedback;
         self.pos = (self.pos + 1) % self.buf.len();
         out
     }
@@ -378,7 +487,8 @@ impl Allpass {
 struct Ambience {
     combs: Vec<Comb>,
     allpasses: Vec<Allpass>,
-    wet: f32,
+    dry_gain: f32,
+    wet_gain: f32,
 }
 
 impl Ambience {
@@ -393,6 +503,7 @@ impl Ambience {
         // result feel wide instead of centred.
         let stagger = if channel % 2 == 1 { 23 } else { 0 };
         let feedback = 0.62 + amount * 0.018;
+        let mix = (amount / MAX_EFFECT) * 0.32;
 
         Self {
             combs: Self::COMB_44K
@@ -403,7 +514,8 @@ impl Ambience {
                 .iter()
                 .map(|d| Allpass::new((*d as f32 * scale) as usize + stagger, 0.5))
                 .collect(),
-            wet: (amount / MAX_EFFECT) * 0.32,
+            dry_gain: (1.0 - mix).sqrt(),
+            wet_gain: mix.sqrt(),
         }
     }
 
@@ -417,7 +529,10 @@ impl Ambience {
         for a in &mut self.allpasses {
             wet = a.process(wet);
         }
-        x + wet * self.wet
+        // Constant power, not a linear blend: a linear crossfade drops the
+        // dry signal in proportion to the wet, so turning ambience up made
+        // everything quieter.
+        x * self.dry_gain + wet * self.wet_gain
     }
 
     fn reset(&mut self) {
@@ -430,6 +545,70 @@ impl Ambience {
     }
 }
 
+/* ---------------------------------------------------------------- limiter */
+
+/// Catches whatever the chain overshoots by, so peaks are ducked rather than
+/// squared off. Hard clipping is what makes a boosted signal sound cracked;
+/// this pulls the gain down for a few milliseconds instead.
+#[derive(Clone, Debug)]
+struct Limiter {
+    threshold: f32,
+    attack: f32,
+    release: f32,
+    env: f32,
+}
+
+impl Limiter {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            // Just under full scale, leaving room for the output stage.
+            threshold: 0.985,
+            // Fast enough to catch a transient, slow enough not to distort
+            // low frequencies by moving within one cycle.
+            attack: time_coefficient(sample_rate, 0.0015),
+            release: time_coefficient(sample_rate, 0.080),
+            env: 0.0,
+        }
+    }
+
+    /// Gain for one frame, from its loudest channel.
+    #[inline]
+    fn gain_for(&mut self, peak: f32) -> f32 {
+        let coeff = if peak > self.env { self.attack } else { self.release };
+        self.env = coeff * self.env + (1.0 - coeff) * peak;
+        if self.env > self.threshold {
+            self.threshold / self.env
+        } else {
+            1.0
+        }
+    }
+
+    fn reset(&mut self) {
+        self.env = 0.0;
+    }
+}
+
+/// Rounds off whatever the limiter could not catch in time.
+///
+/// A limiter needs a moment to react, so the very first transient can still
+/// overshoot. Hard clipping squares that off, which is the harsh sound;
+/// this curve bends smoothly toward full scale instead and never reaches it.
+/// Below the knee it is exactly the identity, so ordinary audio is untouched.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    const ROOM: f32 = 1.0 - KNEE;
+
+    let a = x.abs();
+    if a <= KNEE {
+        return x;
+    }
+    let over = a - KNEE;
+    // Slope is 1 at the knee, so there is no corner to hear.
+    let squashed = KNEE + ROOM * (over / (over + ROOM));
+    if x < 0.0 { -squashed } else { squashed }
+}
+
 /* --------------------------------------------------------------- processor */
 
 /// The whole chain applied to one stream.
@@ -438,6 +617,7 @@ pub struct Processor {
     sections: Vec<Vec<Biquad>>,
     ambience: Vec<Ambience>,
     compressor: Option<Compressor>,
+    limiter: Limiter,
     /// Side-signal multiplier: 1.0 leaves the image alone.
     width: f32,
     preamp: f32,
@@ -482,13 +662,15 @@ impl Processor {
             } else {
                 None
             },
+            limiter: Limiter::new(fs),
             // Widening only has meaning for a stereo pair.
             width: if channels == 2 {
                 1.0 + (s.surround / MAX_EFFECT) * 1.2
             } else {
                 1.0
             },
-            preamp: 10f32.powf(s.preamp_db / 20.0),
+            // The user's preamp, plus whatever headroom the boosts need.
+            preamp: 10f32.powf((s.preamp_db + s.headroom_db()) / 20.0),
             channels,
             bypass,
         }
@@ -540,10 +722,17 @@ impl Processor {
                 frame[1] = mid - side;
             }
 
-            // 5. Anything above can overshoot; clip rather than wrap or blow
-            //    up the output stage.
+            // 5. Anything above can overshoot. Duck it smoothly rather than
+            //    clipping, which is audible as harsh distortion.
             for x in frame.iter_mut() {
-                *x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+                if !x.is_finite() {
+                    *x = 0.0;
+                }
+            }
+            let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            let gain = self.limiter.gain_for(peak);
+            for x in frame.iter_mut() {
+                *x = soft_clip(*x * gain);
             }
         }
     }
@@ -561,6 +750,7 @@ impl Processor {
         if let Some(c) = &mut self.compressor {
             c.reset();
         }
+        self.limiter.reset();
     }
 }
 

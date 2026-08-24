@@ -1973,6 +1973,7 @@ dependencies = [
  "cpal",
  "ringbuf",
  "serde",
+ "windows 0.62.2",
 ]
 
 [[package]]
