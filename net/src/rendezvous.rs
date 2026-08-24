@@ -50,6 +50,12 @@ pub const RELAY_MAGIC: [u8; 4] = *b"MORX";
 /// room it belongs to.
 pub const RELAY_OVERHEAD: usize = 4 + 16;
 
+/// The largest payload a relay will carry: one audio packet, sealed.
+///
+/// Sized from the protocol rather than picked, so a packet that fits the wire
+/// cannot fail to fit the relay.
+pub const MAX_RELAY_PAYLOAD: usize = crate::protocol::MAX_PACKET;
+
 /// The default port a rendezvous server listens on.
 pub const DEFAULT_PORT: u16 = 45_780;
 
@@ -121,10 +127,19 @@ pub enum ToServer {
     },
     /// Still here. Also what keeps the router's mapping open, which is the
     /// real reason this is sent so often.
-    Keepalive { room: RoomId, role: Role },
+    Keepalive {
+        room: RoomId,
+        role: Role,
+    },
     /// Punching did not work; please carry the packets instead.
-    NeedRelay { room: RoomId, role: Role },
-    Bye { room: RoomId, role: Role },
+    NeedRelay {
+        room: RoomId,
+        role: Role,
+    },
+    Bye {
+        room: RoomId,
+        role: Role,
+    },
 }
 
 /// What the server says back.

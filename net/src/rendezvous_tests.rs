@@ -104,7 +104,13 @@ fn a_room_id_survives_json_as_hex() {
 
 #[test]
 fn a_malformed_room_id_is_refused() {
-    for bad in ["\"\"", "\"zz\"", "\"gggggggggggggggggggggggggggggggg\"", "\"abc\"", "5"] {
+    for bad in [
+        "\"\"",
+        "\"zz\"",
+        "\"gggggggggggggggggggggggggggggggg\"",
+        "\"abc\"",
+        "5",
+    ] {
         assert!(
             serde_json::from_str::<RoomId>(bad).is_err(),
             "{bad} was accepted"

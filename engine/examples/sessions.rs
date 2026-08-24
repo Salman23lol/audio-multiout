@@ -29,10 +29,7 @@ fn main() -> windows::core::Result<()> {
             "{ndev} active outputs
 "
         );
-        println!(
-            "{:<8} {:<28} {:<10} {}",
-            "PID", "PROCESS", "STATE", "ON DEVICE"
-        );
+        println!("{:<8} {:<28} {:<10} ON DEVICE", "PID", "PROCESS", "STATE");
         println!("{}", "-".repeat(90));
 
         for d in 0..ndev {
@@ -62,19 +59,19 @@ fn main() -> windows::core::Result<()> {
                 let state = ctl.GetState().map(|s| s.0).unwrap_or(-1);
 
                 let mut name = String::from("(system)");
-                if pid != 0 {
-                    if let Ok(h) = OpenProcess(
+                if pid != 0
+                    && let Ok(h) = OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
                         false,
                         pid,
-                    ) {
-                        let mut buf = [0u16; 260];
-                        let n = GetModuleBaseNameW(h, None, &mut buf);
-                        if n > 0 {
-                            name = String::from_utf16_lossy(&buf[..n as usize]);
-                        }
-                        let _ = windows::Win32::Foundation::CloseHandle(h);
+                    )
+                {
+                    let mut buf = [0u16; 260];
+                    let n = GetModuleBaseNameW(h, None, &mut buf);
+                    if n > 0 {
+                        name = String::from_utf16_lossy(&buf[..n as usize]);
                     }
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
                 }
                 println!(
                     "{pid:<8} {name:<28} {state:<10} {}",
