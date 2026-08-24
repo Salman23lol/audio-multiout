@@ -216,3 +216,81 @@ fn a_relay_buffer_that_is_too_small_is_an_error_not_a_panic() {
     let mut tiny = vec![0u8; 8];
     assert!(wrap_relay(&mut tiny, id, b"payload").is_err());
 }
+
+/* -------------------------------------------------------------- punching -- */
+
+#[test]
+fn the_punch_token_is_not_the_room_id() {
+    // Both come from the same key, and both travel in the clear. If they were
+    // the same value, seeing one on the wire would hand over the other.
+    let k = key();
+    assert_ne!(PunchToken::of(&k).0, RoomId::of(&k).0);
+}
+
+#[test]
+fn the_punch_token_is_not_the_key() {
+    let k = key();
+    assert_ne!(&PunchToken::of(&k).0[..], &k.as_bytes()[..16]);
+}
+
+#[test]
+fn both_sides_of_a_room_derive_the_same_token() {
+    let k = key();
+    let elsewhere = RoomKey::parse(&k.to_text()).unwrap();
+    assert_eq!(PunchToken::of(&k), PunchToken::of(&elsewhere));
+}
+
+#[test]
+fn a_punch_token_is_never_printed() {
+    // It ends up in log lines and bug reports otherwise.
+    let printed = format!("{:?}", PunchToken::of(&key()));
+    assert_eq!(printed, "PunchToken(hidden)");
+}
+
+#[test]
+fn a_probe_survives_the_round_trip() {
+    let token = PunchToken::of(&key());
+    for probe in [Probe::Ping, Probe::Pong] {
+        let mut wire = [0u8; PUNCH_LEN];
+        write_punch(&mut wire, probe, &token);
+        assert_eq!(read_punch(&wire), Some((probe, token)));
+    }
+}
+
+#[test]
+fn a_probe_is_told_apart_from_everything_else_on_the_socket() {
+    let id = RoomId::of(&key());
+    let control = encode(&ToServer::Keepalive {
+        room: id,
+        role: Role::Host,
+    })
+    .unwrap();
+    assert!(read_punch(&control).is_none());
+
+    let mut relayed = vec![0u8; RELAY_OVERHEAD + 4];
+    let n = wrap_relay(&mut relayed, id, b"beep").unwrap();
+    assert!(read_punch(&relayed[..n]).is_none());
+
+    let mut probe = [0u8; PUNCH_LEN];
+    write_punch(&mut probe, Probe::Ping, &PunchToken::of(&key()));
+    assert!(unwrap_relay(&probe).is_none());
+    assert!(decode::<ToServer>(&probe).is_err());
+}
+
+#[test]
+fn a_malformed_probe_is_refused_rather_than_guessed_at() {
+    let token = PunchToken::of(&key());
+    let mut good = [0u8; PUNCH_LEN];
+    write_punch(&mut good, Probe::Ping, &token);
+
+    // Wrong length either way.
+    assert!(read_punch(&good[..PUNCH_LEN - 1]).is_none());
+    let mut long = good.to_vec();
+    long.push(0);
+    assert!(read_punch(&long).is_none());
+
+    // A direction nobody has defined.
+    let mut odd = good;
+    odd[4] = 7;
+    assert!(read_punch(&odd).is_none());
+}

@@ -56,6 +56,74 @@ pub const RELAY_OVERHEAD: usize = 4 + 16;
 /// cannot fail to fit the relay.
 pub const MAX_RELAY_PAYLOAD: usize = crate::protocol::MAX_PACKET;
 
+/// Marks a hole-punching probe, which is neither a server message nor audio.
+pub const PUNCH_MAGIC: [u8; 4] = *b"MOP1";
+
+/// A probe: the marker, which way round it is, and the token proving the sender
+/// knows the room key.
+pub const PUNCH_LEN: usize = 4 + 1 + 16;
+
+/// Which half of a probe exchange a packet is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Probe {
+    /// Is anybody there?
+    Ping,
+    /// Yes, and I heard you.
+    Pong,
+}
+
+/// Proof that a prober knows the room key.
+///
+/// Without one, anybody who could guess a peer's address could send a probe and
+/// have the audio pointed at them. It is not a strong secret — it travels in the
+/// clear, so anyone watching the wire has it — but watching the wire is not the
+/// attack this is for, and the audio behind it is sealed regardless: an impostor
+/// who redirects the stream still cannot open a packet or complete a handshake.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PunchToken(pub [u8; 16]);
+
+impl PunchToken {
+    pub fn of(key: &RoomKey) -> Self {
+        let mut hasher = Blake2s::<U16>::new();
+        hasher.update(b"audio-multiout/punch-token/v1");
+        hasher.update(key.as_bytes());
+        let out = hasher.finalize();
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&out);
+        Self(token)
+    }
+}
+
+/// Never printed: a token in a log is a token in a bug report.
+impl std::fmt::Debug for PunchToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PunchToken(hidden)")
+    }
+}
+
+pub fn write_punch(out: &mut [u8; PUNCH_LEN], probe: Probe, token: &PunchToken) {
+    out[..4].copy_from_slice(&PUNCH_MAGIC);
+    out[4] = match probe {
+        Probe::Ping => 0,
+        Probe::Pong => 1,
+    };
+    out[5..].copy_from_slice(&token.0);
+}
+
+pub fn read_punch(datagram: &[u8]) -> Option<(Probe, PunchToken)> {
+    if datagram.len() != PUNCH_LEN || datagram[..4] != PUNCH_MAGIC {
+        return None;
+    }
+    let probe = match datagram[4] {
+        0 => Probe::Ping,
+        1 => Probe::Pong,
+        _ => return None,
+    };
+    let mut token = [0u8; 16];
+    token.copy_from_slice(&datagram[5..]);
+    Some((probe, PunchToken(token)))
+}
+
 /// The default port a rendezvous server listens on.
 pub const DEFAULT_PORT: u16 = 45_780;
 

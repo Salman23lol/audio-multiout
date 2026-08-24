@@ -24,7 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::rendezvous::{self, FromServer, MAX_RELAY_PAYLOAD, Role, RoomId, ToServer};
+use crate::rendezvous::{
+    self, FromServer, MAX_RELAY_PAYLOAD, PUNCH_LEN, Probe, PunchToken, Role, RoomId, ToServer,
+};
 
 /// How often to tell the server we are still here.
 ///
@@ -34,6 +36,14 @@ pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 /// How long the reader waits before looking up to do its housekeeping.
 const POLL: Duration = Duration::from_millis(250);
+
+/// How often a probe goes out while punching.
+///
+/// Frequent, and only for a few seconds: this is a burst, not a background
+/// activity. Both sides have to be probing at roughly the same moment for a
+/// mapping to open, so being early and giving up early is worse than being
+/// eager.
+const PROBE_EVERY: Duration = Duration::from_millis(150);
 
 /// Where the conversation with the server has got to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +101,7 @@ pub struct Rendezvous {
     server: SocketAddr,
     room: RoomId,
     role: Role,
+    token: PunchToken,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
@@ -109,6 +120,7 @@ impl Rendezvous {
         server: SocketAddr,
         room: RoomId,
         role: Role,
+        token: PunchToken,
         private: Vec<SocketAddr>,
         on_peer: impl FnMut(&[u8]) + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -135,7 +147,11 @@ impl Rendezvous {
                 let socket = Arc::clone(&socket);
                 let shared = Arc::clone(&shared);
                 let stop = Arc::clone(&stop);
-                move || read_loop(socket, server, room, role, private, shared, stop, on_peer)
+                move || {
+                    read_loop(
+                        socket, server, room, role, token, private, shared, stop, on_peer,
+                    )
+                }
             })?;
 
         Ok(Self {
@@ -143,6 +159,7 @@ impl Rendezvous {
             server,
             room,
             role,
+            token,
             shared,
             stop,
             reader: Some(reader),
@@ -239,6 +256,41 @@ impl Rendezvous {
         self.socket.send_to(payload, to).map(|_| ())
     }
 
+    /// Try to open a direct path to the other side.
+    ///
+    /// Both peers send probes to every address the other might be at. Neither
+    /// probe gets through on its own — the first one out is dropped by the far
+    /// router, which has never heard of us — but sending it opens a mapping on
+    /// *our* router, so the probe coming the other way finds a hole waiting.
+    /// That is the whole trick, and it is why both sides have to be doing it at
+    /// once.
+    ///
+    /// Returns the address that answered, or `None` after asking the server to
+    /// relay instead.
+    pub fn punch(&self, peer: &Peer, patience: Duration) -> Option<SocketAddr> {
+        let candidates = peer.candidates();
+        let mut probe = [0u8; PUNCH_LEN];
+        rendezvous::write_punch(&mut probe, Probe::Ping, &self.token);
+
+        let deadline = Instant::now() + patience;
+        while Instant::now() < deadline {
+            if let Some(found) = self.direct_address() {
+                return Some(found);
+            }
+            for address in &candidates {
+                let _ = self.probe(*address, &probe);
+            }
+            std::thread::sleep(PROBE_EVERY);
+        }
+
+        // One last look: an answer can arrive during the final wait.
+        if let Some(found) = self.direct_address() {
+            return Some(found);
+        }
+        self.request_relay();
+        None
+    }
+
     /// Say goodbye and stop reading. Idempotent.
     pub fn stop(&mut self) {
         if self.stop.swap(true, Ordering::SeqCst) {
@@ -270,6 +322,7 @@ fn read_loop(
     server: SocketAddr,
     room: RoomId,
     role: Role,
+    token: PunchToken,
     private: Vec<SocketAddr>,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
@@ -290,6 +343,8 @@ fn read_loop(
                     if id == room {
                         on_peer(payload);
                     }
+                } else if let Some((probe, said)) = rendezvous::read_punch(datagram) {
+                    answer_probe(&socket, &shared, &token, from, probe, said);
                 } else if from == server
                     && let Ok(message) = rendezvous::decode::<FromServer>(datagram)
                 {
@@ -319,6 +374,43 @@ fn read_loop(
             };
             send(&socket, server, &message);
         }
+    }
+}
+
+/// A probe arrived. If it is genuine, the path it came over works.
+///
+/// Genuine means it carries the token, which means the sender knows the room
+/// key. Without that check, anybody who guessed an address could point a room's
+/// audio at themselves.
+fn answer_probe(
+    socket: &UdpSocket,
+    shared: &Shared,
+    ours: &PunchToken,
+    from: SocketAddr,
+    probe: Probe,
+    said: PunchToken,
+) {
+    if said != *ours {
+        return;
+    }
+
+    if probe == Probe::Ping {
+        // Answer before recording anything: the other side is waiting on this
+        // to learn that its own path works.
+        let mut pong = [0u8; PUNCH_LEN];
+        rendezvous::write_punch(&mut pong, Probe::Pong, ours);
+        let _ = socket.send_to(&pong, from);
+    }
+
+    // Either kind proves it: a packet from that address reached us, which is
+    // the only thing an address can be trusted for.
+    let mut direct = shared.direct.lock().unwrap();
+    if direct.is_none() {
+        // First answer wins, and the candidates are tried in the order that
+        // makes the first answer the best one — a peer on the same LAN replies
+        // before a round trip through the internet can finish.
+        *direct = Some(from);
+        shared.relaying.store(false, Ordering::Relaxed);
     }
 }
 
