@@ -16,6 +16,8 @@ const S = {
   log: [],
   settings: {},
   keyNames: [],
+  // Per-application routing, read only while its page is open.
+  appSessions: [],
   // UI-only
   view: "dashboard",
   profileIndex: 0,
@@ -30,6 +32,7 @@ const S = {
 let saveTimer = null;
 let pollTimer = null;
 let meterTimer = null;
+let watchdogTimer = null;
 
 /* ------------------------------------------------------------------ utils */
 
@@ -175,28 +178,98 @@ function say(text, ok = false) {
 
 /* --------------------------------------------------------------- backend */
 
-async function refresh() {
-  const [devices, audio, keys, keysStatus, stats, log, settings] = await Promise.all([
-    invoke("list_devices").catch(() => S.devices),
+/// Ticks until the slow half of the state is read again.
+let slowCountdown = 0;
+
+/// Read the backend state into `S`.
+///
+/// It is split by how fast each thing can actually change. Enumerating output
+/// devices walks the WASAPI endpoint list *and* asks every endpoint for its
+/// mix format; doing that once a second, for a list that only changes when
+/// somebody plugs in a headset, was most of what the app cost while idle.
+/// The poll takes the cheap half every second and the rest every few seconds;
+/// anything the user just did passes `force` and gets everything at once.
+async function refresh(force = true) {
+  const [audio, keysStatus, stats, settings] = await Promise.all([
     invoke("status").catch(() => S.audio),
-    invoke("keys_config").catch(() => S.keys),
     invoke("keys_status").catch(() => S.keysStatus),
     invoke("app_stats").catch(() => S.stats),
-    invoke("activity_log").catch(() => S.log),
     invoke("get_settings").catch(() => S.settings),
   ]);
-  S.devices = devices;
   S.audio = audio;
-  S.keys = keys;
   S.keysStatus = keysStatus;
   S.stats = stats;
-  S.log = log;
   S.settings = settings;
+
+  if (force || slowCountdown-- <= 0) {
+    slowCountdown = 5;
+    const [devices, keys, log] = await Promise.all([
+      invoke("list_devices").catch(() => S.devices),
+      invoke("keys_config").catch(() => S.keys),
+      invoke("activity_log").catch(() => S.log),
+    ]);
+    S.devices = devices;
+    S.keys = keys;
+    S.log = log;
+  }
+
+  if (S.view === "apps") await refreshApps(true);
   if (settings.latency_ms) S.latency = settings.latency_ms;
+  if (settings.theme && document.documentElement.dataset.theme !== settings.theme) {
+    applyTheme(settings.theme);
+  }
 
   // Adopt whatever the engine is actually feeding.
   if (audio.running) S.selectedDevices = new Set(audio.levels.map((l) => l.name));
 }
+
+/* ------------------------------------------------------------ live values --
+ *
+ * A handful of readouts move on their own every second. Re-rendering the page
+ * for them would rebuild the DOM — and restart every CSS animation on it —
+ * once a second, which is what made the app look like it was reloading. They
+ * are written straight into their own elements instead.
+ */
+
+const LIVE = {
+  cpu: () => `${S.stats.cpu_percent.toFixed(1)}%`,
+  uptime: () => S.stats.uptime,
+  memory: () => `${S.stats.memory_mb.toFixed(1)} MB`,
+  dropped: () => String(S.audio.dropped),
+  gaps: () => String(S.audio.gaps),
+  resamplers: () => String(S.audio.levels.filter((l) => l.rate_converted).length),
+  health: () =>
+    S.audio.levels.reduce((a, l) => a + l.underruns, 0) === 0 ? "Good" : "Rebuffering",
+  seen: () => String(S.keysStatus.seen),
+  remapped: () => String(S.keysStatus.remapped),
+};
+
+function tickLive() {
+  for (const el of document.querySelectorAll("[data-live]")) {
+    const f = LIVE[el.dataset.live];
+    if (!f) continue;
+    const v = f();
+    if (el.textContent !== v) el.textContent = v;
+  }
+}
+
+/// Everything the views actually read, minus the values above. When this is
+/// unchanged there is nothing to redraw.
+function stateSignature() {
+  const a = S.audio;
+  const k = S.keysStatus;
+  return JSON.stringify([
+    S.view, S.profileIndex, S.selectedKey, editingLayer, S.message, S.messageOk,
+    [...S.selectedDevices], S.latency, [...S.busy],
+    S.devices, S.keys, S.settings, S.log, S.routing, S.stats.version,
+    a.running, a.source_name, a.latency_ms,
+    a.levels.map((l) => [l.name, l.rate_converted, l.muted, l.gain, l.delay_ms]),
+    k.running, k.foreground, k.profile, k.layers,
+    S.appSessions,
+  ]);
+}
+
+let lastSignature = null;
 
 function scheduleKeysSave() {
   clearTimeout(saveTimer);
@@ -249,14 +322,90 @@ const countTapHold = () =>
 
 /* ------------------------------------------------------------------- nav */
 
+/* ---------------------------------------------------------------- themes */
+//
+// Five, and each one has to earn its place: its own palette, its own motion —
+// how fast things move, how they ease, how much they glow — and one signature
+// detail that belongs to it alone. All of that lives in themes.css, so
+// switching changes how the interface behaves, not just what colour it is.
+
+const THEMES = [
+  { id: "midnight", name: "Midnight",
+    note: "Deep navy, quiet blue light. The calm default.",
+    swatch: ["#080b10", "#131a24", "#3b82f6", "#60a5fa", "#4ade80"] },
+  { id: "graphite", name: "Graphite",
+    note: "Monochrome and mechanical. Square corners, and motion that takes no time at all.",
+    swatch: ["#0d0d0d", "#1c1c1c", "#6f6f6f", "#d4d4d4", "#ffffff"] },
+  { id: "nord", name: "Nord",
+    note: "Arctic and desaturated. Panels are frosted glass that blurs what is behind them.",
+    swatch: ["#2e3440", "#3b4252", "#5e81ac", "#88c0d0", "#a3be8c"] },
+  { id: "daylight", name: "Daylight",
+    note: "The light one. Real shadows, and surfaces that lift under the pointer.",
+    swatch: ["#eef1f6", "#ffffff", "#2563eb", "#7c3aed", "#16a34a"] },
+  { id: "synthwave", name: "Synthwave",
+    note: "Neon on violet, with a scanline crossing the window.",
+    swatch: ["#14082a", "#251349", "#b14aff", "#ff2d95", "#00f0b5"] },
+];
+
+function applyTheme(name) {
+  const theme = THEMES.some((t) => t.id === name) ? name : "midnight";
+  document.documentElement.dataset.theme = theme;
+  S.settings.theme = theme;
+}
+
+async function chooseTheme(name) {
+  applyTheme(name);
+  try {
+    await invoke("set_theme", { theme: name });
+  } catch (e) {
+    S.message = String(e);
+  }
+  render();
+}
+
+/// The title-bar button steps through the themes, for trying them quickly.
+function cycleTheme() {
+  const i = THEMES.findIndex((t) => t.id === (S.settings.theme || "midnight"));
+  chooseTheme(THEMES[(i + 1) % THEMES.length].id);
+}
+
+function themePanel() {
+  const body = h("div", "panel-body");
+  const grid = h("div", "theme-grid");
+
+  for (const t of THEMES) {
+    const card = h("button", `theme-card${S.settings.theme === t.id ? " active" : ""}`);
+    // The preview is painted in the theme's own colours, so the card shows
+    // what it is rather than describing it.
+    const strip = h("div", "theme-swatch");
+    strip.style.background = t.swatch[0];
+    t.swatch.slice(1).forEach((c, i) => {
+      const bar = document.createElement("i");
+      bar.style.background = c;
+      bar.style.height = `${28 + i * 9}px`;
+      strip.append(bar);
+    });
+    card.append(strip);
+
+    const title = h("div", "theme-name");
+    title.append(h("span", null, t.name));
+    if (S.settings.theme === t.id) title.append(icon("check", 13));
+    card.append(title);
+    card.append(h("div", "theme-note", t.note));
+
+    card.addEventListener("click", () => chooseTheme(t.id));
+    grid.append(card);
+  }
+
+  body.append(grid);
+  return panel("THEME", "sun", [], body);
+}
+
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: "home" },
   { id: "audio", label: "Audio", icon: "speaker" },
-  { group: "KEYBOARD" },
-  { id: "mapper", label: "Mapper", icon: "keyboard" },
-  { id: "macros", label: "Macros", icon: "macro" },
-  { id: "layers", label: "Layers", icon: "layers" },
-  { id: "taphold", label: "Tap & Hold", icon: "taphold" },
+  { id: "apps", label: "Apps", icon: "apps" },
+  { id: "keyboard", label: "Keyboard", icon: "keyboard" },
   { sep: true },
   { id: "profiles", label: "Profiles", icon: "profiles" },
   { id: "activity", label: "Activity Log", icon: "log" },
@@ -267,7 +416,17 @@ const NAV = [
 
 function renderNav() {
   const nav = document.getElementById("nav");
-  nav.innerHTML = "";
+
+  // Rebuilding the sidebar restarts any animation a theme puts on the active
+  // item, so once it is built only the highlight moves.
+  if (nav.dataset.built) {
+    for (const b of nav.querySelectorAll("[data-view]")) {
+      b.classList.toggle("active", b.dataset.view === S.view);
+    }
+    return;
+  }
+  nav.dataset.built = "1";
+
   for (const item of NAV) {
     if (item.group) {
       nav.append(h("div", "nav-group", item.group));
@@ -275,6 +434,7 @@ function renderNav() {
       nav.append(h("div", "nav-sep"));
     } else {
       const b = h("button", `nav-item${S.view === item.id ? " active" : ""}`);
+      b.dataset.view = item.id;
       b.append(icon(item.icon, 17), h("span", null, item.label));
       b.addEventListener("click", () => {
         S.view = item.id;
@@ -372,18 +532,34 @@ const U = {
   ],
 };
 
-/// Every key that has a mapping anywhere in the edited profile, so the board
-/// can show at a glance what is configured.
+/// What each key does in the map currently being edited, so the board itself
+/// is the overview: colour says what kind of thing it is, a corner dot says it
+/// also has a double-tap action.
+///
+/// `editingLayer` is -1 for the base map, otherwise an index into `layers`.
 function mappedKeys() {
-  const set = new Set();
+  const marks = new Map();
   const p = editedProfile();
-  if (!p) return set;
-  for (const r of p.remaps) set.add(r.from);
-  for (const l of p.layers) {
-    set.add(l.trigger);
-    for (const r of l.remaps) set.add(r.from);
+  if (!p) return marks;
+
+  const rules = editingLayer === -1 ? p.remaps : (p.layers[editingLayer]?.remaps ?? []);
+  for (const r of rules) {
+    marks.set(r.from, {
+      kind: r.to.kind === "text" ? "macro" : r.to.kind === "block" ? "blocked" : "remap",
+      dbl: !!r.on_double,
+      off: r.enabled === false,
+    });
   }
-  return set;
+
+  // Layer keys live on the base map, so that is the only place they show.
+  if (editingLayer === -1) {
+    for (const l of p.layers) {
+      if (!marks.has(l.trigger)) {
+        marks.set(l.trigger, { kind: "trigger", dbl: false, off: l.enabled === false });
+      }
+    }
+  }
+  return marks;
 }
 
 function findRemap(keyName) {
@@ -435,8 +611,16 @@ function keyCap(spec, mapped) {
     k.title = "Fn is handled by the keyboard itself and never reaches Windows";
     return k;
   }
-  if (mapped.has(keyName)) k.classList.add("mapped");
+  const mark = mapped.get ? mapped.get(keyName) : null;
+  if (mark) {
+    k.classList.add("mapped", mark.kind);
+    if (mark.off) k.classList.add("off");
+    // A dot rather than a second colour: the key already carries one.
+    if (mark.dbl) k.append(h("span", "dbl-dot"));
+  }
   if (keyName === S.selectedKey) k.classList.add("selected");
+  if (pressedKeys.has(keyName)) k.classList.add("pressed");
+  k.dataset.key = keyName;
   k.title = keyName;
   k.addEventListener("click", () => {
     S.selectedKey = keyName;
@@ -739,20 +923,22 @@ function routingPanel() {
     S.audio.levels.reduce((a, l) => a + l.underruns, 0) === 0 ? "Good" : "Rebuffering";
   const items = [
     ["resample", "Engine", S.audio.running ? "Running" : "Stopped", "green"],
-    ["cpu", "CPU Usage", `${S.stats.cpu_percent.toFixed(1)}%`, "blue"],
+    ["cpu", "CPU Usage", LIVE.cpu(), "blue", "cpu"],
     ["gauge", "Latency", `${S.audio.latency_ms ?? S.latency}.0 ms`, "purple"],
-    ["drop", "Dropouts", String(S.audio.dropped), "amber"],
-    ["resample", "Resamplers", String(S.audio.levels.filter((l) => l.rate_converted).length), "blue"],
-    ["health", "Buffer Health", health, "green"],
+    ["drop", "Dropouts", LIVE.dropped(), "amber", "dropped"],
+    ["resample", "Resamplers", LIVE.resamplers(), "blue", "resamplers"],
+    ["health", "Buffer Health", health, "green", "health"],
   ];
-  for (const [ic, k, val, tone] of items) {
+  for (const [ic, k, val, tone, live] of items) {
     const cell = h("div", "metric");
     const i = icon(ic, 17, "ico");
     i.style.color = `var(--${tone}-bright)`;
     cell.append(i);
     const t = h("div");
     t.append(h("div", "k", k));
-    t.append(h("div", "v", val));
+    const v = h("div", "v", val);
+    if (live) v.dataset.live = live;
+    t.append(v);
     cell.append(t);
     m.append(cell);
   }
@@ -775,11 +961,11 @@ function mapperPanel() {
 
   const p = panel("KEYBOARD MAPPER", "keyboard", [
     btn("btn primary sm", "Open Mapper", () => {
-      S.view = "mapper";
+      S.view = "keyboard";
       render();
     }),
     btn("icon-btn", null, () => {
-      S.view = "mapper";
+      S.view = "keyboard";
       render();
     }, "more", 16),
   ], body);
@@ -883,15 +1069,17 @@ function systemPanel() {
     ["resample", "Audio Engine", S.audio.running ? "Running" : "Stopped", S.audio.running],
     ["keyboard", "Keyboard Engine", S.keysStatus.running ? "Running" : "Stopped", S.keysStatus.running],
     ["power", "App Mode", "Background", null],
-    ["clock", "Uptime", S.stats.uptime, null],
-    ["memory", "Memory Usage", `${S.stats.memory_mb.toFixed(1)} MB`, null],
+    ["clock", "Uptime", LIVE.uptime(), null, "uptime"],
+    ["memory", "Memory Usage", LIVE.memory(), null, "memory"],
     ["windows", "Windows Startup", S.settings.start_with_windows ? "Enabled" : "Disabled", S.settings.start_with_windows],
   ];
-  for (const [ic, k, v, good] of rows) {
+  for (const [ic, k, v, good, live] of rows) {
     const r = h("div", "status-row");
     r.append(icon(ic, 15, "ico"));
     r.append(h("div", "k", k));
-    r.append(h("div", `v ${good === true ? "good" : good === false ? "dim" : "dim"}`, v));
+    const val = h("div", `v ${good === true ? "good" : good === false ? "dim" : "dim"}`, v);
+    if (live) val.dataset.live = live;
+    r.append(val);
     body.append(r);
   }
   return panel("SYSTEM STATUS", null, [], body);
@@ -903,8 +1091,8 @@ function quickPanel() {
   const actions = [
     ["speaker", "Add Output", () => (S.view = "audio")],
     ["sliders", "Open Mixer", () => (S.view = "audio")],
-    ["key", "Map Key", () => (S.view = "mapper")],
-    ["macro", "Create Macro", () => (S.view = "macros")],
+    ["key", "Map Key", () => (S.view = "keyboard")],
+    ["macro", "Create Macro", () => (S.view = "keyboard")],
     ["switchIcon", "Switch Profile", () => (S.view = "profiles")],
     ["gear", "App Settings", () => (S.view = "settings")],
   ];
@@ -939,20 +1127,21 @@ function controlsPanel() {
 
 /* ----------------------------------------------------------- audio view */
 //
-// Outputs, mixer and engine settings used to be three pages, which meant
-// ticking a device on one screen and walking to another to see whether it was
-// actually producing sound. They are one job, so they are one page: the level
-// meter now lives on the device row it belongs to.
+// One page for the whole signal path: where audio is captured, what happens
+// to it, and which devices hear the result. Laid out in that order, because
+// that is the order it actually travels in.
 
 /// Meter elements by device name, so the fast tick can update levels without
 /// re-rendering the page and stealing focus from the controls.
 let meterRefs = new Map();
+/// Live source level, refreshed by the same tick.
+let sourceMeter = null;
 
 function viewAudio() {
   const v = document.createDocumentFragment();
   v.append(pageHead("Audio", "Route one device's audio to as many outputs as you like"));
 
-  v.append(flowStrip());
+  v.append(flowHero());
 
   const grid = h("div", "audio-grid");
   grid.append(sourcePanel());
@@ -963,6 +1152,338 @@ function viewAudio() {
   v.append(healthPanel());
   return v;
 }
+
+function currentSourceName() {
+  return (
+    S.sourceName ||
+    S.audio.source_name ||
+    S.devices.find((d) => d.is_default)?.name ||
+    ""
+  );
+}
+
+/* ------------------------------------------------------------ flow hero -- */
+
+/// The signal path as three stages. Answers "where is this coming from and
+/// where is it going" at a glance — the question the outputs list alone never
+/// answered, because the source keeps playing to its own device regardless.
+function flowHero() {
+  const running = S.audio.running;
+  const names = S.audio.levels.map((l) => l.name);
+  const eq = ensureEq();
+
+  const wrap = h("div", "flow-hero");
+
+  // --- capture
+  const from = h("div", `flow-card${running ? " live" : ""}`);
+  from.append(flowHead("activity", "Capturing from"));
+  from.append(h("div", "flow-title", currentSourceName() || "—"));
+  from.append(h("div", "flow-meta", S.audio.source_detail || "not running"));
+
+  const sig = h("div", "flow-sig");
+  const sigBar = h("div", "bar");
+  const sigFill = h("span");
+  sigBar.append(sigFill);
+  const sigText = h("span", "db", running ? "—" : "stopped");
+  sig.append(sigBar, sigText);
+  from.append(sig);
+  sourceMeter = running ? { fill: sigFill, db: sigText } : null;
+  wrap.append(from);
+
+  wrap.append(flowLink(running));
+
+  // --- processing
+  const active = [];
+  if (eq.enabled) {
+    if (eq.gains_db.some((g) => Math.abs(g) > 0.01)) active.push("EQ");
+    for (const [key, label] of EQ_EFFECTS) {
+      if (eq[key] > 0) active.push(`${label.split(" ")[0]} ${Math.round(eq[key])}`);
+    }
+  }
+  const proc = h("div", `flow-card${active.length ? " live accent" : ""}`);
+  proc.append(flowHead("sliders", "Processing"));
+  proc.append(h("div", "flow-title", active.length ? "Enhanced" : "Bypassed"));
+  const chips = h("div", "flow-chips");
+  if (active.length) {
+    for (const a of active.slice(0, 5)) chips.append(h("span", "flow-chip", a));
+  } else {
+    chips.append(h("span", "flow-meta", "audio passes through untouched"));
+  }
+  proc.append(chips);
+  wrap.append(proc);
+
+  wrap.append(flowLink(running && names.length > 0));
+
+  // --- outputs
+  const to = h("div", `flow-card${names.length ? " live" : ""}`);
+  to.append(flowHead("speaker", `Sending to ${names.length}`));
+  to.append(
+    h("div", "flow-title", names.length ? `${names.length} device${names.length === 1 ? "" : "s"}` : "Nothing"),
+  );
+  const list = h("div", "flow-outs");
+  if (names.length) {
+    for (const n of names) {
+      const row = h("div", "flow-out");
+      row.append(h("span", "dot green"), h("span", null, n));
+      list.append(row);
+    }
+  } else {
+    list.append(h("div", "flow-meta", "tick an output below"));
+  }
+  to.append(list);
+  wrap.append(to);
+
+  const box = h("div", "flow-wrap");
+  box.append(wrap);
+  box.append(
+    h("div", "flow-note",
+      "The captured device keeps playing to its own speakers or headphones as " +
+      "well. Outputs are extra copies, not a replacement — to silence the " +
+      "original, send Windows to a device you do not listen to."),
+  );
+  return box;
+}
+
+function flowHead(iconName, label) {
+  const head = h("div", "flow-card-head");
+  head.append(icon(iconName, 14));
+  head.append(h("span", null, label));
+  return head;
+}
+
+/// The animated dashes between stages; they stop when nothing is flowing.
+function flowLink(active) {
+  const link = h("div", `flow-link${active ? " active" : ""}`);
+  link.innerHTML =
+    '<svg viewBox="0 0 60 8" preserveAspectRatio="none" aria-hidden="true">' +
+    '<path d="M0 4 H60" stroke="currentColor" stroke-width="1.5" ' +
+    'stroke-dasharray="4 4" fill="none" vector-effect="non-scaling-stroke"/>' +
+    "</svg>";
+  return link;
+}
+
+/* --------------------------------------------------------------- source -- */
+
+function sourcePanel() {
+  const body = h("div", "panel-body");
+  const running = S.audio.running;
+
+  const f = h("div", "field");
+  f.append(h("label", null, "Capture from"));
+  f.append(
+    dropdown(
+      S.devices.map((d) => ({
+        value: d.name,
+        label: d.is_default ? `${d.name}  (default)` : d.name,
+        detail: d.detail,
+      })),
+      currentSourceName(),
+      (val) => {
+        S.sourceName = val;
+        // Mirroring the source onto itself would double it.
+        S.selectedDevices.delete(val);
+        render();
+      },
+      { disabled: running, wide: true },
+    ),
+  );
+  body.append(f);
+
+  const spec = h("div", "spec-table");
+  for (const [k, val] of [
+    ["Format", S.audio.source_detail || "—"],
+    ["Engine", "WASAPI Loopback"],
+    ["Outputs", `${S.audio.levels.length} active`],
+  ]) {
+    const r = h("div", "spec-row");
+    r.append(h("span", "k", k), h("span", "v", val));
+    spec.append(r);
+  }
+  body.append(spec);
+
+  const sub = h("div", "sub-head");
+  sub.append(h("span", null, "Buffer"));
+  sub.append(h("span", "buf-value", `${S.latency} ms`));
+  body.append(sub);
+
+  const range = document.createElement("input");
+  range.type = "range";
+  range.min = "20";
+  range.max = "300";
+  range.step = "10";
+  range.value = String(S.latency);
+  range.className = "buf-range";
+  range.disabled = running;
+  range.addEventListener("input", () => {
+    S.latency = Number(range.value);
+    const out = body.querySelector(".buf-value");
+    if (out) out.textContent = `${S.latency} ms`;
+  });
+  body.append(range);
+  body.append(
+    h("div", "hint",
+      running
+        ? "Stop routing to change the buffer."
+        : "Lower is tighter sync between devices; higher is safer against dropouts."),
+  );
+
+  const actions = h("div", "transport");
+  if (running) {
+    actions.append(btn("btn danger", "Stop", stopAudio, "stop", 15));
+    actions.append(btn("btn", "Restart", restartEngines, "restart", 15));
+  } else {
+    actions.append(btn("btn primary", "Start routing", startAudio, "speaker", 15));
+  }
+  actions.append(btn("btn", "Rescan", async () => {
+    await refresh();
+    render();
+  }, "refresh", 15));
+  body.append(actions);
+
+  return panel("SOURCE", "activity", [], body);
+}
+
+/* -------------------------------------------------------------- outputs -- */
+
+function outputsPanel() {
+  const body = h("div", "panel-body");
+  meterRefs = new Map();
+
+  const src = currentSourceName();
+  const targets = S.devices.filter((d) => d.name !== src);
+  const grid = h("div", "out-grid");
+
+  for (const d of S.devices) {
+    grid.append(outputCard(d, d.name === src));
+  }
+  body.append(grid);
+  if (!targets.length) {
+    body.append(h("div", "empty", "No other output devices are available."));
+  }
+
+  const count = `${S.selectedDevices.size} of ${targets.length}`;
+  return panel("OUTPUTS", "speaker", [h("span", "count", count)], body);
+}
+
+function outputCard(d, isSource) {
+  const on = S.selectedDevices.has(d.name);
+  const lvl = S.audio.levels.find((l) => l.name === d.name);
+
+  const card = h("div", `out-card${on ? " on" : ""}${isSource ? " is-source" : ""}`);
+
+  const top = h("label", "out-card-top");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = on;
+  box.disabled = isSource || S.busy.has(d.name);
+  box.addEventListener("change", () => toggleTarget(d.name, box.checked));
+  top.append(box);
+
+  const ic = h("div", "out-ico");
+  ic.append(icon(isSource ? "activity" : deviceIcon(d.name), 16));
+  top.append(ic);
+
+  const text = h("div", "out-text");
+  const nameRow = h("div", "out-top");
+  nameRow.append(h("span", "out-name", d.name));
+  if (isSource) nameRow.append(h("span", "tag", "source"));
+  else if (lvl?.rate_converted) nameRow.append(h("span", "tag", "converted"));
+  text.append(nameRow);
+  text.append(h("div", "out-sub", lvl?.detail || d.detail));
+  top.append(text);
+  card.append(top);
+
+  const meter = h("div", "out-meter");
+  const bar = h("div", "bar");
+  const fill = h("span");
+  bar.append(fill);
+  const db = h("span", "db", "—");
+  meter.append(bar, db);
+  card.append(meter);
+
+  if (lvl) {
+    meterRefs.set(d.name, { fill, db });
+    card.append(deviceControls(d.name, lvl));
+  } else {
+    meter.classList.add("idle");
+    db.textContent = isSource ? "" : on ? "waiting" : "off";
+  }
+  return card;
+}
+
+/// Volume, mute and delay for one live output.
+///
+/// Delay exists for Bluetooth: a wireless headset runs well behind a wired
+/// device, and holding the wired one back is the only way to line them up.
+function deviceControls(name, lvl) {
+  const wrap = h("div", "dev-ctl");
+  wrap.addEventListener("click", (e) => e.preventDefault());
+
+  const mute = h("button", `dev-mute${lvl.muted ? " on" : ""}`);
+  mute.append(icon(lvl.muted ? "speakerOff" : "speaker", 14));
+  mute.title = lvl.muted ? "Unmute" : "Mute";
+  mute.addEventListener("click", () => setTarget(name, { muted: !lvl.muted }));
+  wrap.append(mute);
+
+  const vol = document.createElement("input");
+  vol.type = "range";
+  vol.className = "dev-vol";
+  vol.min = "0";
+  vol.max = "150";
+  vol.step = "5";
+  vol.value = String(lvl.gain_pct);
+  vol.disabled = lvl.muted;
+  vol.title = "Volume";
+  const volNum = h("span", "dev-num", `${lvl.gain_pct}%`);
+  vol.addEventListener("input", () => {
+    volNum.textContent = `${vol.value}%`;
+    setTarget(name, { gain: Number(vol.value) / 100 }, true);
+  });
+  wrap.append(vol, volNum);
+
+  const delay = document.createElement("input");
+  delay.type = "range";
+  delay.className = "dev-delay";
+  delay.min = "0";
+  delay.max = "300";
+  delay.step = "5";
+  delay.value = String(lvl.delay_ms);
+  delay.title = "Hold this device back, to line it up with a slower one";
+  const delayNum = h("span", "dev-num", `${lvl.delay_ms} ms`);
+  delay.addEventListener("input", () => {
+    delayNum.textContent = `${delay.value} ms`;
+    setTarget(name, { delay_ms: Number(delay.value) }, true);
+  });
+  wrap.append(h("span", "dev-sep", "delay"), delay, delayNum);
+
+  return wrap;
+}
+
+let targetTimer = null;
+
+/// Send one device's settings. Dragging is debounced; a click is not.
+async function setTarget(name, change, debounce = false) {
+  const send = async () => {
+    try {
+      await invoke("set_target_config", {
+        name,
+        gain: change.gain ?? null,
+        muted: change.muted ?? null,
+        delayMs: change.delay_ms ?? null,
+      });
+      S.message = null;
+    } catch (e) {
+      S.message = String(e);
+    }
+    await refresh();
+    render();
+  };
+  clearTimeout(targetTimer);
+  if (debounce) targetTimer = setTimeout(send, 150);
+  else await send();
+}
+
+/* ------------------------------------------------------------ equaliser -- */
 
 // Centre frequencies, matching multiout_engine::dsp::BANDS_HZ.
 const EQ_BANDS = [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -976,6 +1497,16 @@ const EQ_PRESETS = {
   "V-shape": [6, 5, 2, 0, -2, -2, 0, 3, 5, 6],
   Podcast:   [-6, -4, 0, 3, 4, 3, 2, 0, -1, -2],
 };
+
+// The five voicing effects, dialled 0..10 like the sliders people already
+// know from FxSound.
+const EQ_EFFECTS = [
+  ["clarity", "Clarity", "Lifts presence so detail cuts through."],
+  ["ambience", "Ambience", "A small room around the sound."],
+  ["surround", "Surround Sound", "Widens the stereo image. Needs stereo material — centred or mono audio has nothing to widen."],
+  ["dynamic_boost", "Dynamic Boost", "Brings quiet passages up toward the loud."],
+  ["bass_boost", "Bass Boost", "A shelf under the low end."],
+];
 
 function eqLabel(hz) {
   return hz >= 1000 ? `${hz / 1000}k` : String(Math.round(hz));
@@ -992,30 +1523,67 @@ function saveEq() {
     } catch (e) {
       S.message = String(e);
     }
+    drawEqCurve();
   }, 120);
 }
-
-// The five voicing effects, dialled 0..10 like the sliders people already
-// know from FxSound.
-const EQ_EFFECTS = [
-  ["clarity", "Clarity", "Lifts presence so detail cuts through."],
-  ["ambience", "Ambience", "A small room around the sound."],
-  ["surround", "Surround Sound", "Widens the stereo image."],
-  ["dynamic_boost", "Dynamic Boost", "Brings quiet passages up toward the loud."],
-  ["bass_boost", "Bass Boost", "A shelf under the low end."],
-];
 
 function ensureEq() {
   if (!S.settings.eq) {
     S.settings.eq = { enabled: false, preamp_db: 0, gains_db: EQ_BANDS.map(() => 0) };
   }
-  for (const [key] of EQ_EFFECTS) {
-    if (typeof S.settings.eq[key] !== "number") S.settings.eq[key] = 0;
-  }
   if (!Array.isArray(S.settings.eq.gains_db) || S.settings.eq.gains_db.length !== EQ_BANDS.length) {
     S.settings.eq.gains_db = EQ_BANDS.map(() => 0);
   }
+  for (const [key] of EQ_EFFECTS) {
+    if (typeof S.settings.eq[key] !== "number") S.settings.eq[key] = 0;
+  }
   return S.settings.eq;
+}
+
+/// Ask the engine for the real magnitude response and draw it.
+///
+/// The curve comes from the same code that filters the audio, so it shows the
+/// shelves and the automatic headroom rather than just echoing slider
+/// positions back.
+async function drawEqCurve() {
+  const svg = document.getElementById("eq-curve");
+  if (!svg) return;
+  let points;
+  try {
+    points = await invoke("eq_response", { points: 160 });
+  } catch {
+    return;
+  }
+
+  const W = 1000;
+  const H = 260;
+  const RANGE = 15; // dB shown above and below the centre line
+  const lo = Math.log10(20);
+  const hi = Math.log10(20000);
+  const x = (hz) => ((Math.log10(hz) - lo) / (hi - lo)) * W;
+  const y = (db) => H / 2 - (Math.max(-RANGE, Math.min(RANGE, db)) / RANGE) * (H / 2 - 10);
+
+  const line = points.map(([hz, db], i) => `${i ? "L" : "M"}${x(hz).toFixed(1)} ${y(db).toFixed(1)}`).join(" ");
+  const area = `${line} L${W} ${H / 2} L0 ${H / 2} Z`;
+
+  // Octave gridlines, so the curve can be read rather than admired.
+  let grid = "";
+  for (const hz of [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]) {
+    grid += `<line x1="${x(hz).toFixed(1)}" y1="0" x2="${x(hz).toFixed(1)}" y2="${H}" class="eq-grid"/>`;
+  }
+  for (const db of [-12, -6, 6, 12]) {
+    grid += `<line x1="0" y1="${y(db).toFixed(1)}" x2="${W}" y2="${y(db).toFixed(1)}" class="eq-grid faint"/>`;
+  }
+
+  svg.innerHTML =
+    `<defs><linearGradient id="eqfill" x1="0" y1="0" x2="0" y2="1">` +
+    `<stop offset="0%" stop-color="#3b82f6" stop-opacity="0.42"/>` +
+    `<stop offset="100%" stop-color="#3b82f6" stop-opacity="0.02"/>` +
+    `</linearGradient></defs>` +
+    grid +
+    `<line x1="0" y1="${H / 2}" x2="${W}" y2="${H / 2}" class="eq-zero"/>` +
+    `<path d="${area}" fill="url(#eqfill)"/>` +
+    `<path d="${line}" class="eq-line"/>`;
 }
 
 function eqPanel() {
@@ -1050,7 +1618,18 @@ function eqPanel() {
   head.append(presets);
   body.append(head);
 
-  // Effects on the left, bands on the right, the way a voicing panel reads.
+  // The response curve, drawn from the running filters.
+  const curveWrap = h("div", `eq-curve-wrap${eq.enabled ? "" : " off"}`);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.id = "eq-curve";
+  svg.setAttribute("viewBox", "0 0 1000 260");
+  svg.setAttribute("preserveAspectRatio", "none");
+  curveWrap.append(svg);
+  const scale = h("div", "eq-scale");
+  for (const hz of EQ_BANDS) scale.append(h("span", null, eqLabel(hz)));
+  curveWrap.append(scale);
+  body.append(curveWrap);
+
   const stack = h("div", `eq-stack${eq.enabled ? "" : " off"}`);
 
   const fxCol = h("div", "eq-fx");
@@ -1071,7 +1650,6 @@ function eqPanel() {
     r.value = String(eq[key]);
     r.disabled = !eq.enabled;
     r.title = why;
-    // Live, without a re-render: a re-render would drop the slider mid-drag.
     r.addEventListener("input", () => {
       eq[key] = Number(r.value);
       num.textContent = String(eq[key]);
@@ -1094,8 +1672,6 @@ function eqPanel() {
     r.step = "1";
     r.value = String(eq.gains_db[i] ?? 0);
     r.disabled = !eq.enabled;
-    // Update the number and the audio live, but do not re-render: that would
-    // drop the slider mid-drag.
     r.addEventListener("input", () => {
       eq.gains_db[i] = Number(r.value);
       readout.textContent = `${eq.gains_db[i] > 0 ? "+" : ""}${eq.gains_db[i]}`;
@@ -1128,6 +1704,7 @@ function eqPanel() {
   foot.append(btn("btn sm", "Reset", () => {
     eq.gains_db = EQ_BANDS.map(() => 0);
     eq.preamp_db = 0;
+    for (const [key] of EQ_EFFECTS) eq[key] = 0;
     saveEq();
     render();
   }, "restart", 13));
@@ -1136,224 +1713,7 @@ function eqPanel() {
   return panel("EQUALISER & EFFECTS", "sliders", [], body);
 }
 
-/// A one-line answer to "where is the audio coming from, and where is it
-/// going?" — the question the outputs list alone does not answer, because the
-/// source keeps playing to its own device whatever is ticked here.
-function flowStrip() {
-  const running = S.audio.running;
-  const names = S.audio.levels.map((l) => l.name);
-
-  const wrap = h("div", "flow");
-
-  const from = h("div", "flow-node");
-  from.append(icon("activity", 16, "flow-ico"));
-  const fromText = h("div");
-  fromText.append(h("div", "flow-label", "Capturing from"));
-  fromText.append(h("div", "flow-name", currentSourceName() || "—"));
-  from.append(fromText);
-  // Live input level, so "no sound" and "nothing being sent here" are
-  // distinguishable at a glance.
-  const sig = h("div", "flow-sig");
-  const sigBar = h("div", "bar");
-  const sigFill = h("span");
-  sigBar.append(sigFill);
-  const sigText = h("span", "db", running ? "—" : "stopped");
-  sig.append(sigBar, sigText);
-  fromText.append(sig);
-  sourceMeter = running ? { fill: sigFill, db: sigText } : null;
-  wrap.append(from);
-
-  const arrow = h("div", "flow-arrow");
-  arrow.append(icon("arrowRight", 18));
-  wrap.append(arrow);
-
-  const to = h("div", "flow-node");
-  to.append(icon("speaker", 16, "flow-ico"));
-  const toText = h("div");
-  toText.append(
-    h("div", "flow-label", `Sending to ${names.length} device${names.length === 1 ? "" : "s"}`),
-  );
-  toText.append(h("div", "flow-name", names.length ? names.join(" · ") : "nothing ticked"));
-  to.append(toText);
-  wrap.append(to);
-
-  const note = h("div", "flow-note");
-  note.append(
-    h("span", null,
-      "The captured device keeps playing to its own speakers or headphones as " +
-      "well. Outputs above are extra copies, not a replacement — to silence the " +
-      "original, send the app or Windows to a device you do not listen to."),
-  );
-
-  const box = h("div", "flow-wrap");
-  box.append(wrap, note);
-  return box;
-}
-
-/// Live source level, refreshed by the same fast tick as the output meters.
-let sourceMeter = null;
-
-function currentSourceName() {
-  return (
-    S.sourceName ||
-    S.audio.source_name ||
-    S.devices.find((d) => d.is_default)?.name ||
-    ""
-  );
-}
-
-function sourcePanel() {
-  const body = h("div", "panel-body");
-  const running = S.audio.running;
-
-  // --- source picker
-  const f = h("div", "field");
-  f.append(h("label", null, "Capture from"));
-  f.append(
-    dropdown(
-      S.devices.map((d) => ({
-        value: d.name,
-        label: d.is_default ? `${d.name}  (default)` : d.name,
-        detail: d.detail,
-      })),
-      currentSourceName(),
-      (v) => {
-        S.sourceName = v;
-        // Picking the source as its own target would double it.
-        S.selectedDevices.delete(v);
-        render();
-      },
-      { disabled: running, wide: true },
-    ),
-  );
-  body.append(f);
-
-  const state = h("div", "capturing");
-  state.style.marginTop = "10px";
-  state.append(
-    h("span", `dot ${running ? "green" : "grey"}`),
-    h("span", null, running ? "Capturing" : "Idle"),
-  );
-  if (!running) state.style.color = "var(--text-faint)";
-  body.append(state);
-
-  // --- engine facts
-  const spec = h("div", "spec-table");
-  for (const [k, val] of [
-    ["Format", S.audio.source_detail || "—"],
-    ["Engine", "WASAPI Loopback"],
-    ["Outputs", `${S.audio.levels.length} active`],
-  ]) {
-    const r = h("div", "spec-row");
-    r.append(h("span", "k", k), h("span", "v", val));
-    spec.append(r);
-  }
-  body.append(spec);
-
-  // --- buffer
-  const sub = h("div", "sub-head");
-  sub.append(h("span", null, "Buffer"));
-  sub.append(h("span", "buf-value", `${S.latency} ms`));
-  body.append(sub);
-
-  const range = document.createElement("input");
-  range.type = "range";
-  range.min = "20";
-  range.max = "300";
-  range.step = "10";
-  range.value = String(S.latency);
-  range.className = "buf-range";
-  range.disabled = running;
-  range.addEventListener("input", () => {
-    S.latency = Number(range.value);
-    const out = body.querySelector(".buf-value");
-    if (out) out.textContent = `${S.latency} ms`;
-  });
-  body.append(range);
-  body.append(
-    h("div", "hint",
-      running
-        ? "Stop routing to change the buffer."
-        : "Lower is tighter sync between devices; higher is safer against dropouts."),
-  );
-
-  // --- transport
-  const actions = h("div", "transport");
-  if (running) {
-    actions.append(btn("btn danger", "Stop", stopAudio, "stop", 15));
-    actions.append(btn("btn", "Restart", restartEngines, "restart", 15));
-  } else {
-    actions.append(btn("btn primary", "Start routing", startAudio, "speaker", 15));
-  }
-  actions.append(btn("btn", "Rescan", async () => {
-    await refresh();
-    render();
-  }, "refresh", 15));
-  body.append(actions);
-
-  return panel("SOURCE", "activity", [], body);
-}
-
-function outputsPanel() {
-  const body = h("div", "panel-body");
-  meterRefs = new Map();
-
-  const src = currentSourceName();
-  const targets = S.devices.filter((d) => d.name !== src);
-
-  if (!targets.length) {
-    body.append(h("div", "empty", "No other output devices are available."));
-  }
-
-  for (const d of S.devices) {
-    const isSource = d.name === src;
-    const on = S.selectedDevices.has(d.name);
-    const lvl = S.audio.levels.find((l) => l.name === d.name);
-
-    const row = h("label", `out-row${on ? " on" : ""}${isSource ? " is-source" : ""}`);
-
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.checked = on;
-    box.disabled = isSource || S.busy.has(d.name);
-    box.addEventListener("change", () => toggleTarget(d.name, box.checked));
-    row.append(box);
-
-    const ic = h("div", "out-ico");
-    ic.append(icon(isSource ? "activity" : deviceIcon(d.name), 15));
-    row.append(ic);
-
-    const bodyCol = h("div", "out-body");
-    const top = h("div", "out-top");
-    top.append(h("span", "out-name", d.name));
-    if (isSource) top.append(h("span", "tag", "source"));
-    else if (lvl?.rate_converted) top.append(h("span", "tag", "converted"));
-    bodyCol.append(top);
-    bodyCol.append(h("div", "out-sub", lvl?.detail || d.detail));
-
-    // The meter lives on the row, so ticking a device and confirming it makes
-    // sound is one glance instead of two pages.
-    const meter = h("div", "out-meter");
-    const bar = h("div", "bar");
-    const fill = h("span");
-    bar.append(fill);
-    const db = h("span", "db", "—");
-    meter.append(bar, db);
-    bodyCol.append(meter);
-
-    if (lvl) meterRefs.set(d.name, { fill, db });
-    else {
-      meter.classList.add("idle");
-      db.textContent = isSource ? "" : on ? "waiting" : "off";
-    }
-
-    row.append(bodyCol);
-    body.append(row);
-  }
-
-  const count = `${S.selectedDevices.size} of ${targets.length}`;
-  return panel("OUTPUTS", "speaker", [h("span", "count", count)], body);
-}
+/* --------------------------------------------------------------- health -- */
 
 function healthPanel() {
   const rebuf = S.audio.levels.reduce((a, l) => a + l.underruns, 0);
@@ -1362,19 +1722,21 @@ function healthPanel() {
   const items = [
     ["resample", "Engine", S.audio.running ? "Running" : "Stopped", "green"],
     ["gauge", "Latency", `${S.audio.latency_ms ?? S.latency} ms`, "purple"],
-    ["drop", "Dropouts", String(S.audio.dropped), "amber"],
-    ["activity", "Source gaps", String(S.audio.gaps), "blue"],
+    ["drop", "Dropouts", LIVE.dropped(), "amber", "dropped"],
+    ["activity", "Source gaps", LIVE.gaps(), "blue", "gaps"],
     ["resample", "Rebuffers", String(rebuf), "blue"],
-    ["health", "Buffer", rebuf === 0 ? "Good" : "Rebuffering", "green"],
+    ["health", "Buffer", rebuf === 0 ? "Good" : "Rebuffering", "green", "health"],
   ];
-  for (const [ic, k, val, tone] of items) {
+  for (const [ic, k, val, tone, live] of items) {
     const cell = h("div", "metric");
     const i = icon(ic, 17, "ico");
     i.style.color = `var(--${tone}-bright)`;
     cell.append(i);
     const t = h("div");
     t.append(h("div", "k", k));
-    t.append(h("div", "v", val));
+    const v = h("div", "v", val);
+    if (live) v.dataset.live = live;
+    t.append(v);
     cell.append(t);
     m.append(cell);
   }
@@ -1387,6 +1749,7 @@ function healthPanel() {
 /// touches nothing the user might be interacting with.
 async function tickMeters() {
   if (S.view !== "audio") return;
+
   let st;
   try {
     st = await invoke("status");
@@ -1407,6 +1770,7 @@ async function tickMeters() {
       sourceMeter.db.textContent = `${st.source_db.toFixed(1)} dB`;
     }
   }
+
   for (const lvl of st.levels) {
     const ref = meterRefs.get(lvl.name);
     if (!ref) continue;
@@ -1500,95 +1864,360 @@ function actionEditor(action, onChange) {
   return frag;
 }
 
-function remapRow(remap, onAction, onDelete) {
-  const wrap = h("div", "rule-group");
+/* ================================================================ keyboard ==
+ *
+ * Mapper, Macros, Layers and Tap & Hold were four pages editing one config.
+ * They are one page now, built around the board: pick a map, click a key,
+ * edit it. The board does the explaining — colour for what a key does, a dot
+ * for a double tap, and a live glow for whatever is being held right now.
+ */
 
-  const row = h("div", "rule");
-  row.append(keySelect(remap.from, (v) => {
-    remap.from = v;
-    scheduleKeysSave();
+/// Which map is on screen: -1 is the base map, otherwise a layer index.
+let editingLayer = -1;
+/// Keys physically held, mirrored from the hook so the board lights up.
+let pressedKeys = new Set();
+
+function viewKeyboard() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Keyboard", "Remap keys, hold a layer, type text from a single key"));
+  v.append(masterSwitch());
+
+  const p = editedProfile();
+  if (!p) {
+    const body = h("div", "panel-body");
+    body.append(h("div", "empty", "No profiles yet."));
+    body.append(btn("btn primary", "New profile", addProfile, "plus", 14));
+    v.append(panel("PROFILES", "profiles", [], body));
+    return v;
+  }
+
+  // A layer index can outlive the layer it pointed at.
+  if (editingLayer >= p.layers.length) editingLayer = -1;
+
+  v.append(boardPanel(p));
+  v.append(keyEditor(p));
+  v.append(layersPanel(p));
+  return v;
+}
+
+/* ---------------------------------------------------------------- board -- */
+
+function boardPanel(p) {
+  const body = h("div", "panel-body");
+  body.append(profileChips());
+  body.append(mapBar(p));
+
+  if (editingLayer >= 0) {
+    const l = p.layers[editingLayer];
+    body.append(h("div", "map-hint",
+      `This is what the keyboard becomes while ${l.trigger} is held. ` +
+      `Keys left alone here keep doing whatever the base map says.`));
+  }
+
+  body.append(keyboardBoard());
+  body.append(legend());
+  return panel("KEYBOARD", "keyboard", [], body);
+}
+
+/// Base map and every layer as one row of tabs. Switching re-skins the board
+/// underneath, which is the whole point of putting them here.
+function mapBar(p) {
+  const bar = h("div", "map-bar");
+
+  const tab = (active, iconName, name, badge, count, onClick, off) => {
+    const c = h("button", `map-tab${active ? " active" : ""}${off ? " off" : ""}`);
+    c.append(icon(iconName, 13));
+    c.append(h("span", null, name));
+    if (badge) c.append(h("span", "map-key", badge));
+    c.append(h("span", "map-count", String(count)));
+    c.addEventListener("click", onClick);
+    return c;
+  };
+
+  bar.append(tab(editingLayer === -1, "keyboard", "Base map", null, p.remaps.length, () => {
+    editingLayer = -1;
     render();
   }));
-  row.append(h("span", "arrow", "→"));
-  row.append(actionEditor(remap.to, onAction));
-  if (!remap.on_double) {
-    row.append(btn("btn sm", "Add double tap", () => {
-      remap.on_double = { kind: "key", key: S.keyNames[0], ctrl: false, shift: false, alt: false, win: false };
+
+  p.layers.forEach((l, i) => {
+    bar.append(tab(editingLayer === i, "layers", l.name, l.trigger, l.remaps.length, () => {
+      editingLayer = i;
+      render();
+    }, l.enabled === false));
+  });
+
+  bar.append(btn("map-tab ghost", "Add layer", () => addLayer(p), "plus", 13));
+  return bar;
+}
+
+function legend() {
+  const row = h("div", "kb-legend");
+  for (const [cls, label] of [
+    ["remap", "Sends another key"],
+    ["macro", "Types text"],
+    ["blocked", "Blocked"],
+    ["trigger", "Opens a layer"],
+    ["dbl", "Has a double tap"],
+    ["pressed", "Held right now"],
+  ]) {
+    const item = h("span", "legend-item");
+    item.append(h("span", `legend-dot ${cls}`));
+    item.append(h("span", null, label));
+    row.append(item);
+  }
+  return row;
+}
+
+/* ----------------------------------------------------------- key editor -- */
+
+const rulesOf = (p) => (editingLayer === -1 ? p.remaps : p.layers[editingLayer].remaps);
+
+function blankAction() {
+  return { kind: "key", key: S.keyNames[0], ctrl: false, shift: false, alt: false, win: false };
+}
+
+function keyEditor(p) {
+  const key = S.selectedKey;
+  const body = h("div", "panel-body");
+
+  if (!key) {
+    body.append(h("div", "empty", "Click any key on the board above to map it."));
+    return panel("SELECTED KEY", "key", [], body);
+  }
+
+  const rule = rulesOf(p).find((r) => r.from === key) ?? null;
+  const trigger = editingLayer === -1 ? p.layers.find((l) => l.trigger === key) : null;
+
+  const head = h("div", "key-head");
+  const cap = h("span", "keycap big", key);
+  if (pressedKeys.has(key)) cap.classList.add("lit");
+  head.append(cap);
+
+  const what = h("div", "key-what");
+  what.append(h("div", "t",
+    trigger ? `Opens the "${trigger.name}" layer while held`
+      : rule ? describeAction(rule.to)
+      : "Does whatever it normally does"));
+  what.append(h("div", "empty",
+    editingLayer === -1 ? "On the base map" : `Inside the "${p.layers[editingLayer].name}" layer`));
+  head.append(what);
+  head.append(h("div", "grow"));
+
+  if (!rule) {
+    head.append(btn("btn primary sm", "Map this key", () => {
+      rulesOf(p).push({ from: key, to: blankAction(), on_double: null, enabled: true });
       scheduleKeysSave();
       render();
     }, "plus", 13));
   }
-  row.append(btn("btn sm", "Remove", onDelete));
-  wrap.append(row);
+  body.append(head);
 
-  // Second line only when a double-tap action exists, so simple remaps stay
-  // simple. Its presence is what delays the single tap.
-  if (remap.on_double) {
+  if (!rule) {
+    if (trigger) {
+      body.append(h("div", "empty",
+        "Layer keys are edited on their own card below, where the layer lives."));
+    }
+    return panel("SELECTED KEY", "key", [], body);
+  }
+
+  const tap = h("div", "rule");
+  tap.append(h("span", "rule-tag", "tap"));
+  tap.append(h("span", "arrow", "→"));
+  tap.append(actionEditor(rule.to, (a) => {
+    rule.to = a;
+    scheduleKeysSave();
+    render();
+  }));
+  body.append(tap);
+
+  if (rule.on_double) {
     const dbl = h("div", "rule double");
-    dbl.append(h("span", "dbl-tag", "double tap"));
+    dbl.append(h("span", "rule-tag amber", "double tap"));
     dbl.append(h("span", "arrow", "→"));
-    dbl.append(actionEditor(remap.on_double, (a) => {
-      remap.on_double = a;
+    dbl.append(actionEditor(rule.on_double, (a) => {
+      rule.on_double = a;
       scheduleKeysSave();
       render();
     }));
     dbl.append(btn("btn sm", "Remove", () => {
-      remap.on_double = null;
+      rule.on_double = null;
       scheduleKeysSave();
       render();
     }));
-    wrap.append(dbl);
+    body.append(dbl);
+    body.append(h("div", "empty",
+      "A double tap makes the single tap wait for the double-tap window to " +
+      "close — until it does, there is no way to tell which one you meant."));
   }
-  return wrap;
-}
 
-function newRemap() {
-  return {
-    from: S.keyNames[0],
-    to: { kind: "key", key: S.keyNames[0], ctrl: false, shift: false, alt: false, win: false },
-    on_double: null,
-    enabled: true,
-  };
-}
-
-function viewMapper() {
-  const v = document.createDocumentFragment();
-  v.append(pageHead("Mapper", "Remap keys, on the whole keyboard or inside a layer"));
-
-  v.append(masterSwitch());
-
-  const body = h("div", "panel-body");
-  body.append(keyboardBoard());
-  body.append(keyDetail());
-  v.append(panel("KEYBOARD", "keyboard", [], body));
-
-  const p = editedProfile();
-  if (p) {
-    const b2 = h("div", "panel-body");
-    b2.append(profileChips());
-    const sub = h("div", "sub-head");
-    sub.append(h("span", null, "Remaps"));
-    sub.append(btn("btn sm", "Add remap", () => {
-      p.remaps.push(newRemap());
+  const actions = h("div", "row-wrap key-actions");
+  if (!rule.on_double) {
+    actions.append(btn("btn sm", "Add a double tap", () => {
+      rule.on_double = blankAction();
       scheduleKeysSave();
       render();
     }, "plus", 13));
-    b2.append(sub);
-    if (!p.remaps.length) b2.append(h("div", "empty", "No remaps in this profile."));
-    p.remaps.forEach((r, i) => {
-      b2.append(remapRow(r, (a) => {
-        r.to = a;
-        scheduleKeysSave();
-        render();
-      }, () => {
-        p.remaps.splice(i, 1);
-        scheduleKeysSave();
-        render();
-      }));
-    });
-    v.append(panel("REMAPS", "key", [], b2));
   }
-  return v;
+  actions.append(checkbox(rule.enabled !== false, "Enabled", (val) => {
+    rule.enabled = val;
+    scheduleKeysSave();
+    render();
+  }));
+  actions.append(h("div", "grow"));
+  actions.append(btn("btn sm", "Delete mapping", () => {
+    const list = rulesOf(p);
+    list.splice(list.indexOf(rule), 1);
+    scheduleKeysSave();
+    render();
+  }));
+  body.append(actions);
+
+  return panel("SELECTED KEY", "key", [], body);
+}
+
+/* --------------------------------------------------------------- layers -- */
+
+function addLayer(p) {
+  p.layers.push({
+    name: `Layer ${p.layers.length + 1}`,
+    trigger: "CapsLock",
+    tap_sends_original: false,
+    tap_action: null,
+    remaps: [],
+    enabled: true,
+  });
+  editingLayer = p.layers.length - 1;
+  scheduleKeysSave();
+  render();
+}
+
+function layersPanel(p) {
+  const body = h("div", "panel-body");
+
+  if (!p.layers.length) {
+    body.append(h("div", "empty",
+      "No layers yet. A layer turns the whole keyboard into something else " +
+      "while one key is held — arrows on HJKL, media keys on the number " +
+      "row, whatever you reach for most."));
+    body.append(btn("btn primary", "Add a layer", () => addLayer(p), "plus", 14));
+    return panel("LAYERS & TAP–HOLD", "layers", [], body);
+  }
+
+  p.layers.forEach((l, li) => {
+    const card = h("div", `layer-card${editingLayer === li ? " editing" : ""}`);
+
+    const top = h("div", "row-wrap");
+    const nameF = h("div", "field");
+    nameF.append(h("label", null, "Name"));
+    const ni = document.createElement("input");
+    ni.type = "text";
+    ni.value = l.name;
+    ni.addEventListener("input", () => {
+      l.name = ni.value;
+      scheduleKeysSave();
+    });
+    nameF.append(ni);
+    top.append(nameF);
+
+    const trigF = h("div", "field");
+    trigF.append(h("label", null, "Hold this key"));
+    trigF.append(keySelect(l.trigger, (val) => {
+      l.trigger = val;
+      scheduleKeysSave();
+      render();
+    }));
+    top.append(trigF);
+    top.append(h("div", "grow"));
+    top.append(btn(`btn sm${editingLayer === li ? " primary" : ""}`,
+      editingLayer === li ? "Editing this layer" : "Edit its keys",
+      () => {
+        editingLayer = li;
+        render();
+      }, "keyboard", 13));
+    card.append(top);
+
+    const opts = h("div", "row-wrap layer-opts");
+    opts.append(checkbox(l.enabled !== false, "Enabled", (val) => {
+      l.enabled = val;
+      scheduleKeysSave();
+      render();
+    }));
+    // Tap & Hold was a page of its own; it is one property of a layer key.
+    opts.append(checkbox(l.tap_sends_original, "Tapping it instead sends", (val) => {
+      l.tap_sends_original = val;
+      scheduleKeysSave();
+      render();
+    }));
+    if (l.tap_sends_original) {
+      opts.append(keySelect(l.tap_action?.key ?? l.trigger, (val) => {
+        l.tap_action = { kind: "key", key: val, ctrl: false, shift: false, alt: false, win: false };
+        scheduleKeysSave();
+      }));
+    }
+    opts.append(h("div", "grow"));
+    opts.append(btn("btn sm", "Delete layer", () => {
+      p.layers.splice(li, 1);
+      if (editingLayer === li) editingLayer = -1;
+      else if (editingLayer > li) editingLayer -= 1;
+      scheduleKeysSave();
+      render();
+    }));
+    card.append(opts);
+
+    const texts = l.remaps.filter((r) => r.to.kind === "text").length;
+    const bits = [`${l.remaps.length} key${l.remaps.length === 1 ? "" : "s"} mapped`];
+    if (texts) bits.push(`${texts} typing text`);
+    if (l.tap_sends_original) bits.push(`tap sends ${l.tap_action?.key ?? l.trigger}`);
+    card.append(h("div", "empty", bits.join(" · ")));
+
+    body.append(card);
+  });
+
+  return panel("LAYERS & TAP–HOLD", "layers", [
+    btn("btn sm", "Add layer", () => addLayer(p), "plus", 13),
+  ], body);
+}
+
+/* ------------------------------------------------------------ live keys -- */
+
+/// Mirror the physical keyboard onto the board and keep the status line
+/// current. Runs on the fast tick and only touches classes and text, so it
+/// never disturbs an open menu or a field being typed into.
+async function tickKeys() {
+  if (S.view !== "keyboard") return;
+
+  let st;
+  try {
+    st = await invoke("keys_status");
+  } catch {
+    return;
+  }
+
+  const now = new Set(st.pressed || []);
+  const changed =
+    now.size !== pressedKeys.size || [...now].some((k) => !pressedKeys.has(k));
+  if (changed) {
+    pressedKeys = now;
+    for (const k of document.querySelectorAll(".key[data-key]")) {
+      k.classList.toggle("pressed", pressedKeys.has(k.dataset.key));
+    }
+    const cap = document.querySelector(".keycap.big");
+    if (cap) cap.classList.toggle("lit", pressedKeys.has(S.selectedKey));
+  }
+
+  const line = document.getElementById("keys-live");
+  if (line) line.textContent = liveLine(st);
+}
+
+/// One sentence describing what the hook is doing, from a status snapshot.
+function liveLine(st) {
+  if (!st || !st.running) return "Not running.";
+  const bits = [];
+  if (st.profile) bits.push(`profile ${st.profile}`);
+  if (st.foreground) bits.push(st.foreground);
+  if (st.layers?.length) bits.push(`holding ${st.layers.join(" + ")}`);
+  bits.push(`${st.remapped} of ${st.seen} key events remapped`);
+  return bits.join(" · ");
 }
 
 function masterSwitch() {
@@ -1610,16 +2239,10 @@ function masterSwitch() {
   row.append(t);
   body.append(row);
 
-  if (S.keysStatus.running) {
-    const s = h("div", "empty");
-    const bits = [];
-    if (S.keysStatus.profile) bits.push(`profile ${S.keysStatus.profile}`);
-    if (S.keysStatus.foreground) bits.push(S.keysStatus.foreground);
-    if (S.keysStatus.layers?.length) bits.push(`holding ${S.keysStatus.layers.join(" + ")}`);
-    bits.push(`${S.keysStatus.remapped} of ${S.keysStatus.seen} keys remapped`);
-    s.textContent = bits.join(" · ");
-    body.append(s);
-  }
+  const live = h("div", "empty");
+  live.id = "keys-live";
+  live.textContent = liveLine(S.keysStatus);
+  body.append(live);
   return panel("KEYBOARD MAPPER", "power", [], body);
 }
 
@@ -1630,119 +2253,13 @@ function profileChips() {
     c.textContent = p.apps.length ? p.name : `${p.name} (fallback)`;
     c.addEventListener("click", () => {
       S.profileIndex = i;
+      editingLayer = -1;
       render();
     });
     chips.append(c);
   });
+  chips.append(btn("chip ghost", "New profile", addProfile, "plus", 12));
   return chips;
-}
-
-function viewLayers() {
-  const v = document.createDocumentFragment();
-  v.append(pageHead("Layers", "Hold a key and the whole keyboard changes"));
-  const p = editedProfile();
-  const body = h("div", "panel-body");
-  body.append(profileChips());
-  if (!p) {
-    body.append(h("div", "empty", "No profile selected."));
-    v.append(panel("LAYERS", "layers", [], body));
-    return v;
-  }
-
-  if (!p.layers.length) {
-    body.append(h("div", "empty", "No layers yet. A layer remaps keys only while its trigger is held."));
-  }
-
-  p.layers.forEach((layer, li) => {
-    const box = h("div", "layer-box");
-    const row = h("div", "row-wrap");
-
-    const nameF = h("div", "field");
-    nameF.append(h("label", null, "Layer name"));
-    const ni = document.createElement("input");
-    ni.type = "text";
-    ni.value = layer.name;
-    ni.addEventListener("input", () => {
-      layer.name = ni.value;
-      scheduleKeysSave();
-    });
-    nameF.append(ni);
-    row.append(nameF);
-
-    const trigF = h("div", "field");
-    trigF.append(h("label", null, "Hold this key"));
-    trigF.append(keySelect(layer.trigger, (val) => {
-      layer.trigger = val;
-      scheduleKeysSave();
-      render();
-    }));
-    row.append(trigF);
-    box.append(row);
-
-    const opts = h("div", "row-wrap");
-    opts.append(checkbox(layer.enabled, "Enabled", (val) => {
-      layer.enabled = val;
-      scheduleKeysSave();
-      render();
-    }));
-    opts.append(checkbox(layer.tap_sends_original, "Tapping it sends", (val) => {
-      layer.tap_sends_original = val;
-      scheduleKeysSave();
-      render();
-    }));
-    if (layer.tap_sends_original) {
-      opts.append(keySelect(layer.tap_action?.key ?? layer.trigger, (val) => {
-        layer.tap_action = { kind: "key", key: val, ctrl: false, shift: false, alt: false, win: false };
-        scheduleKeysSave();
-      }));
-    }
-    opts.append(btn("btn sm", "Delete layer", () => {
-      p.layers.splice(li, 1);
-      scheduleKeysSave();
-      render();
-    }));
-    box.append(opts);
-
-    const sub = h("div", "sub-head");
-    sub.append(h("span", null, `Keys while ${layer.trigger} is held`));
-    sub.append(btn("btn sm", "Add key", () => {
-      layer.remaps.push(newRemap());
-      scheduleKeysSave();
-      render();
-    }, "plus", 13));
-    box.append(sub);
-
-    if (!layer.remaps.length) box.append(h("div", "empty", "No keys mapped in this layer yet."));
-    layer.remaps.forEach((r, i) => {
-      box.append(remapRow(r, (a) => {
-        r.to = a;
-        scheduleKeysSave();
-        render();
-      }, () => {
-        layer.remaps.splice(i, 1);
-        scheduleKeysSave();
-        render();
-      }));
-    });
-
-    body.append(box);
-  });
-
-  v.append(panel("LAYERS", "layers", [
-    btn("btn sm", "Add layer", () => {
-      p.layers.push({
-        name: `Layer ${p.layers.length + 1}`,
-        trigger: "CapsLock",
-        tap_sends_original: false,
-        tap_action: null,
-        remaps: [],
-        enabled: true,
-      });
-      scheduleKeysSave();
-      render();
-    }, "plus", 13),
-  ], body));
-  return v;
 }
 
 function checkbox(checked, label, onChange) {
@@ -1756,88 +2273,6 @@ function checkbox(checked, label, onChange) {
   c.addEventListener("change", () => onChange(c.checked));
   l.append(c, h("span", null, label));
   return l;
-}
-
-function viewMacros() {
-  const v = document.createDocumentFragment();
-  v.append(pageHead("Macros", "A single key that types a whole string"));
-  const p = editedProfile();
-  const body = h("div", "panel-body");
-  body.append(profileChips());
-
-  const macros = [];
-  if (p) {
-    p.remaps.forEach((r, i) => {
-      if (r.to.kind === "text") macros.push({ r, owner: p.remaps, i, where: "Base" });
-    });
-    p.layers.forEach((l) =>
-      l.remaps.forEach((r, i) => {
-        if (r.to.kind === "text") macros.push({ r, owner: l.remaps, i, where: `Layer: ${l.name}` });
-      }),
-    );
-  }
-
-  if (!macros.length) {
-    body.append(h("div", "empty", "No macros yet. Add one and set its action to “text”."));
-  }
-  for (const m of macros) {
-    const row = h("div", "rule");
-    row.append(h("span", "keycap", m.r.from));
-    row.append(h("span", "arrow", "→"));
-    const i = document.createElement("input");
-    i.type = "text";
-    i.value = m.r.to.text;
-    i.style.flex = "1";
-    i.addEventListener("input", () => {
-      m.r.to.text = i.value;
-      scheduleKeysSave();
-    });
-    row.append(i);
-    row.append(h("span", "tag", m.where));
-    row.append(btn("btn sm", "Remove", () => {
-      m.owner.splice(m.i, 1);
-      scheduleKeysSave();
-      render();
-    }));
-    body.append(row);
-  }
-
-  v.append(panel("MACROS", "macro", [
-    btn("btn sm", "New macro", () => {
-      if (!p) return;
-      p.remaps.push({ from: S.keyNames[0], to: { kind: "text", text: "" }, enabled: true });
-      scheduleKeysSave();
-      render();
-    }, "plus", 13),
-  ], body));
-  return v;
-}
-
-function viewTapHold() {
-  const v = document.createDocumentFragment();
-  v.append(pageHead("Tap & Hold", "Layer keys that do one thing held, another tapped"));
-  const body = h("div", "panel-body");
-  let any = false;
-  for (const p of S.keys.profiles) {
-    for (const l of p.layers) {
-      if (!l.tap_sends_original) continue;
-      any = true;
-      const row = h("div", "rule");
-      row.append(h("span", "keycap", l.trigger));
-      row.append(h("span", null, `hold → layer “${l.name}”`));
-      row.append(h("span", "arrow", "·"));
-      row.append(h("span", null, `tap → ${describeAction(l.tap_action) || l.trigger}`));
-      row.append(h("span", "tag", p.name));
-      body.append(row);
-    }
-  }
-  if (!any) {
-    body.append(h("div", "empty",
-      "Nothing configured. Open Layers, tick “Tapping it sends”, and a layer key " +
-      "becomes two keys: one when held, one when tapped."));
-  }
-  v.append(panel("TAP & HOLD", "taphold", [], body));
-  return v;
 }
 
 function addProfile() {
@@ -1938,7 +2373,8 @@ function viewActivity() {
 
 function viewSettings() {
   const v = document.createDocumentFragment();
-  v.append(pageHead("Settings", "Startup and background behaviour"));
+  v.append(pageHead("Settings", "Appearance, startup and background behaviour"));
+  v.append(themePanel());
   const body = h("div", "panel-body");
 
   const opts = [
@@ -1967,15 +2403,17 @@ function viewAbout() {
   v.append(pageHead("About", "audio-multiout"));
   const body = h("div", "panel-body");
   const spec = h("div", "spec-table");
-  for (const [k, val] of [
+  for (const [k, val, live] of [
     ["Version", S.stats.version],
     ["Audio engine", "WASAPI loopback capture, per-device ring buffers"],
     ["Keyboard engine", "WH_KEYBOARD_LL hook with layers and per-app profiles"],
-    ["Uptime", S.stats.uptime],
-    ["Memory", `${S.stats.memory_mb.toFixed(1)} MB`],
+    ["Uptime", LIVE.uptime(), "uptime"],
+    ["Memory", LIVE.memory(), "memory"],
   ]) {
     const r = h("div", "spec-row");
-    r.append(h("span", "k", k), h("span", "v", val));
+    const v = h("span", "v", val);
+    if (live) v.dataset.live = live;
+    r.append(h("span", "k", k), v);
     spec.append(r);
   }
   body.append(spec);
@@ -2072,6 +2510,100 @@ async function saveSettings(key, value) {
   render();
 }
 
+/* ------------------------------------------------------------------ apps */
+//
+// Windows identifies audio by process, so this page lists processes. It says
+// so plainly, because the obvious thing to want is per-tab, and per-tab does
+// not exist anywhere in the audio stack for anything to act on.
+
+function viewApps() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Apps", "What is making sound, and how to send it elsewhere"));
+  v.append(appListPanel());
+  v.append(tabsNotePanel());
+  return v;
+}
+
+function appListPanel() {
+  const body = h("div", "panel-body");
+  const list = S.appSessions || [];
+
+  if (!list.length) {
+    body.append(h("div", "empty",
+      "Nothing has an audio stream open right now. Start playing something and " +
+      "it will appear here."));
+  }
+
+  for (const a of list) {
+    const row = h("div", "app-row");
+
+    const ico = h("div", `app-ico${a.active ? " live" : ""}`);
+    ico.append(icon(a.active ? "speaker" : "chip", 16));
+    row.append(ico);
+
+    const who = h("div", "app-who");
+    who.append(h("div", "app-name", a.exe));
+    who.append(h("div", "empty", a.active ? "playing now" : "idle · stream open"));
+    row.append(who);
+
+    row.append(h("div", "grow"));
+    row.append(h("span", "tag", `pid ${a.pid}`));
+    body.append(row);
+  }
+
+  return panel("PROGRAMS WITH AUDIO", "apps", [
+    btn("btn sm", "Refresh", () => refreshApps(true).then(render), "refresh", 13),
+  ], body);
+}
+
+function tabsNotePanel() {
+  const body = h("div", "panel-body");
+
+  body.append(h("div", "note-strong", "Sending a program to its own output"));
+  body.append(h("div", "empty",
+    "Moving a program to another device is done by Windows itself, and this app " +
+    "does not try to do it from here: the interface behind that setting is " +
+    "undocumented, its shape differs between Windows builds, and getting it " +
+    "wrong means crashing inside your own process. Windows' own page does it " +
+    "safely, and the list above tells you which program to look for."));
+  const open = btn("btn primary", "Open Windows sound settings", async () => {
+    try {
+      await invoke("open_sound_settings");
+    } catch (e) {
+      say(String(e), false);
+    }
+  }, "speaker", 15);
+  open.style.margin = "12px 0 22px";
+  body.append(open);
+
+  body.append(h("div", "note-strong", "Why tabs are not listed"));
+  body.append(h("div", "empty",
+    "A browser mixes every tab together before Windows ever sees it — one " +
+    "browser is one stream, however many tabs are playing. There is no tab " +
+    "anywhere in the audio stack, so no application can separate them, this " +
+    "one included."));
+  body.append(h("div", "empty",
+    "Two browser windows running under separate profiles are two processes, and " +
+    "those can go to different outputs. It is one command line away:"));
+
+  const pre = h("div", "cmd");
+  // A raw string, so the backslashes survive being source code.
+  pre.textContent = String.raw`"%LOCALAPPDATA%\Programs\Opera GX\opera.exe" --user-data-dir="%LOCALAPPDATA%\OperaSecond"`;
+  body.append(pre);
+  body.append(h("div", "empty",
+    "Start that once, play the second song or video in it, and it appears above " +
+    "as its own entry — ready to be sent somewhere else."));
+
+  return panel("HOW TO ROUTE ONE PROGRAM", "info", [], body);
+}
+
+/// Read the process list. Kept out of the ordinary poll: enumerating sessions
+/// is only interesting while this page is open.
+async function refreshApps(force) {
+  if (!force && S.view !== "apps") return;
+  S.appSessions = await invoke("app_sessions").catch(() => []);
+}
+
 /* ---------------------------------------------------------------- render */
 
 const VIEWS = {
@@ -2082,10 +2614,14 @@ const VIEWS = {
   outputs: viewAudio,
   mixer: viewAudio,
   device: viewAudio,
-  mapper: viewMapper,
-  macros: viewMacros,
-  layers: viewLayers,
-  taphold: viewTapHold,
+  apps: viewApps,
+  keyboard: viewKeyboard,
+  // Mapper, Macros, Layers and Tap & Hold are one page now; old links still
+  // land on it rather than falling through to the dashboard.
+  mapper: viewKeyboard,
+  macros: viewKeyboard,
+  layers: viewKeyboard,
+  taphold: viewKeyboard,
   profiles: viewProfiles,
   activity: viewActivity,
   settings: viewSettings,
@@ -2096,6 +2632,10 @@ function render() {
   renderNav();
 
   const view = document.getElementById("view");
+  // The entrance animation belongs to arriving at a page, not to every
+  // refresh of the one you are already looking at.
+  view.classList.toggle("entering", view.dataset.shown !== S.view);
+  view.dataset.shown = S.view;
   view.innerHTML = "";
   if (S.message) {
     view.append(h("div", `msg${S.messageOk ? " ok" : ""}`, S.message));
@@ -2103,6 +2643,7 @@ function render() {
   view.append((VIEWS[S.view] || viewDashboard)());
   paintIcons(view);
   fitBoards();
+  if (S.view === "audio") drawEqCurve();
 
   // chrome that reflects state
   const running = S.audio.running || S.keysStatus.running;
@@ -2128,6 +2669,10 @@ function render() {
     `switch${S.settings.start_with_windows ? " on" : ""}`;
   document.getElementById("sw-tray").className =
     `switch${S.settings.start_hidden ? " on" : ""}`;
+
+  // Whatever we just drew is now what the state says; the poll compares
+  // against this to decide whether there is anything to redraw at all.
+  lastSignature = stateSignature();
 }
 
 /* ------------------------------------------------------------------ boot */
@@ -2137,8 +2682,9 @@ function wireChrome() {
   document.getElementById("btn-min").addEventListener("click", () => invoke("win_minimize"));
   document.getElementById("btn-max").addEventListener("click", () => invoke("win_toggle_maximize"));
   document.getElementById("btn-close").addEventListener("click", () => invoke("win_hide"));
-  document.getElementById("btn-theme").addEventListener("click", () =>
-    say("This app is designed for its dark palette only.", true));
+  const themeBtn = document.getElementById("btn-theme");
+  themeBtn.title = "Next theme";
+  themeBtn.addEventListener("click", cycleTheme);
   // Hiding to the tray is the only real mode change available from here: if
   // you can read this, the window is already in front.
   document.getElementById("seg-tray").addEventListener("click", () => invoke("win_hide"));
@@ -2162,14 +2708,14 @@ function wireChrome() {
   paintIcons(document);
 }
 
-async function boot() {
-  wireChrome();
-  S.keyNames = await invoke("keys_available").catch(() => []);
-  await refresh();
-  render();
-
+/// Start the timers that keep the interface current. Only ever runs while the
+/// window is actually on screen.
+function startTicking() {
   clearInterval(meterTimer);
-  meterTimer = setInterval(tickMeters, 150);
+  meterTimer = setInterval(() => {
+    tickMeters();
+    tickKeys();
+  }, 150);
 
   clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
@@ -2177,9 +2723,71 @@ async function boot() {
     // focus mid-edit. Wait until the user is done.
     const tag = document.activeElement?.tagName;
     if (ddOpen || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-    await refresh();
-    render();
+    await refresh(false);
+    // Numbers that tick over are written straight into their elements. A full
+    // redraw only happens when something else actually changed.
+    tickLive();
+    if (stateSignature() !== lastSignature) render();
   }, 1000);
+}
+
+function stopTicking() {
+  clearInterval(meterTimer);
+  clearInterval(pollTimer);
+  meterTimer = pollTimer = null;
+}
+
+/// Follow the window in and out of the tray.
+///
+/// A hidden window still runs its page: without this the interface kept
+/// polling the backend and redrawing for something nobody could see.
+/// Nothing is lost by stopping — the audio and the keyboard hook live in the
+/// backend, and everything on screen is rebuilt from scratch on the way back.
+let windowVisible = true;
+
+async function setWindowVisible(visible) {
+  // Hides and shows are announced, but focus changes are announced too and
+  // arrive far more often; only a real transition is worth acting on.
+  if (visible === windowVisible) return;
+  windowVisible = visible;
+
+  if (!visible) {
+    stopTicking();
+    startWatchdog();
+    return;
+  }
+  clearInterval(watchdogTimer);
+  watchdogTimer = null;
+  startTicking();
+  await refresh();
+  render();
+}
+
+/// While the interface is asleep, check every couple of seconds that it still
+/// should be.
+///
+/// The event is the fast path; this is the safety net. A window can come back
+/// by a route that never reaches us — the task bar, another program, a missed
+/// event — and an interface that stayed frozen in front of somebody would be a
+/// far worse bug than the idling all of this exists to avoid. One tiny call
+/// every two seconds is a cheap price for never being able to get stuck.
+function startWatchdog() {
+  clearInterval(watchdogTimer);
+  watchdogTimer = setInterval(async () => {
+    const visible = await invoke("win_visible").catch(() => true);
+    if (visible) setWindowVisible(true);
+  }, 2000);
+}
+
+async function boot() {
+  wireChrome();
+  S.keyNames = await invoke("keys_available").catch(() => []);
+  await refresh();
+  render();
+  startTicking();
+
+  const ev = window.__TAURI__ && window.__TAURI__.event;
+  if (ev) await ev.listen("window-visible", (e) => setWindowVisible(!!e.payload));
 }
 
 boot();

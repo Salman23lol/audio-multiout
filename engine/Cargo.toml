@@ -8,3 +8,15 @@ anyhow.workspace = true
 cpal.workspace = true
 ringbuf.workspace = true
 serde = { workspace = true, features = ["derive"] }
+
+# Only the session-inspection example needs Win32 directly; the engine itself
+# goes through cpal.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
+]

@@ -1,0 +1,320 @@
+/* Themes.
+ *
+ * A theme is not just a palette here. Each one also sets its own motion
+ * character — how fast things move, how they ease, how much they glow — and
+ * carries one signature effect that belongs to it alone. Those live in this
+ * file rather than being bolted on in JS, so switching theme changes how the
+ * whole interface behaves, not just what colour it is.
+ *
+ * Shared knobs every theme sets:
+ *   --dur / --ease   motion feel
+ *   --radius         how soft the geometry is
+ *   --glow           how much things bloom
+ */
+
+:root {
+  --dur: 140ms;
+  --dur-slow: 320ms;
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --glow: 0.55;
+  --panel-tint: transparent;
+}
+
+/* Motion is theme-owned, so these apply everywhere. */
+.panel,
+.stat,
+.out-card,
+.flow-card,
+.nav-item,
+.btn,
+.chip,
+.dd-btn,
+.key {
+  transition:
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease),
+    transform var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+/* Every theme gets an entrance; its speed and easing come from the theme.
+   Only on arrival, though — `entering` is set when the page actually changes,
+   so a background refresh never replays it. */
+.main.entering > * {
+  animation: view-in var(--dur-slow) var(--ease) both;
+}
+@keyframes view-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* ========================================================= 1. Midnight ===
+   The original: deep navy, quiet blue light. Calm and neutral. */
+:root,
+[data-theme="midnight"] {
+  --bg: #080b10;
+  --sidebar: #0b0f16;
+  --panel: #0e131b;
+  --panel-2: #131a24;
+  --raised: #172030;
+  --line: #1c2634;
+  --line-soft: #161f2b;
+  --text: #e8edf5;
+  --text-dim: #94a3b8;
+  --text-faint: #64748b;
+  --blue: #3b82f6;         --blue-bright: #60a5fa;
+  --green: #22c55e;        --green-bright: #4ade80;
+  --purple: #a855f7;       --purple-bright: #c084fc;
+  --amber: #f59e0b;        --amber-bright: #fbbf24;
+  --red: #ef4444;
+  --radius: 10px;
+  --radius-sm: 7px;
+}
+
+/* ============================================================ 2. Nord ===
+   Arctic and desaturated. Signature: frosted panels — a soft backdrop blur
+   that makes surfaces feel like layered glass. Motion is slow and gentle. */
+[data-theme="nord"] {
+  --bg: #2e3440;
+  --sidebar: #2b3240;
+  --panel: #333b4a;
+  --panel-2: #3b4252;
+  --raised: #434c5e;
+  --line: #434c5e;
+  --line-soft: #3b4252;
+  --text: #eceff4;
+  --text-dim: #d8dee9;
+  --text-faint: #9aa5b8;
+  --blue: #5e81ac;         --blue-bright: #88c0d0;
+  --green: #a3be8c;        --green-bright: #b5d3a0;
+  --purple: #b48ead;       --purple-bright: #cba0c6;
+  --amber: #ebcb8b;        --amber-bright: #f2d9a4;
+  --red: #bf616a;
+  --radius: 12px;
+  --radius-sm: 9px;
+  --dur: 220ms;
+  --dur-slow: 480ms;
+  --ease: cubic-bezier(0.25, 0.8, 0.25, 1);
+  --glow: 0.25;
+}
+[data-theme="nord"] .panel,
+[data-theme="nord"] .flow-card,
+[data-theme="nord"] .out-card,
+[data-theme="nord"] .dd-menu {
+  backdrop-filter: blur(10px) saturate(1.1);
+  background-color: rgba(59, 66, 82, 0.72);
+}
+[data-theme="nord"] .titlebar,
+[data-theme="nord"] .statusbar { backdrop-filter: blur(14px); }
+
+/* ======================================================== 3. Graphite ===
+   Industrial monochrome. Signature: no rounding anywhere and instant,
+   mechanical motion — nothing eases, things simply change state. */
+[data-theme="graphite"] {
+  --bg: #0d0d0d;
+  --sidebar: #111111;
+  --panel: #161616;
+  --panel-2: #1c1c1c;
+  --raised: #262626;
+  --line: #2a2a2a;
+  --line-soft: #202020;
+  --text: #f2f2f2;
+  --text-dim: #a8a8a8;
+  --text-faint: #6f6f6f;
+  --blue: #d4d4d4;         --blue-bright: #ffffff;
+  --green: #9ad19a;        --green-bright: #b6e0b6;
+  --purple: #c0c0c0;       --purple-bright: #e4e4e4;
+  --amber: #d8c79a;        --amber-bright: #eadcb8;
+  --red: #d98080;
+  --radius: 0px;
+  --radius-sm: 0px;
+  --dur: 0ms;
+  --dur-slow: 0ms;
+  --ease: linear;
+  --glow: 0;
+}
+[data-theme="graphite"] .main.entering > * { animation: none; }
+[data-theme="graphite"] .nav-item.active { background: #ffffff; color: #0d0d0d; }
+[data-theme="graphite"] .nav-item.active svg { color: #0d0d0d; }
+[data-theme="graphite"] .btn.primary { background: #f2f2f2; border-color: #f2f2f2; color: #0d0d0d; }
+[data-theme="graphite"] .dot { border-radius: 0; }
+[data-theme="graphite"] .key { border-radius: 2px; }
+[data-theme="graphite"] .switch { border-radius: 2px; }
+[data-theme="graphite"] .switch::after { border-radius: 0; }
+
+/* ======================================================= 4. Synthwave ===
+   Neon on deep violet. Signature: everything glows, and a slow scanline
+   sweeps down the window like a CRT. */
+[data-theme="synthwave"] {
+  --bg: #14082a;
+  --sidebar: #180b31;
+  --panel: #1d0f3d;
+  --panel-2: #251349;
+  --raised: #321a5e;
+  --line: #3d2170;
+  --line-soft: #2c1655;
+  --text: #f5e9ff;
+  --text-dim: #c4a7e7;
+  --text-faint: #8b6cb0;
+  --blue: #ff2d95;         --blue-bright: #ff6ec7;
+  --green: #00f0b5;        --green-bright: #4dffd2;
+  --purple: #b14aff;       --purple-bright: #d18aff;
+  --amber: #ffb347;        --amber-bright: #ffd08a;
+  --red: #ff4d6d;
+  --radius: 8px;
+  --radius-sm: 6px;
+  --dur: 160ms;
+  --dur-slow: 380ms;
+  --glow: 1;
+}
+[data-theme="synthwave"] .nav-item.active,
+[data-theme="synthwave"] .btn.primary {
+  box-shadow: 0 0 18px rgba(255, 45, 149, 0.55);
+}
+[data-theme="synthwave"] .dot.green { box-shadow: 0 0 12px #00f0b5; }
+[data-theme="synthwave"] .panel-head h2 { text-shadow: 0 0 12px rgba(255, 110, 199, 0.5); }
+[data-theme="synthwave"] .eq-line { filter: drop-shadow(0 0 10px #ff2d95); }
+/* The signature: a scanline crossing the whole app, above everything. */
+[data-theme="synthwave"] body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 999;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(255, 110, 199, 0.055) 48%,
+    rgba(255, 110, 199, 0.09) 50%,
+    rgba(255, 110, 199, 0.055) 52%,
+    transparent 100%
+  );
+  background-size: 100% 260px;
+  animation: scan 5.5s linear infinite;
+}
+@keyframes scan {
+  from { background-position: 0 -260px; }
+  to   { background-position: 0 100vh; }
+}
+
+/* ======================================================== 8. Daylight ===
+   The one light theme. Signature: real depth — soft layered shadows instead
+   of glow, and surfaces that lift toward you on hover. */
+[data-theme="daylight"] {
+  --bg: #eef1f6;
+  --sidebar: #f7f9fc;
+  --panel: #ffffff;
+  --panel-2: #f2f5fa;
+  --raised: #e6ebf3;
+  --line: #d9e0ea;
+  --line-soft: #e6ebf3;
+  --text: #101828;
+  --text-dim: #475467;
+  --text-faint: #7b8798;
+  --blue: #2563eb;         --blue-bright: #1d4ed8;
+  --green: #16a34a;        --green-bright: #15803d;
+  --purple: #7c3aed;       --purple-bright: #6d28d9;
+  --amber: #d97706;        --amber-bright: #b45309;
+  --red: #dc2626;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --dur: 160ms;
+  --dur-slow: 300ms;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --glow: 0;
+}
+[data-theme="daylight"] { color-scheme: light; }
+[data-theme="daylight"] .panel,
+[data-theme="daylight"] .flow-wrap,
+[data-theme="daylight"] .profile-box,
+[data-theme="daylight"] .stat {
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 6px 16px -6px rgba(16, 24, 40, 0.10);
+}
+[data-theme="daylight"] .out-card:hover,
+[data-theme="daylight"] .stat:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 2px 4px rgba(16, 24, 40, 0.06), 0 14px 28px -10px rgba(16, 24, 40, 0.18);
+}
+/* The dark-first pieces need re-grounding for a light surface. */
+[data-theme="daylight"] .kb {
+  background: linear-gradient(180deg, #e7ecf4 0%, #dde4ef 100%);
+  border-color: #cfd8e6;
+  box-shadow: inset 0 1px 0 #fff, inset 0 10px 20px rgba(16, 24, 40, 0.06);
+}
+/* The light keycap is the resting look only: a key that is mapped, selected
+   or held owns its own colour, and this must not paint over it. */
+[data-theme="daylight"] .key:not(.mapped):not(.selected):not(.pressed):not(.blank) {
+  background: linear-gradient(180deg, #ffffff 0%, #f4f7fb 55%, #eaeff7 100%);
+  border-color: #d3dbe8;
+  border-bottom-color: #b9c4d6;
+  color: #344054;
+  box-shadow: inset 0 1px 0 #fff, 0 2px 0 #c6d0e0, 0 3px 4px rgba(16, 24, 40, 0.08);
+}
+[data-theme="daylight"] .key:active:not(:disabled) { box-shadow: inset 0 1px 0 #fff; }
+[data-theme="daylight"] .eq-curve-wrap {
+  background: linear-gradient(180deg, #f7f9fc 0%, #eef2f8 100%);
+  border-color: #d9e0ea;
+}
+[data-theme="daylight"] .eq-grid { stroke: #e3e9f2; }
+[data-theme="daylight"] .eq-grid.faint { stroke: #edf1f7; }
+[data-theme="daylight"] .eq-zero { stroke: #c9d3e2; }
+[data-theme="daylight"] .eq-bands,
+[data-theme="daylight"] .eq-fx { background: #f7f9fc; }
+[data-theme="daylight"] .dd-menu { background: #ffffff; border-color: #d9e0ea; }
+[data-theme="daylight"] .dd-search { background: #f7f9fc; color: var(--text); }
+[data-theme="daylight"] .win-buttons button:hover { background: #e6ebf3; }
+[data-theme="daylight"] .segmented { background: #eef2f8; }
+[data-theme="daylight"] .msg { background: #fef3f2; border-color: #fda29b; color: #b42318; }
+[data-theme="daylight"] .msg.ok { background: #ecfdf3; border-color: #a6f4c5; color: #027a48; }
+
+/* ------------------------------------------------------- theme picker --- */
+
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.theme-card {
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  overflow: hidden;
+  text-align: left;
+  cursor: pointer;
+}
+.theme-card:hover { border-color: var(--text-faint); }
+.theme-card.active { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
+
+/* Each card previews its own palette, drawn with that theme's colours. */
+.theme-swatch {
+  height: 62px;
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 8px;
+}
+.theme-swatch i {
+  flex: 1;
+  border-radius: 3px;
+  display: block;
+}
+.theme-name {
+  padding: 9px 11px;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.theme-note {
+  padding: 0 11px 10px;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  line-height: 1.4;
+}
+
+

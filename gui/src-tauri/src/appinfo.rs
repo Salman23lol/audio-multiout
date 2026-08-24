@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::Serialize;
+use tauri::Manager;
 
 /// How many entries the activity log keeps. Enough to fill the panel and
 /// scroll a little; it is a live feed, not an audit trail.
@@ -218,7 +219,21 @@ pub fn win_toggle_maximize(window: tauri::Window) {
 
 /// Closing hides to the tray rather than quitting: the whole point of the app
 /// is to keep working while out of sight.
+/// Whether the window is actually on screen.
+///
+/// The page is told about hides and shows as they happen, but it also checks
+/// here on a slow timer: a missed event would otherwise leave the interface
+/// frozen in front of somebody, which is a far worse failure than the idling
+/// it is trying to avoid.
+#[tauri::command]
+pub fn win_visible(window: tauri::Window) -> bool {
+    window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+}
+
 #[tauri::command]
 pub fn win_hide(window: tauri::Window) {
+    // Tell the page first: a hidden window never gets `visibilitychange`, so
+    // this is what stops it polling and animating for nobody.
+    crate::announce_visibility(window.app_handle(), false);
     let _ = window.hide();
 }

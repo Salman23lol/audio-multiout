@@ -9,6 +9,8 @@
 //! moment a headset is plugged in or unplugged.
 
 mod appinfo;
+#[cfg(windows)]
+mod apps;
 mod keyboard;
 mod settings;
 
@@ -21,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use settings::Settings;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 #[derive(Default)]
 struct AppState {
@@ -75,6 +77,9 @@ struct StatusDto {
 #[derive(Serialize)]
 struct LevelDto {
     name: String,
+    gain_pct: u32,
+    muted: bool,
+    delay_ms: u32,
     /// "48000 Hz · 2 ch · F32", matching the target's opened format.
     detail: String,
     gain: f32,
@@ -164,6 +169,9 @@ fn start(
         let _ = settings::save(&app, &s);
     }
 
+    for t in &running.targets {
+        apply_target_setting(&state, &t.name);
+    }
     app.state::<appinfo::AppInfo>().record(
         "audio",
         format!(
@@ -205,6 +213,7 @@ fn add_target(
             .map(|t| to_dto(&t))
             .map_err(|e| format!("{e:#}"))?
     };
+    apply_target_setting(&state, &dto.name);
     remember_targets(&app, &state);
     app.state::<appinfo::AppInfo>()
         .record("audio", format!("{} connected", dto.name));
@@ -241,6 +250,61 @@ fn remove_target(
         .record("audio", format!("{name} disconnected"));
     refresh_tray(&app);
     Ok(())
+}
+
+/// Push a device's remembered volume, mute and delay into the engine.
+fn apply_target_setting(state: &tauri::State<'_, AppState>, name: &str) {
+    let setting = state
+        .settings
+        .lock()
+        .unwrap()
+        .target_settings
+        .get(name)
+        .cloned();
+    let Some(setting) = setting else { return };
+
+    let slot = state.engine.lock().unwrap();
+    if let Some(engine) = slot.as_ref() {
+        let _ = engine.configure_target(
+            name,
+            Some(setting.gain),
+            Some(setting.muted),
+            Some(setting.delay_ms),
+        );
+    }
+}
+
+/// Set volume, mute or delay for one output, and remember it.
+#[tauri::command]
+fn set_target_config(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+    gain: Option<f32>,
+    muted: Option<bool>,
+    delay_ms: Option<u32>,
+) -> Result<(), String> {
+    {
+        let slot = state.engine.lock().unwrap();
+        if let Some(engine) = slot.as_ref() {
+            engine
+                .configure_target(&name, gain, muted, delay_ms)
+                .map_err(|e| format!("{e:#}"))?;
+        }
+    }
+
+    let mut s = state.settings.lock().unwrap();
+    let entry = s.target_settings.entry(name).or_default();
+    if let Some(g) = gain {
+        entry.gain = g;
+    }
+    if let Some(m) = muted {
+        entry.muted = m;
+    }
+    if let Some(d) = delay_ms {
+        entry.delay_ms = d;
+    }
+    settings::save(&app, &s)
 }
 
 /// Keep the saved target list in step with what is actually playing.
@@ -311,6 +375,9 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
                 let info = targets.iter().find(|i| i.name == t.name);
                 LevelDto {
                 name: t.name.clone(),
+                gain_pct: info.map(|i| (i.gain * 100.0).round() as u32).unwrap_or(100),
+                muted: info.is_some_and(|i| i.muted),
+                delay_ms: info.map(|i| i.delay_ms).unwrap_or(0),
                 detail: info
                     .map(|i| {
                         format!("{} Hz · {} ch · {}", i.sample_rate, i.channels, i.sample_format)
@@ -350,6 +417,61 @@ fn set_eq(
     settings::save(&app, &s)
 }
 
+/// The EQ chain's magnitude response, for drawing the curve.
+///
+/// Computed by the same code that filters the audio, so the drawing cannot
+/// drift away from what is actually being heard.
+#[tauri::command]
+fn eq_response(state: tauri::State<'_, AppState>, points: usize) -> Vec<[f32; 2]> {
+    let eq = state.settings.lock().unwrap().eq.clone();
+    let rate = {
+        let slot = state.engine.lock().unwrap();
+        slot.as_ref().map(|e| e.source_rate()).unwrap_or(48_000)
+    };
+
+    // Log spacing: an octave should occupy the same width at either end.
+    let n = points.clamp(2, 512);
+    let (lo, hi) = (20.0f32, 20_000.0f32);
+    let freqs: Vec<f32> = (0..n)
+        .map(|i| lo * (hi / lo).powf(i as f32 / (n - 1) as f32))
+        .collect();
+
+    freqs
+        .iter()
+        .copied()
+        .zip(eq.response_db(rate, &freqs))
+        .map(|(hz, db)| [hz, db])
+        .collect()
+}
+
+/// Remember the chosen look.
+#[tauri::command]
+fn set_theme(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    theme: String,
+) -> Result<(), String> {
+    let mut s = state.settings.lock().unwrap();
+    s.theme = theme;
+    settings::save(&app, &s)
+}
+
+/* --------------------------------------------------- per-app routing --- */
+
+/// Programs currently holding an audio stream, and where each one is sent.
+#[tauri::command]
+#[cfg(windows)]
+fn app_sessions() -> Result<Vec<apps::AppSession>, String> {
+    apps::sessions()
+}
+
+/// Hand over to Windows' own per-application sound settings.
+#[tauri::command]
+#[cfg(windows)]
+fn open_sound_settings() -> Result<(), String> {
+    apps::open_windows_sound_settings()
+}
+
 #[tauri::command]
 fn get_settings(state: tauri::State<'_, AppState>) -> Settings {
     let mut s = state.settings.lock().unwrap().clone();
@@ -383,12 +505,14 @@ fn set_settings(
     Ok(s.clone())
 }
 
-/// Hide to the tray. The audio keeps running.
-#[tauri::command]
-fn hide_window(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
+/// Tell the page whether its window is on screen.
+///
+/// Hiding a window to the tray does not fire the web `visibilitychange`
+/// event, so without this the interface would go on polling the backend and
+/// redrawing for a window nobody can see — which, for an app that spends most
+/// of its life in the tray, is where nearly all of its cost was.
+pub(crate) fn announce_visibility(app: &tauri::AppHandle, visible: bool) {
+    let _ = app.emit("window-visible", visible);
 }
 
 /// Quit for real, releasing every device.
@@ -404,6 +528,7 @@ fn show_window(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        announce_visibility(app, true);
     }
 }
 
@@ -491,7 +616,9 @@ pub fn run() {
             get_settings,
             set_settings,
             set_eq,
-            hide_window,
+            eq_response,
+            set_theme,
+            set_target_config,
             quit,
             keyboard::keys_config,
             keyboard::keys_save,
@@ -501,13 +628,27 @@ pub fn run() {
             appinfo::activity_log,
             appinfo::win_minimize,
             appinfo::win_toggle_maximize,
-            appinfo::win_hide
+            appinfo::win_hide,
+            appinfo::win_visible,
+            app_sessions,
+            open_sound_settings
         ])
         .on_window_event(|window, event| {
-            // Closing the window must not stop the audio; hide to tray instead.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                // Closing the window must not stop the audio; hide to tray instead.
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    announce_visibility(window.app_handle(), false);
+                    let _ = window.hide();
+                }
+                // Whatever put the window back on screen — the tray, the task
+                // bar, another program — it ends up focused. Telling the page
+                // here means it can never be left frozen because something
+                // showed the window by a route we did not know about.
+                WindowEvent::Focused(true) => {
+                    announce_visibility(window.app_handle(), true);
+                }
+                _ => {}
             }
         })
         .setup(|app| {

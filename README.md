@@ -64,7 +64,10 @@ Default 80 ms. If the Health strip starts reporting rebuffers, raise it.
 
 ## Keyboard
 
-Remap keys, globally or per application.
+Remap keys, globally or per application. It is one page: pick the base map or
+a layer, click a key on the board, and edit what it does. The board is
+colour-coded by what each key does, marks keys that carry a double tap, and
+lights up whichever keys you are physically holding.
 
 - **Remaps** — any key to any other key, with modifiers, to typed text, or to
   nothing at all.
@@ -86,6 +89,29 @@ A bad mapping can make the keyboard hard to use, so the way out never needs the
 keyboard: the tray menu has **Disable keyboard mapping**, reachable with the
 mouse alone.
 
+## Apps
+
+Lists every program holding an audio stream, across all outputs, with a live
+indicator for what is actually making sound.
+
+**Per-tab routing is not possible, on any software.** A browser mixes all its
+tabs together before Windows ever sees them, so one browser is one stream
+however many tabs are playing — there is no tab anywhere in the audio stack for
+anything to route on. Two browser windows started under separate profiles are
+two processes, and those *can* go to different outputs:
+
+```
+"%LOCALAPPDATA%\Programs\Opera GX\opera.exe" --user-data-dir="%LOCALAPPDATA%\OperaSecond"
+```
+
+Moving a program to a device of its own is left to Windows itself. The
+interface behind that setting, `IAudioPolicyConfigFactory`, is shipped but not
+documented, and its method table differs between builds — on Windows 10 22H2 it
+activates only under IID `2a59116d`, whose layout matches no published variant.
+Calling a guessed offset means calling an unknown function inside your own
+process, so the page opens Windows' own page instead and names the program to
+look for.
+
 ## Running in the background
 
 Closing the window hides it to the tray and keeps everything running. The tray
@@ -98,6 +124,20 @@ audio with nothing to click.
 Devices are remembered **by name**, so unplugging a headset and plugging it
 into another port still matches. A remembered device that is missing at launch
 is skipped, and the rest still start.
+
+## Appearance
+
+Five themes, each carrying its own palette *and* its own motion — how fast
+things move, how they ease, how much they glow — plus one signature: Nord
+frosts its panels, Graphite squares every corner and takes no time at all,
+Daylight lifts surfaces under the pointer, Synthwave runs a scanline across the
+window. Midnight is the default.
+
+Nothing is drawn while the window is in the tray. Hiding a window does not
+raise the web `visibilitychange` event, so the backend announces it instead and
+the interface stops entirely — with a slow watchdog that asks the backend
+directly, so a missed event can never leave it frozen. Idle in the tray costs
+about 4% of one core, most of it the audio engine doing real work.
 
 ## Layout
 
@@ -186,3 +226,5 @@ trade.
   several of them will not be tightly in sync.
 - The keyboard hook cannot see input aimed at windows running elevated unless
   this app is elevated too.
+- **Audio is per process, never per tab.** See [Apps](#apps); this is a
+  property of Windows and of browsers, not of this app.

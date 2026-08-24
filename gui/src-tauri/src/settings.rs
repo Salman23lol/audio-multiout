@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
@@ -22,9 +24,36 @@ pub struct Settings {
     pub auto_mirror: bool,
     /// Launch straight to the tray, without showing the window.
     pub start_hidden: bool,
+    /// Which look the interface uses.
+    #[serde(default = "default_theme")]
+    pub theme: String,
     /// Equalisation applied to everything captured.
     #[serde(default)]
     pub eq: multiout_engine::EqSettings,
+    /// Per-device volume, mute and delay, keyed by device name. Kept separate
+    /// from `targets` so older config files still load unchanged.
+    #[serde(default)]
+    pub target_settings: BTreeMap<String, TargetSetting>,
+}
+
+/// What one output remembers between runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TargetSetting {
+    pub gain: f32,
+    pub muted: bool,
+    /// Extra delay, for lining a device up against a slower one.
+    pub delay_ms: u32,
+}
+
+impl Default for TargetSetting {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            muted: false,
+            delay_ms: 0,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -36,10 +65,17 @@ impl Default for Settings {
             start_with_windows: false,
             auto_mirror: false,
             start_hidden: false,
+            theme: default_theme(),
             eq: multiout_engine::EqSettings::default(),
+            target_settings: BTreeMap::new(),
         }
     }
 }
+
+fn default_theme() -> String {
+    "midnight".to_string()
+}
+
 
 fn path(app: &tauri::AppHandle) -> Option<PathBuf> {
     let dir = app.path().app_config_dir().ok()?;
