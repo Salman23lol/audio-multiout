@@ -1910,3 +1910,64 @@ input[type="range"] { accent-color: var(--blue); }
 .eq-bands { align-items: center; }
 /* A stepper in a form field takes the width it needs, not the field's. */
 .field > .stepper { align-self: flex-start; }
+
+/* -------------------------------------------------------- network rooms --- */
+
+.room-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 13px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.room-name { font-size: 15px; margin-bottom: 3px; }
+
+/* The code is meant to be read out across a room, so it is set large and
+   monospaced with the digits spaced apart. */
+.room-code {
+  text-align: right;
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--blue) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--blue) 14%, var(--panel-2));
+}
+.room-code .k {
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: var(--text-faint);
+}
+.room-code .v {
+  font-family: Consolas, ui-monospace, monospace;
+  font-size: 18px;
+  letter-spacing: 0.08em;
+  color: var(--blue-bright);
+  user-select: text;
+}
+
+/* One word for how a receiver is doing, coloured so a list of them reads at
+   a glance rather than needing to be parsed. */
+.health {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  padding: 3px 9px;
+  border-radius: 999px;
+  flex: none;
+}
+.health.good, .health.playing {
+  color: var(--green-bright);
+  background: color-mix(in srgb, var(--green) 20%, var(--panel));
+}
+.health.starting, .health.connecting {
+  color: var(--text-dim);
+  background: var(--raised);
+}
+.health.lossy, .health.reconnecting {
+  color: var(--amber-bright);
+  background: color-mix(in srgb, var(--amber) 22%, var(--panel));
+}
+.health.struggling, .health.silent, .health.stopped {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 18%, var(--panel));
+}

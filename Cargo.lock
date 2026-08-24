@@ -114,6 +114,8 @@ dependencies = [
  "multiout-autostart",
  "multiout-engine",
  "multiout-keys",
+ "multiout-net",
+ "ringbuf",
  "serde",
  "serde_json",
  "tauri",
@@ -1984,6 +1986,17 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "multiout-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "multiout-engine",
+ "ringbuf",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

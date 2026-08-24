@@ -1,0 +1,17 @@
+[package]
+name = "multiout-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ringbuf.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+serde_json = "1"
+# The end-to-end test drives the real engine into a real room and out of a
+# real speaker. Dev-only, and one-directional: the engine knows nothing about
+# the network.
+multiout-engine.workspace = true

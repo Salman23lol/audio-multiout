@@ -18,6 +18,9 @@ const S = {
   keyNames: [],
   // Per-application routing, read only while its page is open.
   appSessions: [],
+  // Network rooms, read only while their page is open.
+  rooms: { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: null },
+  roomForm: { name: "", code: "", address: "", joinCode: "", device: "", myName: "" },
   // Outputs as Windows sees them, and whether a virtual cable is in play.
   vin: null,
   vinLoading: false,
@@ -353,6 +356,7 @@ async function refresh(force = true) {
   }
 
   if (S.view === "apps") await refreshApps(true);
+  if (S.view === "rooms") await refreshRooms(true);
   // The buffer is only written to disk when routing starts, so until then the
   // saved value is the old one and adopting it would undo what was just set.
   if (settings.latency_ms && !latencyTouched) S.latency = settings.latency_ms;
@@ -406,7 +410,7 @@ function stateSignature() {
     a.running, a.source_name, a.latency_ms,
     a.levels.map((l) => [l.name, l.rate_converted, l.muted, l.gain, l.delay_ms]),
     k.running, k.foreground, k.profile, k.layers,
-    S.appSessions, S.vin, S.cableStage,
+    S.appSessions, S.rooms, S.vin, S.cableStage,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
   ]);
 }
@@ -547,6 +551,7 @@ const NAV = [
   { id: "dashboard", label: "Dashboard", icon: "home" },
   { id: "audio", label: "Audio", icon: "speaker" },
   { id: "apps", label: "Apps", icon: "apps" },
+  { id: "rooms", label: "Network Rooms", icon: "monitor" },
   { id: "keyboard", label: "Keyboard", icon: "keyboard" },
   { sep: true },
   { id: "profiles", label: "Profiles", icon: "profiles" },
@@ -3731,6 +3736,423 @@ function vinPanel() {
     body);
 }
 
+/* ----------------------------------------------------------------- rooms */
+//
+// Network rooms: one machine's audio, played on others.
+//
+// The page is two halves that are mutually exclusive by design — a machine
+// that hosts is already playing the audio, so joining its own room would play
+// it twice, slightly out of step. The interface says so rather than letting
+// somebody find out.
+
+let roomTab = "host";
+
+function viewRooms() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Network Rooms", "Play this machine's audio on other computers"));
+
+  const r = S.rooms;
+  // Which half to show is decided by what is actually happening, not by what
+  // was clicked last: coming back to a page mid-session should show the thing
+  // that is running.
+  const tab = r.hosting ? "host" : r.listening ? "join" : roomTab;
+
+  v.append(roomTabs(tab));
+  v.append(tab === "host" ? hostPanel(r) : joinPanel(r));
+  return v;
+}
+
+function roomTabs(active) {
+  const bar = h("div", "map-bar");
+  for (const [id, label, icon_] of [
+    ["host", "Host a room", "speaker"],
+    ["join", "Join a room", "monitor"],
+  ]) {
+    const busy =
+      (id === "host" && S.rooms.listening) || (id === "join" && S.rooms.hosting);
+    const b = h("button", `map-tab${active === id ? " active" : ""}${busy ? " off" : ""}`);
+    b.append(icon(icon_, 13), h("span", null, label));
+    b.disabled = !!busy;
+    b.addEventListener("click", () => {
+      roomTab = id;
+      render();
+    });
+    bar.append(b);
+  }
+  return bar;
+}
+
+/* ----------------------------------------------------------------- host -- */
+
+function hostPanel(r) {
+  const body = h("div", "panel-body");
+
+  if (r.hosting) {
+    body.append(liveRoom(r.hosting));
+    return panel("HOSTING", "speaker", [
+      btn("btn danger", "Close room", async () => {
+        await invoke("stop_hosting");
+        await refreshRooms();
+        render();
+      }, "power", 14),
+    ], body);
+  }
+
+  if (!r.can_host) {
+    body.append(h("div", "empty",
+      "A room sends what the engine is capturing, so mirroring has to be " +
+      "running first."));
+    body.append(btn("btn primary", "Open the Audio page", () => {
+      S.view = "audio";
+      render();
+    }, "speaker", 14));
+    return panel("HOST A ROOM", "speaker", [], body);
+  }
+
+  body.append(h("div", "empty",
+    "Other computers running Audio MultiOut on this network can play what " +
+    "this one is playing. They will find the room on their own; the code is " +
+    "what decides who gets in."));
+
+  const row = h("div", "row-wrap");
+  const nameF = h("div", "field");
+  nameF.append(h("label", null, "Room name"));
+  const ni = document.createElement("input");
+  ni.type = "text";
+  ni.value = S.roomForm.name;
+  ni.placeholder = "Living room";
+  ni.addEventListener("input", () => (S.roomForm.name = ni.value));
+  nameF.append(ni);
+  row.append(nameF);
+
+  const codeF = h("div", "field");
+  codeF.append(h("label", null, "Code"));
+  const ci = document.createElement("input");
+  ci.type = "text";
+  ci.value = S.roomForm.code;
+  ci.addEventListener("input", () => (S.roomForm.code = ci.value));
+  codeF.append(ci);
+  row.append(codeF);
+  row.append(btn("btn sm", "New code", () => {
+    S.roomForm.code = newRoomCode();
+    render();
+  }, "refresh", 13));
+  body.append(row);
+
+  body.append(h("div", "empty",
+    "Leave the code empty for a room anyone on the network can join. The code " +
+    "is never broadcast — the announcement only says whether one is needed."));
+
+  const actions = h("div", "row-wrap");
+  actions.style.marginTop = "12px";
+  actions.append(btn("btn primary", "Open the room", async () => {
+    try {
+      await invoke("host_room", {
+        room: S.roomForm.name,
+        code: S.roomForm.code,
+        port: 0,
+      });
+      say("The room is open.", true);
+    } catch (e) {
+      say(String(e), false);
+    }
+    await refreshRooms();
+    render();
+  }, "power", 15));
+  body.append(actions);
+
+  return panel("HOST A ROOM", "speaker", [], body);
+}
+
+function liveRoom(hosting) {
+  const wrap = h("div");
+
+  const head = h("div", "room-head");
+  const what = h("div");
+  what.append(h("div", "room-name", hosting.room));
+  what.append(h("div", "empty",
+    `${hosting.sample_rate} Hz · ${hosting.channels} ch · port ${hosting.port}` +
+    (hosting.kbps ? ` · ${hosting.kbps} kbit/s` : "")));
+  head.append(what);
+  head.append(h("div", "grow"));
+  if (hosting.code) {
+    const code = h("div", "room-code");
+    code.append(h("div", "k", "CODE"));
+    code.append(h("div", "v", hosting.code));
+    head.append(code);
+  } else {
+    head.append(h("span", "tag", "open to anyone"));
+  }
+  wrap.append(head);
+
+  const sub = h("div", "sub-head");
+  sub.append(h("span", null,
+    hosting.receivers.length === 1
+      ? "1 computer listening"
+      : `${hosting.receivers.length} computers listening`));
+  wrap.append(sub);
+
+  if (!hosting.receivers.length) {
+    wrap.append(h("div", "empty",
+      "Nobody yet. On another computer, open Network Rooms and this room " +
+      "should be in the list."));
+    return wrap;
+  }
+
+  for (const rx of hosting.receivers) {
+    const row = h("div", "app-row");
+    const dot = h("div", `app-ico ${rx.health === "good" ? "live" : ""}`);
+    dot.append(icon(rx.health === "silent" ? "drop" : "monitor", 16));
+    row.append(dot);
+
+    const who = h("div", "app-who");
+    who.append(h("div", "app-name", rx.name));
+    who.append(h("div", "empty",
+      `${rx.address} · ${describeHealth(rx)}`));
+    row.append(who);
+
+    row.append(h("div", "grow"));
+    row.append(h("span", `health ${rx.health}`, rx.health));
+    row.append(btn("btn sm", "Remove", async () => {
+      try {
+        await invoke("remove_receiver", { id: rx.id });
+      } catch (e) {
+        say(String(e), false);
+      }
+      await refreshRooms();
+      render();
+    }));
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+/// What the numbers mean, in words. A buffer depth on its own tells nobody
+/// anything; "22 ms buffered, nothing lost" does.
+function describeHealth(rx) {
+  if (rx.silent_secs > 5) return `not heard from for ${rx.silent_secs}s`;
+  const bits = [`${rx.buffered_ms} ms buffered`];
+  if (rx.lost) bits.push(`${rx.lost} lost`);
+  if (rx.late) bits.push(`${rx.late} late`);
+  if (rx.underruns) bits.push(`${rx.underruns} dropouts`);
+  if (bits.length === 1) bits.push("nothing lost");
+  return bits.join(" · ");
+}
+
+/* ----------------------------------------------------------------- join -- */
+
+function joinPanel(r) {
+  if (r.listening) {
+    return panel("LISTENING", "monitor", [
+      btn("btn danger", "Leave", async () => {
+        await invoke("leave_room");
+        await refreshRooms();
+        render();
+      }, "power", 14),
+    ], listeningBody(r.listening));
+  }
+
+  const body = h("div", "panel-body");
+
+  if (r.discovery_error) {
+    body.append(h("div", "empty", `Cannot listen for rooms: ${r.discovery_error}`));
+  }
+
+  const sub = h("div", "sub-head");
+  sub.append(h("span", null, "Rooms on this network"));
+  sub.append(btn("btn sm", "Rescan", async () => {
+    await refreshRooms();
+    render();
+  }, "refresh", 13));
+  body.append(sub);
+
+  if (!r.discovered.length) {
+    body.append(h("div", "empty",
+      "None found yet. A room appears within a second or two of being opened; " +
+      "if the other machine is on a different network, type its address below."));
+  }
+
+  for (const room of r.discovered) {
+    const row = h("div", "app-row");
+    const ico = h("div", "app-ico live");
+    ico.append(icon("speaker", 16));
+    row.append(ico);
+
+    const who = h("div", "app-who");
+    who.append(h("div", "app-name", room.room));
+    who.append(h("div", "empty",
+      `${room.address} · ${room.sample_rate} Hz · ${room.channels} ch` +
+      (room.receivers ? ` · ${room.receivers} listening` : "")));
+    row.append(who);
+    row.append(h("div", "grow"));
+    if (room.locked) row.append(h("span", "tag", "code needed"));
+    row.append(btn("btn primary sm", "Join", () => {
+      S.roomForm.address = room.address;
+      S.roomForm.joinCode = "";
+      render();
+      say(room.locked ? "Enter the room's code below, then Join." : "Press Join below.", true);
+    }));
+    body.append(row);
+  }
+
+  body.append(joinForm());
+  return panel("JOIN A ROOM", "monitor", [], body);
+}
+
+function joinForm() {
+  const wrap = h("div");
+  const sub = h("div", "sub-head");
+  sub.append(h("span", null, "Connect"));
+  wrap.append(sub);
+
+  const row = h("div", "row-wrap");
+
+  const addrF = h("div", "field");
+  addrF.append(h("label", null, "Host address"));
+  const ai = document.createElement("input");
+  ai.type = "text";
+  ai.value = S.roomForm.address;
+  ai.placeholder = "192.168.1.20";
+  ai.style.minWidth = "200px";
+  ai.addEventListener("input", () => (S.roomForm.address = ai.value));
+  addrF.append(ai);
+  row.append(addrF);
+
+  const codeF = h("div", "field");
+  codeF.append(h("label", null, "Code"));
+  const ci = document.createElement("input");
+  ci.type = "text";
+  ci.value = S.roomForm.joinCode;
+  ci.addEventListener("input", () => (S.roomForm.joinCode = ci.value));
+  codeF.append(ci);
+  row.append(codeF);
+
+  const devF = h("div", "field");
+  devF.append(h("label", null, "Play on"));
+  const options = S.devices.map((d) => ({
+    value: d.name,
+    label: d.name,
+    detail: d.is_default ? "system default" : d.detail,
+  }));
+  devF.append(dropdown(
+    options.length ? options : [{ value: "", label: "no outputs found" }],
+    S.roomForm.device || (S.devices.find((d) => d.is_default) || S.devices[0] || {}).name || "",
+    (v) => {
+      S.roomForm.device = v;
+    },
+  ));
+  row.append(devF);
+  wrap.append(row);
+
+  const actions = h("div", "row-wrap");
+  actions.style.marginTop = "12px";
+  actions.append(btn("btn primary", "Join", async () => {
+    const device =
+      S.roomForm.device ||
+      (S.devices.find((d) => d.is_default) || S.devices[0] || {}).name ||
+      "";
+    try {
+      await invoke("join_room", {
+        address: S.roomForm.address.trim(),
+        code: S.roomForm.joinCode,
+        name: S.roomForm.myName,
+        device,
+      });
+      say("Joined.", true);
+    } catch (e) {
+      say(String(e), false);
+    }
+    await refreshRooms();
+    render();
+  }, "power", 15));
+  wrap.append(actions);
+  return wrap;
+}
+
+function listeningBody(l) {
+  const body = h("div", "panel-body");
+
+  const head = h("div", "room-head");
+  const what = h("div");
+  what.append(h("div", "room-name", l.room || "Room"));
+  what.append(h("div", "empty",
+    `${l.host} · playing on ${l.device}` +
+    (l.rate_converted ? " · rate converted" : "")));
+  head.append(what);
+  head.append(h("div", "grow"));
+  head.append(h("span", `health ${l.state === "playing" ? "good" : l.state}`, l.state));
+  body.append(head);
+
+  if (l.detail) body.append(h("div", "empty", l.detail));
+
+  const m = h("div", "metrics");
+  for (const [ic, k, val, tone] of [
+    ["gauge", "Buffered", `${l.buffered_ms} ms`, "blue"],
+    ["drop", "Lost", String(l.lost), "amber"],
+    ["activity", "Late", String(l.late), "purple"],
+    ["health", "Dropouts", String(l.underruns), "green"],
+    ["refresh", "Reconnects", String(l.reconnects), "blue"],
+  ]) {
+    const cell = h("div", "metric");
+    const i = icon(ic, 17, "ico");
+    i.style.color = `var(--${tone}-bright)`;
+    cell.append(i);
+    const t = h("div");
+    t.append(h("div", "k", k));
+    t.append(h("div", "v", val));
+    cell.append(t);
+    m.append(cell);
+  }
+  body.append(m);
+
+  // Volume here is local: it changes what this machine plays, not what the
+  // host sends, so it cannot disturb anybody else in the room.
+  const vol = h("div", "row-wrap");
+  vol.style.marginTop = "14px";
+  const sw = h("button", `switch${l.muted ? "" : " on"}`);
+  sw.addEventListener("click", async () => {
+    await invoke("set_room_volume", { gain: null, muted: !l.muted });
+    await refreshRooms();
+    render();
+  });
+  vol.append(sw);
+  vol.append(h("span", null, l.muted ? "Muted here" : "Playing here"));
+  vol.append(h("div", "grow"));
+  vol.append(stepper({
+    value: Math.round(l.gain * 100),
+    min: 0,
+    max: 200,
+    step: 5,
+    format: (v) => `${v}%`,
+    title: "Volume on this machine only",
+    onChange: async (pct) => {
+      await invoke("set_room_volume", { gain: pct / 100, muted: null });
+    },
+  }));
+  body.append(vol);
+  body.append(h("div", "empty",
+    "Volume and mute here affect this computer only — the host and every " +
+    "other listener are untouched."));
+  return body;
+}
+
+/* --------------------------------------------------------------- helpers -- */
+
+/// Six digits, grouped, because somebody is going to read it out loud.
+function newRoomCode() {
+  const n = Math.floor(Math.random() * 1_000_000).toString().padStart(6, "0");
+  return `${n.slice(0, 3)} ${n.slice(3)}`;
+}
+
+async function refreshRooms(force) {
+  if (!force && S.view !== "rooms") return;
+  try {
+    S.rooms = await invoke("rooms_state");
+  } catch (e) {
+    S.rooms = { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: String(e) };
+  }
+}
+
 /* ---------------------------------------------------------------- render */
 
 const VIEWS = {
@@ -3742,6 +4164,7 @@ const VIEWS = {
   mixer: viewAudio,
   device: viewAudio,
   apps: viewApps,
+  rooms: viewRooms,
   keyboard: viewKeyboard,
   // Mapper, Macros, Layers and Tap & Hold are one page now; old links still
   // land on it rather than falling through to the dashboard.

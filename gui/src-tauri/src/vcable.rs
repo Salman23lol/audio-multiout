@@ -387,11 +387,8 @@ fn stage(app: &tauri::AppHandle, what: &str) {
 }
 
 fn cable_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    use tauri::Manager;
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("no configuration folder: {e}"))?
+    let dir = crate::settings::config_dir(app)
+        .ok_or("no configuration folder")?
         .join("cable");
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     Ok(dir)
@@ -509,13 +506,12 @@ fn wait_for_cable(app: &tauri::AppHandle, present_before: &[String]) -> Option<S
     stage(app, "waiting");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(APPEAR_TIMEOUT_SECS);
     while std::time::Instant::now() < deadline {
-        if let Ok(list) = endpoints() {
-            if let Some(found) = list
+        if let Ok(list) = endpoints()
+            && let Some(found) = list
                 .iter()
                 .find(|e| e.family.is_some() && !present_before.contains(&e.name))
-            {
-                return Some(found.name.clone());
-            }
+        {
+            return Some(found.name.clone());
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

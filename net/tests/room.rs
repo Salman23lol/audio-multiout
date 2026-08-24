@@ -1,0 +1,375 @@
+//! A host and its receivers, over real sockets on the loopback interface.
+//!
+//! The unit tests prove the buffer and the wire format behave; these prove the
+//! threads, sockets and handshakes fit together — and, most importantly, the
+//! promise the brief makes about receivers: **one receiver must never be able
+//! to affect another, or the host.**
+//!
+//! Timing is real here, so every wait is a deadline with a generous margin
+//! rather than a fixed sleep: a slow machine should make these tests slower,
+//! never flaky.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use ringbuf::HeapRb;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+
+use multiout_net::host::{Room, RoomConfig};
+use multiout_net::receiver;
+
+const RATE: u32 = 48_000;
+const CH: u16 = 2;
+const FRAMES: usize = 240;
+
+fn config(code: &str) -> RoomConfig {
+    RoomConfig {
+        room: "Test Room".into(),
+        code: code.into(),
+        control_port: 0,
+        sample_rate: RATE,
+        channels: CH,
+        frames_per_packet: FRAMES,
+        // Never put test traffic on a real network.
+        advertise: false,
+    }
+}
+
+/// A room fed by a thread producing a steady tone, so what arrives can be
+/// checked for being audio rather than silence.
+struct Source {
+    running: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Source {
+    fn start(mut prod: ringbuf::HeapProd<f32>) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        let thread = std::thread::spawn(move || {
+            let mut phase = 0.0f32;
+            let block = vec![0.0f32; FRAMES * CH as usize];
+            let mut block = block;
+            while flag.load(Ordering::Relaxed) {
+                for f in 0..FRAMES {
+                    let v = (phase).sin() * 0.5;
+                    phase += std::f32::consts::TAU * 440.0 / RATE as f32;
+                    block[f * 2] = v;
+                    block[f * 2 + 1] = v;
+                }
+                prod.push_slice(&block);
+                // One packet's worth every 5 ms: the rate a real capture
+                // would deliver it.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            running,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn open_room(code: &str) -> (Room, Source) {
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let room = Room::open(config(code), cons).expect("a room should open");
+    (room, Source::start(prod))
+}
+
+/// Wait for something to become true, or fail saying what never happened.
+fn wait_for(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// A receiver plus the ring buffer its "speaker" would drain.
+struct Client {
+    listener: receiver::Listener,
+    cons: ringbuf::HeapCons<f32>,
+}
+
+fn join(room: &Room, code: &str, name: &str) -> Result<Client, String> {
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let addr = format!("127.0.0.1:{}", room.control_port());
+    match receiver::join(&addr, code, name, prod) {
+        Ok((listener, _)) => Ok(Client { listener, cons }),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// `expect` needs `Debug`, and a `Client` owns threads and sockets that have
+/// no business printing themselves. This says the same thing without it.
+fn ok(result: Result<Client, String>) -> Client {
+    match result {
+        Ok(c) => c,
+        Err(e) => panic!("could not join: {e}"),
+    }
+}
+
+/* ------------------------------------------------------------ the basics -- */
+
+#[test]
+fn a_receiver_joins_and_hears_audio() {
+    let (room, _src) = open_room("412908");
+    let mut client = ok(join(&room, "412 908", "Kitchen"));
+
+    wait_for("audio to arrive", Duration::from_secs(10), || {
+        client.cons.occupied_len() > FRAMES * CH as usize * 4
+    });
+
+    // What arrived has to be the tone, not silence: a receiver that plays
+    // nothing at all would otherwise pass every test here.
+    let mut buf = vec![0.0f32; FRAMES * CH as usize * 4];
+    let got = client.cons.pop_slice(&mut buf);
+    let peak = buf[..got].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak > 0.2, "what arrived was silence (peak {peak})");
+
+    let status = client.listener.status();
+    assert!(status.packets > 0, "no packets were counted");
+    assert_eq!(status.room, "Test Room");
+}
+
+#[test]
+fn the_host_sees_who_is_listening() {
+    let (room, _src) = open_room("");
+    let _client = ok(join(&room, "", "Front Room"));
+
+    wait_for("the receiver to be listed", Duration::from_secs(5), || {
+        room.status().receivers.len() == 1
+    });
+    let status = room.status();
+    assert_eq!(status.receivers[0].name, "Front Room");
+    assert!(!status.locked, "a room with no code reported itself locked");
+
+    // And its report reaches the host, so the UI can show buffer health.
+    wait_for("a report from the receiver", Duration::from_secs(6), || {
+        room.status().receivers[0].report.buffered_ms > 0
+    });
+}
+
+#[test]
+fn a_wrong_code_is_turned_away() {
+    let (room, _src) = open_room("412908");
+    let err = join(&room, "000000", "Intruder")
+        .err()
+        .expect("the code was wrong");
+    assert!(err.contains("code"), "unhelpful refusal: {err}");
+
+    // And nothing is left behind on the host.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(room.status().receivers.is_empty());
+}
+
+#[test]
+fn the_host_can_remove_a_receiver() {
+    let (room, _src) = open_room("");
+    let client = ok(join(&room, "", "Uninvited"));
+    wait_for("the receiver to appear", Duration::from_secs(5), || {
+        room.status().receivers.len() == 1
+    });
+
+    let id = room.status().receivers[0].id;
+    assert!(room.remove(id));
+
+    wait_for("the receiver to be dropped", Duration::from_secs(8), || {
+        room.status().receivers.is_empty()
+    });
+    // The receiver learns it was removed rather than retrying for ever.
+    wait_for("the receiver to notice", Duration::from_secs(8), || {
+        matches!(
+            client.listener.status().state,
+            receiver::Connection::Stopped(_)
+        )
+    });
+}
+
+/* --------------------------------------------------- more than one of them -- */
+
+#[test]
+fn several_receivers_are_served_at_once() {
+    let (room, _src) = open_room("");
+    let mut a = ok(join(&room, "", "One"));
+    let b = ok(join(&room, "", "Two"));
+    let c = ok(join(&room, "", "Three"));
+
+    wait_for("all three to be listed", Duration::from_secs(6), || {
+        room.status().receivers.len() == 3
+    });
+
+    let enough = FRAMES * CH as usize * 4;
+    wait_for("all three to be playing", Duration::from_secs(12), || {
+        a.cons.occupied_len() > enough
+            && b.cons.occupied_len() > enough
+            && c.cons.occupied_len() > enough
+    });
+
+    for (name, client) in [("One", &a), ("Two", &b), ("Three", &c)] {
+        let s = client.listener.status();
+        assert!(s.packets > 0, "{name} received nothing");
+        assert_eq!(
+            s.state,
+            receiver::Connection::Playing,
+            "{name} is not playing"
+        );
+    }
+
+    // Draining one must not disturb the others.
+    let mut sink = vec![0.0f32; enough];
+    a.cons.pop_slice(&mut sink);
+    assert!(b.cons.occupied_len() > 0 && c.cons.occupied_len() > 0);
+}
+
+#[test]
+fn a_receiver_that_stops_draining_does_not_affect_the_others() {
+    // The promise the whole design rests on. `slow` never empties its ring
+    // buffer, which is what a machine whose audio device has stalled looks
+    // like. `healthy` must keep playing regardless.
+    let (room, _src) = open_room("");
+    let slow = ok(join(&room, "", "Stalled"));
+    let mut healthy = ok(join(&room, "", "Fine"));
+
+    wait_for("both to be listed", Duration::from_secs(6), || {
+        room.status().receivers.len() == 2
+    });
+
+    // Let the stalled one fill up and stay full.
+    wait_for(
+        "the stalled receiver to fill",
+        Duration::from_secs(10),
+        || slow.cons.occupied_len() > 0,
+    );
+
+    let mut sink = vec![0.0f32; FRAMES * CH as usize];
+    let mut drained = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && drained < FRAMES * CH as usize * 20 {
+        drained += healthy.cons.pop_slice(&mut sink);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        drained >= FRAMES * CH as usize * 20,
+        "the healthy receiver only got {drained} samples while another was stalled"
+    );
+    assert_eq!(
+        healthy.listener.status().state,
+        receiver::Connection::Playing
+    );
+
+    // And the host is still sending, not stuck behind the stalled one.
+    let before = room.status().packets_sent;
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        room.status().packets_sent > before,
+        "the host stopped sending while a receiver was stalled"
+    );
+}
+
+/* ------------------------------------------------------------- recovery -- */
+
+#[test]
+fn a_receiver_reconnects_when_the_host_comes_back() {
+    // Wi-Fi drops, a host restarts. Nobody should have to click Join again.
+    let port;
+    let mut client;
+    {
+        let (room, _src) = open_room("secret");
+        port = room.control_port();
+        client = ok(join(&room, "secret", "Persistent"));
+        wait_for("audio before the drop", Duration::from_secs(10), || {
+            client.cons.occupied_len() > FRAMES * CH as usize
+        });
+        // Room closes here, taking every thread with it.
+    }
+
+    wait_for("the receiver to notice", Duration::from_secs(20), || {
+        matches!(
+            client.listener.status().state,
+            receiver::Connection::Reconnecting(_) | receiver::Connection::Stopped(_)
+        )
+    });
+
+    // The host returns on the same port.
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let mut cfg = config("secret");
+    cfg.control_port = port;
+    let room = Room::open(cfg, cons).expect("the room should reopen");
+    let _src = Source::start(prod);
+
+    wait_for("the receiver to come back", Duration::from_secs(30), || {
+        client.listener.status().state == receiver::Connection::Playing
+    });
+    assert!(
+        client.listener.status().reconnects >= 1,
+        "it never counted a reconnection"
+    );
+
+    // Drain whatever was buffered from before, then prove fresh audio flows.
+    let mut sink = vec![0.0f32; 1 << 16];
+    while client.cons.pop_slice(&mut sink) > 0 {}
+    wait_for("audio after the reconnect", Duration::from_secs(15), || {
+        client.cons.occupied_len() > FRAMES * CH as usize
+    });
+    assert_eq!(room.status().receivers.len(), 1);
+}
+
+#[test]
+fn leaving_a_room_removes_you_from_it() {
+    let (room, _src) = open_room("");
+    let client = ok(join(&room, "", "Passing Through"));
+    wait_for("to be listed", Duration::from_secs(5), || {
+        room.status().receivers.len() == 1
+    });
+
+    client.listener.leave();
+
+    wait_for("to be gone", Duration::from_secs(8), || {
+        room.status().receivers.is_empty()
+    });
+}
+
+/* --------------------------------------------------------------- refusal -- */
+
+#[test]
+fn a_host_that_is_not_there_fails_immediately_rather_than_hanging() {
+    // Port 1 is never one of ours; this must come back as an error quickly,
+    // not sit in a retry loop while somebody waits.
+    let started = Instant::now();
+    let (prod, _cons) = HeapRb::<f32>::new(1024).split();
+    let err = match receiver::join("127.0.0.1:1", "", "Nobody", prod) {
+        Ok(_) => panic!("something answered on a port nothing should be on"),
+        Err(e) => e,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "it hung for {:?}",
+        started.elapsed()
+    );
+    assert!(!format!("{err}").is_empty());
+}
+
+#[test]
+fn an_address_off_the_local_network_is_refused_before_connecting() {
+    let (prod, _cons) = HeapRb::<f32>::new(1024).split();
+    let err = match receiver::join("8.8.8.8:45778", "", "Remote", prod) {
+        Ok(_) => panic!("a room reached off the local network"),
+        Err(e) => e,
+    };
+    assert!(format!("{err}").contains("local network"), "{err}");
+}

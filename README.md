@@ -139,6 +139,71 @@ Calling a guessed offset means calling an unknown function inside your own
 process, so the page opens Windows' own page instead and names the program to
 look for.
 
+## Network Rooms
+
+One machine hosts a room; other machines running Audio MultiOut on the same
+network play what it is playing, each through an output of its own.
+
+**Host** names a room and, optionally, sets a code. The room is announced on
+the network once a second, so receivers find it without anybody typing an
+address. The host sees each receiver, how much it has buffered, what it has
+lost and whether it has gone quiet, and can remove any of them.
+
+**Join** picks a room from the list — or takes a host address directly — and an
+output to play it on. Volume and mute there are local: they change what that
+machine plays and nothing else in the room.
+
+### How it is put together
+
+A room is **another output of the existing engine**, not a second pipeline. The
+engine captures one device, equalises it once and fans the result out to every
+target; hosting takes a share of that same fan-out, so what a receiver hears is
+what the host hears. On the other end, a receiver drives the same `Player` that
+drives a mirrored speaker, and gets the same channel mapping, resampling and
+drift correction for free.
+
+Audio goes over **UDP**, control over **TCP**. Audio is one packet every 5 ms
+for the life of the room, so it is a fixed 36-byte header and raw 16-bit
+samples — no allocation to send, and 996 bytes per packet, which stays inside a
+1500-byte MTU so IP never fragments audio. Stereo 48 kHz costs about
+1.6 Mbit/s. Control happens a handful of times per room, so it is newline-
+delimited JSON, where being readable and extensible is worth far more than the
+bytes.
+
+### What goes wrong on a network, and what happens then
+
+| | |
+| --- | --- |
+| Packets arrive out of order | Played in sequence order, never arrival order |
+| A packet never arrives | One packet of silence — **never** a repeat of the last one |
+| A packet arrives too late | Counted and dropped; its slot has already played |
+| The same packet twice | Counted and ignored |
+| The receiver falls behind | Oldest audio dropped, jumping to the present rather than drifting further behind |
+| Clocks differ | Absorbed by the buffer, then capped |
+| The host pauses | Reported as a pause, not as loss |
+| The host restarts | Followed, rather than counting a billion packets as lost |
+| Wi-Fi drops | Reconnects on its own, with a backoff |
+| Removed by the host | Stays removed — the host refuses that address for 30 seconds |
+
+A gap is silence because repeating audio sounds worse than the hole and hides
+the fault. A receiver that stops draining cannot slow the host or any other
+receiver: sending is non-blocking, and a receiver that is not keeping up simply
+misses packets.
+
+### Staying on the local network
+
+Discovery uses the limited broadcast address, `255.255.255.255`, which routers
+do not forward — the announcement cannot leave the link it was sent on by
+construction rather than by configuration. Every peer address is checked
+against private, loopback and link-local ranges, on both sides, before
+connecting and after accepting. The room code is never broadcast; the
+announcement says only whether one is *needed*, and a wrong code gets a
+deliberately vague refusal.
+
+Hosting and joining are mutually exclusive on one machine. A host is already
+playing that audio, so joining its own room would play it twice, slightly out
+of step.
+
 ## Running in the background
 
 Closing the window hides it to the tray and keeps everything running. The tray
@@ -202,6 +267,7 @@ offers to hand over to the real uninstaller, quitting so it can do its work.
 
 ```
 engine/     audio: loopback capture, per-device ring buffers, resampling, DSP
+net/        network rooms: wire format, jitter buffer, host and receiver
 keys/       keyboard: the mapper, and the Win32 hook around it
 autostart/  Windows login registration
 cli/        terminal front end for the audio side
@@ -247,9 +313,32 @@ behaviour, every EQ band and effect (measured against sine waves, not
 eyeballed), the mapper's layers, profiles and double-tap timing, and login
 registration being idempotent in both directions.
 
+The network side is tested in two layers. The wire format and the jitter buffer
+are pure, so loss, reordering, duplication, sequence wrap-around, sender
+restarts, clock drift and hostile packets are all exercised without a network —
+including a sweep of random bytes that must never panic, and a flood that must
+never grow the buffer past its cap. Above that, integration tests run a real
+host and real receivers over loopback sockets and check the promise the design
+rests on: three receivers served at once, and a receiver whose buffer is never
+drained while another must keep playing and the host must keep sending.
+
 The `--ignored` tests open real audio endpoints and install a genuine
 system-wide keyboard hook, using F13–F15 — keys no physical keyboard produces
 and no application acts on — so they never type into whatever has focus.
+
+### Running a second copy safely
+
+Two copies of the app share one configuration folder, so a test build will
+otherwise adopt the real one's devices, keyboard hook and startup entry.
+`MULTIOUT_CONFIG_DIR` points a copy somewhere else:
+
+```
+$env:MULTIOUT_CONFIG_DIR = "C:\Temp\multiout-test"
+.	argeteleaseudio-multiout-gui.exe
+```
+
+Note that `%APPDATA%` does **not** do this: Windows resolves the roaming
+profile through `SHGetKnownFolderPath`, which ignores the environment variable.
 
 ## Building
 
@@ -295,3 +384,8 @@ drew, rather than something the renderer thickens by hand.
   this app is elevated too.
 - **Audio is per process, never per tab.** See [Apps](#apps); this is a
   property of Windows and of browsers, not of this app.
+- **Rooms are local only, by design.** No relays, no accounts, no internet
+  rooms. The code is what keeps a room private on a network you already trust;
+  it is not a defence against somebody who is already on it and determined.
+- **A room is stereo 48 kHz.** Other formats are negotiated by being refused,
+  cleanly, rather than played wrongly.

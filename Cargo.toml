@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "cli", "autostart", "keys", "gui/src-tauri"]
+members = ["engine", "net", "cli", "autostart", "keys", "gui/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,4 +13,5 @@ ringbuf = "0.5.1"
 multiout-engine = { path = "engine" }
 multiout-autostart = { path = "autostart" }
 multiout-keys = { path = "keys" }
+multiout-net = { path = "net" }
 serde = { version = "1", features = ["derive"] }
