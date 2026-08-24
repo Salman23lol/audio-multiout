@@ -20,7 +20,7 @@ const S = {
   appSessions: [],
   // Network rooms, read only while their page is open.
   rooms: { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: null },
-  roomForm: { name: "", code: "", address: "", joinCode: "", device: "", myName: "" },
+  roomForm: { name: "", address: "", joinKey: "", device: "", myName: "" },
   // Outputs as Windows sees them, and whether a virtual cable is in play.
   vin: null,
   vinLoading: false,
@@ -3825,23 +3825,13 @@ function hostPanel(r) {
   nameF.append(ni);
   row.append(nameF);
 
-  const codeF = h("div", "field");
-  codeF.append(h("label", null, "Code"));
-  const ci = document.createElement("input");
-  ci.type = "text";
-  ci.value = S.roomForm.code;
-  ci.addEventListener("input", () => (S.roomForm.code = ci.value));
-  codeF.append(ci);
-  row.append(codeF);
-  row.append(btn("btn sm", "New code", () => {
-    S.roomForm.code = newRoomCode();
-    render();
-  }, "refresh", 13));
   body.append(row);
 
   body.append(h("div", "empty",
-    "Leave the code empty for a room anyone on the network can join. The code " +
-    "is never broadcast — the announcement only says whether one is needed."));
+    "Opening a room makes a key. Whoever has the key can join and nobody else " +
+    "can — there is no account and no server in the middle, so the key is the " +
+    "whole of it. It is never broadcast: the announcement says a room exists, " +
+    "not how to get in."));
 
   const actions = h("div", "row-wrap");
   actions.style.marginTop = "12px";
@@ -3849,7 +3839,7 @@ function hostPanel(r) {
     try {
       await invoke("host_room", {
         room: S.roomForm.name,
-        code: S.roomForm.code,
+        key: "",
         port: 0,
       });
       say("The room is open.", true);
@@ -3875,15 +3865,28 @@ function liveRoom(hosting) {
     (hosting.kbps ? ` · ${hosting.kbps} kbit/s` : "")));
   head.append(what);
   head.append(h("div", "grow"));
-  if (hosting.code) {
-    const code = h("div", "room-code");
-    code.append(h("div", "k", "CODE"));
-    code.append(h("div", "v", hosting.code));
-    head.append(code);
-  } else {
-    head.append(h("span", "tag", "open to anyone"));
-  }
   wrap.append(head);
+
+  // The key has to be readable across a room and copyable in one press: it is
+  // the only thing somebody joining actually needs, and the only thing they
+  // must not get wrong.
+  const keyBox = h("div", "room-key");
+  const kl = h("div", "k");
+  kl.append(h("span", null, "ROOM KEY"));
+  kl.append(h("div", "grow"));
+  kl.append(btn("btn sm", "Copy", async () => {
+    try {
+      await navigator.clipboard.writeText(hosting.key);
+      say("Key copied.", true);
+    } catch {
+      say("Could not reach the clipboard; select the key and copy it.", false);
+    }
+  }, "copy", 13));
+  keyBox.append(kl);
+  keyBox.append(h("div", "v", hosting.key));
+  keyBox.append(h("div", "empty",
+    "Send this to whoever is joining. Anyone with it can hear this room."));
+  wrap.append(keyBox);
 
   const sub = h("div", "sub-head");
   sub.append(h("span", null,
@@ -3985,12 +3988,10 @@ function joinPanel(r) {
       (room.receivers ? ` · ${room.receivers} listening` : "")));
     row.append(who);
     row.append(h("div", "grow"));
-    if (room.locked) row.append(h("span", "tag", "code needed"));
     row.append(btn("btn primary sm", "Join", () => {
       S.roomForm.address = room.address;
-      S.roomForm.joinCode = "";
       render();
-      say(room.locked ? "Enter the room's code below, then Join." : "Press Join below.", true);
+      say("Paste the room's key below, then Join.", true);
     }));
     body.append(row);
   }
@@ -4018,14 +4019,16 @@ function joinForm() {
   addrF.append(ai);
   row.append(addrF);
 
-  const codeF = h("div", "field");
-  codeF.append(h("label", null, "Code"));
+  const keyF = h("div", "field");
+  keyF.append(h("label", null, "Room key"));
   const ci = document.createElement("input");
   ci.type = "text";
-  ci.value = S.roomForm.joinCode;
-  ci.addEventListener("input", () => (S.roomForm.joinCode = ci.value));
-  codeF.append(ci);
-  row.append(codeF);
+  ci.value = S.roomForm.joinKey;
+  ci.placeholder = "7K3QM-9XF2P-...";
+  ci.style.minWidth = "260px";
+  ci.addEventListener("input", () => (S.roomForm.joinKey = ci.value));
+  keyF.append(ci);
+  row.append(keyF);
 
   const devF = h("div", "field");
   devF.append(h("label", null, "Play on"));
@@ -4054,7 +4057,7 @@ function joinForm() {
     try {
       await invoke("join_room", {
         address: S.roomForm.address.trim(),
-        code: S.roomForm.joinCode,
+        key: S.roomForm.joinKey,
         name: S.roomForm.myName,
         device,
       });
@@ -4137,12 +4140,6 @@ function listeningBody(l) {
 }
 
 /* --------------------------------------------------------------- helpers -- */
-
-/// Six digits, grouped, because somebody is going to read it out loud.
-function newRoomCode() {
-  const n = Math.floor(Math.random() * 1_000_000).toString().padStart(6, "0");
-  return `${n.slice(0, 3)} ${n.slice(3)}`;
-}
 
 async function refreshRooms(force) {
   if (!force && S.view !== "rooms") return;

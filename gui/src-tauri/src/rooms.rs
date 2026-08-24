@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use multiout_engine::{Engine, Playback, Tap};
+use multiout_net::crypto::RoomKey;
 use multiout_net::host::{Room, RoomConfig};
 use multiout_net::{Discovery, protocol, receiver};
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,9 @@ pub struct RoomsState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostView {
     pub room: String,
-    pub code: String,
+    /// Shown so it can be passed on. This is the only place it is ever
+    /// displayed, and it is never broadcast or logged.
+    pub key: String,
     pub port: u16,
     pub sample_rate: u32,
     pub channels: u16,
@@ -109,7 +112,6 @@ pub struct FoundView {
     pub sample_rate: u32,
     pub channels: u8,
     pub receivers: u32,
-    pub locked: bool,
 }
 
 /// The host half: a room, and the tap feeding it.
@@ -120,7 +122,9 @@ struct Hosting {
     room: Room,
     #[allow(dead_code)]
     tap: Tap,
-    code: String,
+    /// Kept so the page can show it: somebody has to be able to read the key
+    /// out to the person joining.
+    key: RoomKey,
     opened: Instant,
 }
 
@@ -157,7 +161,7 @@ impl Rooms {
     /* ------------------------------------------------------------ host -- */
 
     /// Open a room carrying whatever the engine is currently mirroring.
-    pub fn host(&self, engine: &Engine, room: &str, code: &str, port: u16) -> Result<(), String> {
+    pub fn host(&self, engine: &Engine, room: &str, key: &str, port: u16) -> Result<(), String> {
         let mut slot = self.hosting.lock().unwrap();
         if slot.is_some() {
             return Err("a room is already open".into());
@@ -176,9 +180,17 @@ impl Rooms {
             .take_audio()
             .ok_or("the engine handed back a tap with no audio")?;
 
+        // An empty box means "make me one", which is what almost everybody
+        // wants: a key nobody chose is a key nobody can guess.
+        let key = if key.trim().is_empty() {
+            RoomKey::generate()?
+        } else {
+            RoomKey::parse(key)?
+        };
+
         let cfg = RoomConfig {
             room: display_name(room),
-            code: code.trim().to_string(),
+            key: key.clone(),
             control_port: port,
             sample_rate: tap.sample_rate,
             channels: tap.channels,
@@ -190,7 +202,7 @@ impl Rooms {
         *slot = Some(Hosting {
             room: opened,
             tap,
-            code: code.trim().to_string(),
+            key,
             opened: Instant::now(),
         });
         Ok(())
@@ -213,7 +225,7 @@ impl Rooms {
     /* ------------------------------------------------------------ join -- */
 
     /// Join a room and play it on `device`.
-    pub fn join(&self, address: &str, code: &str, name: &str, device: &str) -> Result<(), String> {
+    pub fn join(&self, address: &str, key: &str, name: &str, device: &str) -> Result<(), String> {
         let mut slot = self.listening.lock().unwrap();
         if slot.is_some() {
             return Err("already listening to a room".into());
@@ -227,12 +239,13 @@ impl Rooms {
         // throwaway buffer, learn the format, then open the speaker and join
         // for real. The first attempt is also what surfaces a wrong code
         // immediately rather than after a device has been opened.
+        let key = RoomKey::parse(key)?;
         let (probe_prod, _probe_cons) = {
             use ringbuf::traits::Split;
             ringbuf::HeapRb::<f32>::new(1024).split()
         };
         let (probe, joined) =
-            receiver::join(address, code, name, probe_prod).map_err(|e| format!("{e:#}"))?;
+            receiver::join(address, &key, name, probe_prod).map_err(|e| format!("{e:#}"))?;
         drop(probe);
 
         let (playback, prod) = Playback::open(
@@ -244,7 +257,7 @@ impl Rooms {
         .map_err(|e| format!("{e:#}"))?;
 
         let (listener, _) =
-            receiver::join(address, code, name, prod).map_err(|e| format!("{e:#}"))?;
+            receiver::join(address, &key, name, prod).map_err(|e| format!("{e:#}"))?;
 
         *slot = Some(Listening { listener, playback });
         Ok(())
@@ -274,7 +287,7 @@ impl Rooms {
             let secs = h.opened.elapsed().as_secs().max(1);
             HostView {
                 room: status.room,
-                code: h.code.clone(),
+                key: h.key.to_text(),
                 port: status.control_port,
                 sample_rate: status.sample_rate,
                 channels: status.channels,
@@ -330,7 +343,6 @@ impl Rooms {
                         sample_rate: f.sample_rate,
                         channels: f.channels,
                         receivers: f.receivers,
-                        locked: f.locked,
                     })
                     .collect()
             })

@@ -144,13 +144,13 @@ look for.
 One machine hosts a room; other machines running Audio MultiOut on the same
 network play what it is playing, each through an output of its own.
 
-**Host** names a room and, optionally, sets a code. The room is announced on
+**Host** names a room; opening it produces a key. The room is announced on
 the network once a second, so receivers find it without anybody typing an
 address. The host sees each receiver, how much it has buffered, what it has
 lost and whether it has gone quiet, and can remove any of them.
 
-**Join** picks a room from the list — or takes a host address directly — and an
-output to play it on. Volume and mute there are local: they change what that
+**Join** picks a room from the list — or takes a host address directly — pastes
+the key, and chooses an output to play it on. Volume and mute there are local: they change what that
 machine plays and nothing else in the room.
 
 ### How it is put together
@@ -184,11 +184,52 @@ bytes.
 | The host restarts | Followed, rather than counting a billion packets as lost |
 | Wi-Fi drops | Reconnects on its own, with a backoff |
 | Removed by the host | Stays removed — the host refuses that address for 30 seconds |
+| A packet from somebody without the key | Fails authentication and never reaches a speaker |
 
 A gap is silence because repeating audio sounds worse than the hole and hides
 the fault. A receiver that stops draining cannot slow the host or any other
 receiver: sending is non-blocking, and a receiver that is not keeping up simply
 misses packets.
+
+### The room key
+
+Every room has a key: thirty-two random bytes, shown as `7K3QM-9XF2P-…`.
+Whoever has it can join and nobody else can — there is no account, no server
+that vouches for anybody, and nothing that phones home. The alphabet has no
+`I`, `L`, `O` or `U`, and typing `O` where a zero belongs is understood rather
+than refused, because somebody is going to read this out over the phone.
+
+There is no short code. Six digits is fine when an attacker has to be in your
+house and gets one attempt per connection; it is hopeless once a room can be
+reached from anywhere, and having two grades of secret would mean the weaker
+one eventually being used for the wrong thing.
+
+### Encryption
+
+Both channels are encrypted, always, LAN included.
+
+The handshake is Noise `NNpsk0`: ephemeral Diffie-Hellman on both sides mixed
+with the room key. Every session gets fresh keys, so recording today's traffic
+and learning the key tomorrow does not decrypt it. A wrong key fails the
+handshake, and the host answers a failed handshake by closing the connection —
+there is no error to mine and nothing to guess against. Each receiver gets its
+own session, so what one of them can read tells it nothing about another's
+stream.
+
+Audio is sealed per packet with the packet's **sequence number as the nonce**,
+because UDP reorders and a running counter would desynchronise the first time
+one packet overtook another. That also means a packet moved to a different slot
+in the stream fails authentication: tampering can discard a packet, which the
+network can do anyway, but it can never forge or rearrange one. Control
+messages are numbered separately, above the top bit of the nonce, so the fifth
+packet and the fifth control message can never collide — nonce reuse is the one
+mistake that breaks this cipher outright.
+
+The header travels in the clear, because the receiver has to read the sequence
+number before it can decrypt anything. It carries no secret.
+
+Cryptography is `snow`'s Noise implementation and the operating system's
+randomness. Nothing here invents any.
 
 ### Staying on the local network
 
@@ -334,7 +375,8 @@ otherwise adopt the real one's devices, keyboard hook and startup entry.
 
 ```
 $env:MULTIOUT_CONFIG_DIR = "C:\Temp\multiout-test"
-.	argeteleaseudio-multiout-gui.exe
+.	arget
+eleaseudio-multiout-gui.exe
 ```
 
 Note that `%APPDATA%` does **not** do this: Windows resolves the roaming

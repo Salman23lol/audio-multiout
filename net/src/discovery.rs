@@ -25,7 +25,6 @@ pub struct Found {
     pub sample_rate: u32,
     pub channels: u8,
     pub receivers: u32,
-    pub locked: bool,
     /// Seconds since it was last heard from.
     pub age_secs: u64,
 }
@@ -103,7 +102,6 @@ impl Discovery {
                 sample_rate: a.sample_rate,
                 channels: a.channels,
                 receivers: a.receivers,
-                locked: a.locked,
                 age_secs: at.elapsed().as_secs(),
             })
             .collect();

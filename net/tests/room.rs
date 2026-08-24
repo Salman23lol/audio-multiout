@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
+use multiout_net::crypto::RoomKey;
 use multiout_net::host::{Room, RoomConfig};
 use multiout_net::receiver;
 
@@ -23,10 +24,10 @@ const RATE: u32 = 48_000;
 const CH: u16 = 2;
 const FRAMES: usize = 240;
 
-fn config(code: &str) -> RoomConfig {
+fn config(key: RoomKey) -> RoomConfig {
     RoomConfig {
         room: "Test Room".into(),
-        code: code.into(),
+        key,
         control_port: 0,
         sample_rate: RATE,
         channels: CH,
@@ -80,9 +81,13 @@ impl Drop for Source {
     }
 }
 
-fn open_room(code: &str) -> (Room, Source) {
+fn a_key() -> RoomKey {
+    RoomKey::generate().expect("the machine should have randomness")
+}
+
+fn open_room(key: &RoomKey) -> (Room, Source) {
     let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
-    let room = Room::open(config(code), cons).expect("a room should open");
+    let room = Room::open(config(key.clone()), cons).expect("a room should open");
     (room, Source::start(prod))
 }
 
@@ -104,10 +109,10 @@ struct Client {
     cons: ringbuf::HeapCons<f32>,
 }
 
-fn join(room: &Room, code: &str, name: &str) -> Result<Client, String> {
+fn join(room: &Room, key: &RoomKey, name: &str) -> Result<Client, String> {
     let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
     let addr = format!("127.0.0.1:{}", room.control_port());
-    match receiver::join(&addr, code, name, prod) {
+    match receiver::join(&addr, key, name, prod) {
         Ok((listener, _)) => Ok(Client { listener, cons }),
         Err(e) => Err(format!("{e}")),
     }
@@ -126,8 +131,9 @@ fn ok(result: Result<Client, String>) -> Client {
 
 #[test]
 fn a_receiver_joins_and_hears_audio() {
-    let (room, _src) = open_room("412908");
-    let mut client = ok(join(&room, "412 908", "Kitchen"));
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let mut client = ok(join(&room, &key, "Kitchen"));
 
     wait_for("audio to arrive", Duration::from_secs(10), || {
         client.cons.occupied_len() > FRAMES * CH as usize * 4
@@ -147,15 +153,15 @@ fn a_receiver_joins_and_hears_audio() {
 
 #[test]
 fn the_host_sees_who_is_listening() {
-    let (room, _src) = open_room("");
-    let _client = ok(join(&room, "", "Front Room"));
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let _client = ok(join(&room, &key, "Front Room"));
 
     wait_for("the receiver to be listed", Duration::from_secs(5), || {
         room.status().receivers.len() == 1
     });
     let status = room.status();
     assert_eq!(status.receivers[0].name, "Front Room");
-    assert!(!status.locked, "a room with no code reported itself locked");
 
     // And its report reaches the host, so the UI can show buffer health.
     wait_for("a report from the receiver", Duration::from_secs(6), || {
@@ -164,12 +170,13 @@ fn the_host_sees_who_is_listening() {
 }
 
 #[test]
-fn a_wrong_code_is_turned_away() {
-    let (room, _src) = open_room("412908");
-    let err = join(&room, "000000", "Intruder")
+fn a_wrong_key_is_turned_away() {
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let err = join(&room, &a_key(), "Intruder")
         .err()
-        .expect("the code was wrong");
-    assert!(err.contains("code"), "unhelpful refusal: {err}");
+        .expect("a different key must not get in");
+    assert!(err.contains("key"), "unhelpful refusal: {err}");
 
     // And nothing is left behind on the host.
     std::thread::sleep(Duration::from_millis(300));
@@ -178,8 +185,9 @@ fn a_wrong_code_is_turned_away() {
 
 #[test]
 fn the_host_can_remove_a_receiver() {
-    let (room, _src) = open_room("");
-    let client = ok(join(&room, "", "Uninvited"));
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let client = ok(join(&room, &key, "Uninvited"));
     wait_for("the receiver to appear", Duration::from_secs(5), || {
         room.status().receivers.len() == 1
     });
@@ -203,10 +211,11 @@ fn the_host_can_remove_a_receiver() {
 
 #[test]
 fn several_receivers_are_served_at_once() {
-    let (room, _src) = open_room("");
-    let mut a = ok(join(&room, "", "One"));
-    let b = ok(join(&room, "", "Two"));
-    let c = ok(join(&room, "", "Three"));
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let mut a = ok(join(&room, &key, "One"));
+    let b = ok(join(&room, &key, "Two"));
+    let c = ok(join(&room, &key, "Three"));
 
     wait_for("all three to be listed", Duration::from_secs(6), || {
         room.status().receivers.len() == 3
@@ -240,9 +249,10 @@ fn a_receiver_that_stops_draining_does_not_affect_the_others() {
     // The promise the whole design rests on. `slow` never empties its ring
     // buffer, which is what a machine whose audio device has stalled looks
     // like. `healthy` must keep playing regardless.
-    let (room, _src) = open_room("");
-    let slow = ok(join(&room, "", "Stalled"));
-    let mut healthy = ok(join(&room, "", "Fine"));
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let slow = ok(join(&room, &key, "Stalled"));
+    let mut healthy = ok(join(&room, &key, "Fine"));
 
     wait_for("both to be listed", Duration::from_secs(6), || {
         room.status().receivers.len() == 2
@@ -286,12 +296,17 @@ fn a_receiver_that_stops_draining_does_not_affect_the_others() {
 #[test]
 fn a_receiver_reconnects_when_the_host_comes_back() {
     // Wi-Fi drops, a host restarts. Nobody should have to click Join again.
+    //
+    // The key outlives the room deliberately: the same room reopening is the
+    // same room, and a receiver that had to be told a new secret every time
+    // its host restarted would not be reconnecting in any useful sense.
+    let key = a_key();
     let port;
     let mut client;
     {
-        let (room, _src) = open_room("secret");
+        let (room, _src) = open_room(&key);
         port = room.control_port();
-        client = ok(join(&room, "secret", "Persistent"));
+        client = ok(join(&room, &key, "Persistent"));
         wait_for("audio before the drop", Duration::from_secs(10), || {
             client.cons.occupied_len() > FRAMES * CH as usize
         });
@@ -307,7 +322,7 @@ fn a_receiver_reconnects_when_the_host_comes_back() {
 
     // The host returns on the same port.
     let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
-    let mut cfg = config("secret");
+    let mut cfg = config(key.clone());
     cfg.control_port = port;
     let room = Room::open(cfg, cons).expect("the room should reopen");
     let _src = Source::start(prod);
@@ -331,8 +346,9 @@ fn a_receiver_reconnects_when_the_host_comes_back() {
 
 #[test]
 fn leaving_a_room_removes_you_from_it() {
-    let (room, _src) = open_room("");
-    let client = ok(join(&room, "", "Passing Through"));
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let client = ok(join(&room, &key, "Passing Through"));
     wait_for("to be listed", Duration::from_secs(5), || {
         room.status().receivers.len() == 1
     });
@@ -352,7 +368,7 @@ fn a_host_that_is_not_there_fails_immediately_rather_than_hanging() {
     // not sit in a retry loop while somebody waits.
     let started = Instant::now();
     let (prod, _cons) = HeapRb::<f32>::new(1024).split();
-    let err = match receiver::join("127.0.0.1:1", "", "Nobody", prod) {
+    let err = match receiver::join("127.0.0.1:1", &a_key(), "Nobody", prod) {
         Ok(_) => panic!("something answered on a port nothing should be on"),
         Err(e) => e,
     };
@@ -367,7 +383,7 @@ fn a_host_that_is_not_there_fails_immediately_rather_than_hanging() {
 #[test]
 fn an_address_off_the_local_network_is_refused_before_connecting() {
     let (prod, _cons) = HeapRb::<f32>::new(1024).split();
-    let err = match receiver::join("8.8.8.8:45778", "", "Remote", prod) {
+    let err = match receiver::join("8.8.8.8:45778", &a_key(), "Remote", prod) {
         Ok(_) => panic!("a room reached off the local network"),
         Err(e) => e,
     };

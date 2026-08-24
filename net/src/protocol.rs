@@ -36,7 +36,7 @@ pub const FRAMES_PER_PACKET: usize = 240;
 
 /// The largest packet we will ever construct or accept, so a receiver can use
 /// one fixed buffer and never trust a length field.
-pub const MAX_PACKET: usize = HEADER_LEN + MAX_FRAMES * MAX_CHANNELS * 2;
+pub const MAX_PACKET: usize = HEADER_LEN + MAX_FRAMES * MAX_CHANNELS * 2 + crate::crypto::TAG_LEN;
 
 /// Bounds on a packet's own claims. A corrupt or hostile header can say
 /// anything; these are what we will act on.
@@ -132,20 +132,25 @@ impl std::fmt::Display for PacketError {
 
 impl std::error::Error for PacketError {}
 
-/// Write a packet into `out`, returning how many bytes it occupies.
+/// Turn samples into the bytes that go on the wire, returning how many.
 ///
-/// Takes a caller-owned buffer so the send path never allocates.
-pub fn encode(out: &mut [u8], header: &AudioHeader, samples: &[f32]) -> usize {
-    let channels = header.channels as usize;
-    let frames = header.frames as usize;
-    let wanted = frames * channels;
-    debug_assert!(
-        samples.len() >= wanted,
-        "fewer samples than the header claims"
-    );
-    let len = HEADER_LEN + wanted * header.format.bytes_per_sample();
-    assert!(out.len() >= len, "encode buffer too small");
+/// Separate from sealing them, because the same block of audio is sent to
+/// every receiver under a different key: converting once and sealing many
+/// times is the difference between doing this work per room and per receiver.
+pub fn samples_to_bytes(samples: &[f32], out: &mut [u8]) -> usize {
+    let mut at = 0;
+    for s in samples {
+        // Clamp before converting: the engine can hand us slightly over-full
+        // scale, and wrapping that would turn a loud moment into a click.
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        out[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        at += 2;
+    }
+    at
+}
 
+/// Write the header into `out`, returning where the payload starts.
+fn write_header(out: &mut [u8], header: &AudioHeader) {
     out[0..4].copy_from_slice(&MAGIC);
     out[4] = VERSION;
     out[5] = 1; // kind: audio
@@ -157,16 +162,39 @@ pub fn encode(out: &mut [u8], header: &AudioHeader, samples: &[f32]) -> usize {
     out[24..32].copy_from_slice(&header.stamp_us.to_le_bytes());
     out[32..34].copy_from_slice(&header.frames.to_le_bytes());
     out[34..36].copy_from_slice(&[0, 0]);
+}
 
-    let mut at = HEADER_LEN;
-    for s in &samples[..wanted] {
-        // Clamp before converting: the engine can hand us slightly over-full
-        // scale, and wrapping that would turn a loud moment into a click.
-        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        out[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        at += 2;
+/// Build one encrypted packet, returning how many bytes it occupies.
+///
+/// The header travels in the clear because the receiver has to read the
+/// sequence number before it can decrypt anything — the sequence number *is*
+/// the nonce. That also means a header somebody tampered with produces the
+/// wrong nonce and the packet fails authentication, so meddling can discard a
+/// packet but never forge one, and discarding packets is something the network
+/// does anyway.
+pub fn encode_sealed(
+    out: &mut [u8],
+    header: &AudioHeader,
+    sample_bytes: &[u8],
+    session: &crate::crypto::Session,
+) -> Result<usize, String> {
+    let total = HEADER_LEN + sample_bytes.len() + crate::crypto::TAG_LEN;
+    if out.len() < total {
+        return Err("packet buffer too small".into());
     }
-    len
+    write_header(out, header);
+    let sealed = session.seal_audio(header.seq, sample_bytes, &mut out[HEADER_LEN..])?;
+    Ok(HEADER_LEN + sealed)
+}
+
+/// Build one packet without encrypting it. Tests only: nothing sends audio in
+/// the clear.
+#[cfg(test)]
+pub fn encode(out: &mut [u8], header: &AudioHeader, samples: &[f32]) -> usize {
+    let wanted = header.frames as usize * header.channels as usize;
+    write_header(out, header);
+    let n = samples_to_bytes(&samples[..wanted], &mut out[HEADER_LEN..]);
+    HEADER_LEN + n
 }
 
 /// Read a packet's header, checking every claim it makes against the bytes
@@ -195,6 +223,7 @@ pub fn decode_header(buf: &[u8]) -> Result<AudioHeader, PacketError> {
         return Err(PacketError::Frames(frames));
     }
 
+    // What the header promises, plus the tag every packet carries.
     let want = frames as usize * channels as usize * format.bytes_per_sample();
     let got = buf.len() - HEADER_LEN;
     if got < want {
@@ -212,8 +241,38 @@ pub fn decode_header(buf: &[u8]) -> Result<AudioHeader, PacketError> {
     })
 }
 
-/// Expand a validated packet's samples into `out`, returning how many were
-/// written. `decode_header` must have accepted `buf` first.
+/// Decrypt a validated packet and expand its samples into `out`.
+///
+/// Returns how many samples were written, or why the packet was rejected.
+/// `decode_header` must have accepted `buf` first.
+pub fn decode_sealed(
+    buf: &[u8],
+    header: &AudioHeader,
+    session: &crate::crypto::Session,
+    scratch: &mut Vec<u8>,
+    out: &mut Vec<f32>,
+) -> Result<usize, String> {
+    let sealed = &buf[HEADER_LEN..];
+    scratch.clear();
+    scratch.resize(sealed.len(), 0);
+    let n = session.open_audio(header.seq, sealed, scratch)?;
+
+    let count = header.frames as usize * header.channels as usize;
+    if n < count * header.format.bytes_per_sample() {
+        return Err("packet carried less audio than its header claimed".into());
+    }
+
+    out.clear();
+    out.reserve(count);
+    for i in 0..count {
+        let v = i16::from_le_bytes([scratch[i * 2], scratch[i * 2 + 1]]);
+        out.push(v as f32 / i16::MAX as f32);
+    }
+    Ok(count)
+}
+
+/// Expand an unencrypted packet. Tests only.
+#[cfg(test)]
 pub fn decode_samples(buf: &[u8], header: &AudioHeader, out: &mut Vec<f32>) -> usize {
     let count = header.frames as usize * header.channels as usize;
     out.clear();
@@ -234,10 +293,12 @@ pub fn decode_samples(buf: &[u8], header: &AudioHeader, out: &mut Vec<f32>) -> u
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// Say hello and ask to be sent audio.
+    ///
+    /// No credential here: by the time this is sent, both sides have already
+    /// completed a handshake that only the room key makes possible. Anything
+    /// that reaches this point is authorised, and a message that did not would
+    /// not have decrypted.
     Join {
-        /// The room's code. Wrong code, no room — this is the only thing
-        /// standing between a room and anyone else on the network.
-        code: String,
         /// Shown in the host's receiver list.
         name: String,
         /// UDP port the receiver is listening on for audio.
@@ -294,8 +355,6 @@ pub struct Advert {
     pub sample_rate: u32,
     pub channels: u8,
     pub receivers: u32,
-    /// Whether a code is needed. The code itself is never advertised.
-    pub locked: bool,
 }
 
 /// Marks an advertisement as ours, so other broadcast traffic is ignored.

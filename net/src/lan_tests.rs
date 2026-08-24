@@ -39,82 +39,132 @@ fn everything_else_is_refused() {
 
 /* --------------------------------------------------------------- framing -- */
 
+use crate::crypto::RoomKey;
+
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
 struct Msg {
     n: u32,
     text: String,
 }
 
-#[test]
-fn messages_are_recovered_from_a_stream_that_split_them() {
-    // TCP does not preserve message boundaries. Two messages arriving as one
-    // read, split anywhere, must still come back as two.
-    let wire = b"{\"n\":1,\"text\":\"one\"}\n{\"n\":2,\"text\":\"two\"}\n";
-    let mut reader = BufReader::new(Cursor::new(&wire[..]));
-
-    let a: Msg = read_json(&mut reader).unwrap().unwrap();
-    let b: Msg = read_json(&mut reader).unwrap().unwrap();
-    assert_eq!(
-        a,
-        Msg {
-            n: 1,
-            text: "one".into()
-        }
-    );
-    assert_eq!(
-        b,
-        Msg {
-            n: 2,
-            text: "two".into()
-        }
-    );
-
-    // And a clean close reads as "no more", not as an error.
-    assert!(read_json::<Msg, _>(&mut reader).unwrap().is_none());
+/// A pair of sessions that have already agreed, for exercising the framing.
+fn sessions() -> (crate::crypto::Session, crate::crypto::Session) {
+    let key = RoomKey::generate().unwrap();
+    let mut guest = crate::crypto::Handshake::initiator(&key).unwrap();
+    let mut host = crate::crypto::Handshake::responder(&key).unwrap();
+    let first = guest.write().unwrap();
+    host.read(&first).unwrap();
+    let second = host.write().unwrap();
+    guest.read(&second).unwrap();
+    (host.into_session().unwrap(), guest.into_session().unwrap())
 }
 
 #[test]
-fn a_truncated_message_is_an_error_not_a_silent_success() {
-    let mut reader = BufReader::new(Cursor::new(&b"{\"n\":1,\"tex"[..]));
-    assert!(read_json::<Msg, _>(&mut reader).is_err());
+fn frames_are_recovered_from_a_stream_that_split_them() {
+    // TCP does not preserve message boundaries. A length prefix is what makes
+    // messages out of bytes again — and unlike a delimiter it works for
+    // encrypted payloads, which can contain any byte at all, newline included.
+    let mut wire = Vec::new();
+    for body in [
+        b"first".as_slice(),
+        b"second",
+        b"",
+        b"
+
+
+",
+    ] {
+        wire.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wire.extend_from_slice(body);
+    }
+
+    let mut reader = BufReader::new(Cursor::new(wire));
+    assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"first");
+    assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"second");
+    assert_eq!(read_frame(&mut reader).unwrap().unwrap(), b"");
+    assert_eq!(
+        read_frame(&mut reader).unwrap().unwrap(),
+        b"
+
+
+"
+    );
+    // A clean close reads as "no more", not as an error.
+    assert!(read_frame(&mut reader).unwrap().is_none());
 }
 
 #[test]
-fn a_peer_that_never_sends_a_newline_cannot_exhaust_memory() {
-    // Without a cap this is a one-line denial of service: keep sending, never
-    // terminate, watch the buffer grow until the process dies.
-    let flood = vec![b'x'; MAX_CONTROL_LINE * 4];
-    let mut reader = BufReader::new(Cursor::new(flood));
-    let err = read_json::<Msg, _>(&mut reader).unwrap_err();
+fn a_truncated_frame_is_an_error_not_a_silent_success() {
+    let mut wire = 10u32.to_le_bytes().to_vec();
+    wire.extend_from_slice(b"only four");
+    let mut reader = BufReader::new(Cursor::new(wire));
+    assert!(read_frame(&mut reader).is_err());
+}
+
+#[test]
+fn a_peer_claiming_an_enormous_frame_is_refused_before_allocating() {
+    // The length is the peer's claim, not a fact. Believing it is how a
+    // four-byte header becomes a four-gigabyte allocation.
+    let wire = u32::MAX.to_le_bytes().to_vec();
+    let mut reader = BufReader::new(Cursor::new(wire));
+    let err = read_frame(&mut reader).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(format!("{err}").contains("announced"), "{err}");
 }
 
 #[test]
-fn rubbish_on_the_control_channel_is_an_error() {
-    let mut reader = BufReader::new(Cursor::new(&b"not json at all\n"[..]));
-    assert!(read_json::<Msg, _>(&mut reader).is_err());
+fn a_sealed_message_survives_the_round_trip() {
+    let (host, guest) = sessions();
+    let mut sending = Counter::default();
+    let mut receiving = Counter::default();
+
+    let mut wire = Vec::new();
+    let plain = Msg {
+        n: 7,
+        text: "hello".into(),
+    };
+    let bytes = serde_json::to_vec(&plain).unwrap();
+    let mut sealed = vec![0u8; bytes.len() + crate::crypto::TAG_LEN];
+    let n = host
+        .seal_control(sending.take(), &bytes, &mut sealed)
+        .unwrap();
+    wire.extend_from_slice(&(n as u32).to_le_bytes());
+    wire.extend_from_slice(&sealed[..n]);
+
+    let mut reader = BufReader::new(Cursor::new(wire));
+    let got: Msg = read_sealed(&mut reader, &guest, &mut receiving)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, plain);
 }
 
-/* ------------------------------------------------------------------ code -- */
-
 #[test]
-fn a_code_is_matched_the_way_people_read_it_out() {
-    assert!(code_matches("412908", "412908"));
-    assert!(code_matches("412908", "412 908"));
-    assert!(code_matches("412 908", "412-908"));
-    assert!(code_matches("Blue Room", "blueroom"));
-    assert!(code_matches("abc", "ABC"));
+fn a_sealed_message_that_was_tampered_with_is_refused() {
+    let (host, guest) = sessions();
+    let mut sending = Counter::default();
+    let mut receiving = Counter::default();
+
+    let bytes = serde_json::to_vec(&Msg {
+        n: 1,
+        text: "x".into(),
+    })
+    .unwrap();
+    let mut sealed = vec![0u8; bytes.len() + crate::crypto::TAG_LEN];
+    let n = host
+        .seal_control(sending.take(), &bytes, &mut sealed)
+        .unwrap();
+    sealed[4] ^= 0x01;
+
+    let mut wire = (n as u32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&sealed[..n]);
+    let mut reader = BufReader::new(Cursor::new(wire));
+    assert!(read_sealed::<Msg, _>(&mut reader, &guest, &mut receiving).is_err());
 }
 
 #[test]
-fn a_wrong_code_is_refused() {
-    assert!(!code_matches("412908", "412907"));
-    assert!(!code_matches("412908", ""));
-    assert!(!code_matches("412908", "41290"));
-}
-
-#[test]
-fn a_room_with_no_code_is_open() {
-    assert!(code_matches("", "anything"));
-    assert!(code_matches("   ", ""));
+fn counters_number_messages_in_order() {
+    let mut c = Counter::default();
+    assert_eq!(c.take(), 0);
+    assert_eq!(c.take(), 1);
+    assert_eq!(c.take(), 2);
 }

@@ -22,6 +22,7 @@ macro_rules! step {
 }
 
 use multiout_engine::{Engine, EngineConfig, Playback, devices};
+use multiout_net::crypto::RoomKey;
 use multiout_net::host::{Room, RoomConfig};
 use multiout_net::receiver;
 
@@ -92,10 +93,11 @@ fn a_room_carries_engine_audio_to_a_real_speaker() {
     let channels = tap.channels;
     let audio = tap.take_audio().expect("the tap should carry audio");
 
+    let key = RoomKey::generate().expect("randomness");
     let room = Room::open(
         RoomConfig {
             room: "End To End".into(),
-            code: "test".into(),
+            key: key.clone(),
             control_port: 0,
             sample_rate: rate,
             channels,
@@ -114,7 +116,7 @@ fn a_room_carries_engine_audio_to_a_real_speaker() {
     step!("playback opened on \"{}\"", playback.info().device);
     let (listener, joined) = receiver::join(
         &format!("127.0.0.1:{}", room.control_port()),
-        "test",
+        &key,
         "Loopback",
         prod,
     )

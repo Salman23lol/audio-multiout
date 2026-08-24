@@ -15,12 +15,14 @@
 //! network, an unauthenticated audio stream should not be the thing that
 //! notices.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::crypto::{self, Session};
 
 /// True for addresses that can only belong to a local network.
 ///
@@ -56,91 +58,105 @@ pub const DEFAULT_CONTROL_PORT: u16 = 45_778;
 /// How long to wait on a control read before deciding the peer is gone.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// Control messages are newline-delimited JSON.
+/* ------------------------------------------------------ framed messages -- */
+
+/// The longest single message the control channel will read.
+///
+/// Without this a peer could claim a four-gigabyte message and have us try to
+/// allocate it. Control messages are small; anything near this is a mistake or
+/// an attack, and either way the answer is the same.
+pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
+
+/// Write a length-prefixed frame.
 ///
 /// TCP is a stream, not a sequence of messages: two sends can arrive as one
-/// read, and one send can arrive as three. A delimiter is what makes messages
-/// out of bytes again. JSON never contains a bare newline, so it is a safe one.
-pub fn send_json<T: Serialize>(stream: &mut TcpStream, value: &T) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(value)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    line.push(b'\n');
-    stream.write_all(&line)?;
+/// read and one send as three. A length prefix is what makes messages out of
+/// bytes again — and unlike a delimiter, it works for encrypted payloads,
+/// which can contain any byte at all.
+pub fn write_frame(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    if body.len() > MAX_CONTROL_MESSAGE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control message too long to send",
+        ));
+    }
+    let len = (body.len() as u32).to_le_bytes();
+    stream.write_all(&len)?;
+    stream.write_all(body)?;
     stream.flush()
 }
 
-/// The longest control message we will read.
-///
-/// Without this a peer could send an unterminated line forever and grow our
-/// buffer until the process dies.
-pub const MAX_CONTROL_LINE: usize = 16 * 1024;
-
-/// Read one message. `Ok(None)` means the peer closed cleanly.
-pub fn read_json<T: DeserializeOwned, R: Read>(
-    reader: &mut BufReader<R>,
-) -> std::io::Result<Option<T>> {
-    let mut line = Vec::new();
-    let mut chunk = [0u8; 1];
-    loop {
-        // Byte at a time, so the length cap is enforced as the line arrives
-        // rather than after a peer has already sent a gigabyte.
-        match reader.read(&mut chunk)? {
-            0 => {
-                return if line.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "connection ended mid-message",
-                    ))
-                };
-            }
-            _ => {
-                if chunk[0] == b'\n' {
-                    break;
-                }
-                line.push(chunk[0]);
-                if line.len() > MAX_CONTROL_LINE {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "control message too long",
-                    ));
-                }
-            }
-        }
+/// Read one length-prefixed frame. `Ok(None)` means the peer closed cleanly.
+pub fn read_frame<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
     }
-    serde_json::from_slice(&line)
+    let len = u32::from_le_bytes(header) as usize;
+    // Checked before allocating, never after: the length is the peer's claim,
+    // not a fact.
+    if len > MAX_CONTROL_MESSAGE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("peer announced a {len}-byte control message"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+/* ----------------------------------------------------- encrypted control -- */
+
+/// Counts messages in one direction, which is what numbers their nonces.
+#[derive(Default)]
+pub struct Counter(u64);
+
+impl Counter {
+    /// Deliberately not `Iterator::next`: this never ends, and calling it
+    /// twice for one message would reuse a nonce.
+    pub fn take(&mut self) -> u64 {
+        let n = self.0;
+        self.0 = self.0.wrapping_add(1);
+        n
+    }
+}
+
+/// Encrypt a control message and send it.
+pub fn send_sealed<T: Serialize>(
+    stream: &mut TcpStream,
+    session: &Session,
+    count: &mut Counter,
+    value: &T,
+) -> std::io::Result<()> {
+    let plain = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut sealed = vec![0u8; plain.len() + crypto::TAG_LEN];
+    let n = session
+        .seal_control(count.take(), &plain, &mut sealed)
+        .map_err(std::io::Error::other)?;
+    sealed.truncate(n);
+    write_frame(stream, &sealed)
+}
+
+/// Receive and decrypt a control message. `Ok(None)` means a clean close.
+pub fn read_sealed<T: DeserializeOwned, R: Read>(
+    reader: &mut BufReader<R>,
+    session: &Session,
+    count: &mut Counter,
+) -> std::io::Result<Option<T>> {
+    let Some(sealed) = read_frame(reader)? else {
+        return Ok(None);
+    };
+    let mut plain = vec![0u8; sealed.len()];
+    let n = session
+        .open_control(count.take(), &sealed, &mut plain)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    serde_json::from_slice(&plain[..n])
         .map(Some)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-}
-
-/// Consume any buffered line without parsing it, for draining on error paths.
-pub fn skip_line<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<()> {
-    let mut sink = Vec::new();
-    reader
-        .take(MAX_CONTROL_LINE as u64)
-        .read_until(b'\n', &mut sink)?;
-    Ok(())
-}
-
-/// A room code, as typed. Compared with case and spacing ignored, because
-/// somebody is going to read it out loud across a room.
-pub fn code_matches(expected: &str, given: &str) -> bool {
-    fn normalise(s: &str) -> String {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .flat_map(char::to_lowercase)
-            .collect()
-    }
-    let (a, b) = (normalise(expected), normalise(given));
-    // An empty expected code means an open room; anything matches.
-    if a.is_empty() {
-        return true;
-    }
-    // Length is not secret, and this is a six-character code on a home
-    // network, so a constant-time compare would be security theatre. What
-    // matters is that the code is never advertised and never logged.
-    a == b
 }
 
 #[cfg(test)]

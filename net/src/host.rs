@@ -25,7 +25,8 @@ use anyhow::{Context, Result, bail};
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
-use crate::lan::{self, CONTROL_TIMEOUT, DISCOVERY_PORT};
+use crate::crypto::{Handshake, RoomKey, Session};
+use crate::lan::{self, CONTROL_TIMEOUT, Counter, DISCOVERY_PORT};
 use crate::protocol::{
     self, Advert, AudioHeader, Format, MAX_PACKET, ReceiverReport, Request, Response,
 };
@@ -35,8 +36,10 @@ use crate::protocol::{
 pub struct RoomConfig {
     /// Shown to anyone browsing the network.
     pub room: String,
-    /// Required to join. Empty means an open room.
-    pub code: String,
+    /// The secret that lets somebody in. Every room has one, and it is the
+    /// whole of the authorisation: a peer that does not have it cannot
+    /// complete the handshake, so it never reaches the point of asking.
+    pub key: RoomKey,
     /// 0 asks for the default, moving up if it is taken.
     pub control_port: u16,
     pub sample_rate: u32,
@@ -67,7 +70,6 @@ pub struct RoomStatus {
     pub control_port: u16,
     pub sample_rate: u32,
     pub channels: u16,
-    pub locked: bool,
     pub receivers: Vec<ReceiverStatus>,
     /// Packets sent since the room opened.
     pub packets_sent: u64,
@@ -83,6 +85,9 @@ struct Peer {
     id: u64,
     name: String,
     audio: SocketAddr,
+    /// Encrypts this receiver's audio. Every receiver has its own session, so
+    /// one of them learning anything tells it nothing about another's stream.
+    cipher: Arc<Session>,
     session: u64,
     joined: Instant,
     last_seen: Instant,
@@ -206,7 +211,6 @@ impl Room {
             control_port: self.control_port(),
             sample_rate: self.shared.cfg.sample_rate,
             channels: self.shared.cfg.channels,
-            locked: !self.shared.cfg.code.trim().is_empty(),
             receivers,
             packets_sent: self.shared.packets.load(Ordering::Relaxed),
             bytes_sent: self.shared.bytes.load(Ordering::Relaxed),
@@ -300,23 +304,36 @@ fn spawn_control(shared: Arc<Shared>, listener: TcpListener) -> std::thread::Joi
 fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
     let _ = stream.set_read_timeout(Some(CONTROL_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut writer = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
     };
     let mut reader = BufReader::new(stream);
 
-    // First message must be a join.
-    let first: Option<Request> = lan::read_json(&mut reader).ok().flatten();
+    // Before anything is said, prove both sides know the room key.
+    //
+    // Nothing is sent in the clear and nothing is answered: a peer without the
+    // key gets a dropped connection and learns only that something was
+    // listening. There is no error message to mine and no code to guess at.
+    let Ok(cipher) = greet(&shared, &mut writer, &mut reader) else {
+        return;
+    };
+    let cipher = Arc::new(cipher);
+    let mut sending = Counter::default();
+    let mut receiving = Counter::default();
+
+    let first: Option<Request> = lan::read_sealed(&mut reader, &cipher, &mut receiving)
+        .ok()
+        .flatten();
     let Some(Request::Join {
-        code,
         name,
         audio_port,
         protocol: version,
     }) = first
     else {
-        let _ = lan::send_json(
+        let _ = lan::send_sealed(
             &mut writer,
+            &cipher,
+            &mut sending,
             &Response::Refused {
                 reason: "expected a join".into(),
             },
@@ -325,8 +342,10 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
     };
 
     if version != protocol::VERSION {
-        let _ = lan::send_json(
+        let _ = lan::send_sealed(
             &mut writer,
+            &cipher,
+            &mut sending,
             &Response::Refused {
                 reason: format!(
                     "that copy speaks protocol {version}, this one speaks {}",
@@ -336,6 +355,7 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
         );
         return;
     }
+
     {
         // Somebody the host removed. Refusing by address is what makes Remove
         // mean something: the receiver would otherwise treat the closed
@@ -343,25 +363,16 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
         let mut evicted = shared.evicted.lock().unwrap();
         evicted.retain(|_, at| at.elapsed() < EVICTION_HOLDS);
         if evicted.contains_key(&ip) {
-            let _ = lan::send_json(
+            let _ = lan::send_sealed(
                 &mut writer,
+                &cipher,
+                &mut sending,
                 &Response::Refused {
                     reason: "removed by the host".into(),
                 },
             );
             return;
         }
-    }
-
-    if !lan::code_matches(&shared.cfg.code, &code) {
-        // Deliberately vague: a wrong code should not say how wrong.
-        let _ = lan::send_json(
-            &mut writer,
-            &Response::Refused {
-                reason: "wrong room code".into(),
-            },
-        );
-        return;
     }
 
     let session = shared.mint_session();
@@ -381,6 +392,7 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
                 id,
                 name: display,
                 audio: audio_addr,
+                cipher: cipher.clone(),
                 session,
                 joined: Instant::now(),
                 last_seen: Instant::now(),
@@ -390,8 +402,10 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
         );
     }
 
-    let accepted = lan::send_json(
+    let accepted = lan::send_sealed(
         &mut writer,
+        &cipher,
+        &mut sending,
         &Response::Joined {
             session,
             sample_rate: shared.cfg.sample_rate,
@@ -408,8 +422,10 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
     // Reports until it leaves, the host closes, or it goes quiet.
     loop {
         if !shared.running.load(Ordering::Relaxed) {
-            let _ = lan::send_json(
+            let _ = lan::send_sealed(
                 &mut writer,
+                &cipher,
+                &mut sending,
                 &Response::Closed {
                     reason: "the host closed the room".into(),
                 },
@@ -423,8 +439,10 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
             .get(&id)
             .is_none_or(|p| p.evicted)
         {
-            let _ = lan::send_json(
+            let _ = lan::send_sealed(
                 &mut writer,
+                &cipher,
+                &mut sending,
                 &Response::Closed {
                     reason: "removed by the host".into(),
                 },
@@ -432,13 +450,13 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
             break;
         }
 
-        match lan::read_json::<Request, _>(&mut reader) {
+        match lan::read_sealed::<Request, _>(&mut reader, &cipher, &mut receiving) {
             Ok(Some(Request::Report(report))) => {
                 if let Some(p) = shared.peers.lock().unwrap().get_mut(&id) {
                     p.report = report;
                     p.last_seen = Instant::now();
                 }
-                if lan::send_json(&mut writer, &Response::Ack).is_err() {
+                if lan::send_sealed(&mut writer, &cipher, &mut sending, &Response::Ack).is_err() {
                     break;
                 }
             }
@@ -457,6 +475,22 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
     shared.peers.lock().unwrap().remove(&id);
 }
 
+/// Complete the Noise handshake as the answering side.
+///
+/// The receiver speaks first, because it is the one making contact.
+fn greet(
+    shared: &Arc<Shared>,
+    writer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+) -> Result<Session, ()> {
+    let mut handshake = Handshake::responder(&shared.cfg.key).map_err(|_| ())?;
+    let first = lan::read_frame(reader).map_err(|_| ())?.ok_or(())?;
+    handshake.read(&first).map_err(|_| ())?;
+    let answer = handshake.write().map_err(|_| ())?;
+    lan::write_frame(writer, &answer).map_err(|_| ())?;
+    handshake.into_session().map_err(|_| ())
+}
+
 /* ---------------------------------------------------------------- audio -- */
 
 fn spawn_audio(
@@ -472,9 +506,14 @@ fn spawn_audio(
         let mut seq: u32 = 0;
         let started = Instant::now();
 
-        // Addresses are copied out under the lock and sent to outside it: a
-        // send must never happen while holding a lock the control threads want.
-        let mut targets: Vec<(SocketAddr, u64)> = Vec::new();
+        // Addresses and ciphers are copied out under the lock and used outside
+        // it: a send must never happen while holding a lock the control
+        // threads want.
+        let mut targets: Vec<(SocketAddr, u64, Arc<Session>)> = Vec::new();
+        // Samples are turned into bytes once, then sealed separately for each
+        // receiver — the plaintext is the same for everybody, the ciphertext
+        // cannot be.
+        let mut plain = vec![0u8; per_packet * 2];
 
         // How long one packet represents. Also how often silence is sent when
         // the source has gone quiet.
@@ -544,11 +583,17 @@ fn spawn_audio(
                     // back up into the engine, but send nothing.
                     continue;
                 }
-                targets.extend(peers.values().map(|p| (p.audio, p.session)));
+                targets.extend(
+                    peers
+                        .values()
+                        .map(|p| (p.audio, p.session, p.cipher.clone())),
+                );
             }
 
             let stamp_us = started.elapsed().as_micros() as u64;
-            for (addr, session) in &targets {
+            let sample_bytes = protocol::samples_to_bytes(&samples, &mut plain);
+
+            for (addr, session, cipher) in &targets {
                 let header = AudioHeader {
                     format: Format::PcmS16Le,
                     channels: shared.cfg.channels as u8,
@@ -558,7 +603,13 @@ fn spawn_audio(
                     stamp_us,
                     frames: shared.cfg.frames_per_packet as u16,
                 };
-                let len = protocol::encode(&mut packet, &header, &samples);
+                // Sealed per receiver: each has its own session, so what one
+                // of them can read tells it nothing about another's stream.
+                let Ok(len) =
+                    protocol::encode_sealed(&mut packet, &header, &plain[..sample_bytes], cipher)
+                else {
+                    continue;
+                };
                 // Non-blocking: a receiver whose buffer is full loses this
                 // packet rather than holding up everybody else's audio.
                 match socket.send_to(&packet[..len], addr) {
@@ -604,9 +655,9 @@ fn spawn_advert(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                 control_port: shared.control_port.load(Ordering::Relaxed) as u16,
                 sample_rate: shared.cfg.sample_rate,
                 channels: shared.cfg.channels as u8,
+                // An advert says a room exists and how to reach it. It never
+                // carries what would let anybody in.
                 receivers: shared.peers.lock().unwrap().len() as u32,
-                // The code itself is never broadcast; only whether one is needed.
-                locked: !shared.cfg.code.trim().is_empty(),
             };
             if let Ok(bytes) = serde_json::to_vec(&advert) {
                 let _ = socket.send_to(&bytes, target);

@@ -11,6 +11,7 @@
 //! already equalised, and a receiver drives the same `Player` that drives a
 //! local device.
 
+pub mod crypto;
 pub mod discovery;
 pub mod host;
 pub mod jitter;
@@ -18,6 +19,7 @@ pub mod lan;
 pub mod protocol;
 pub mod receiver;
 
+pub use crypto::{RoomKey, Session};
 pub use discovery::{Discovery, Found};
 pub use host::{Room, RoomConfig, RoomStatus};
 pub use jitter::{JitterBuffer, Stats as JitterStats};

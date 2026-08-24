@@ -21,8 +21,9 @@ use anyhow::{Context, Result, bail};
 use ringbuf::HeapProd;
 use ringbuf::traits::{Observer, Producer};
 
+use crate::crypto::{Handshake, RoomKey, Session};
 use crate::jitter::JitterBuffer;
-use crate::lan::{self, CONTROL_TIMEOUT};
+use crate::lan::{self, CONTROL_TIMEOUT, Counter};
 use crate::protocol::{self, MAX_PACKET, ReceiverReport, Request, Response};
 
 /// The format a room turned out to be in, learned when joining.
@@ -73,6 +74,9 @@ pub struct ReceiverStatus {
 
 struct Shared {
     running: AtomicBool,
+    /// Decrypts this room's audio. Replaced on every rejoin, because a fresh
+    /// connection means a fresh handshake and fresh keys.
+    cipher: Mutex<Arc<Session>>,
     /// The session the audio thread will accept. Replaced on every rejoin.
     buffer: Mutex<Option<JitterBuffer>>,
     state: Mutex<Connection>,
@@ -96,7 +100,12 @@ pub struct Listener {
 /// `prod` is the producer half of the ring buffer the local output drains, so
 /// network audio reaches a speaker through exactly the same path as audio
 /// mirrored from a local device.
-pub fn join(host: &str, code: &str, name: &str, prod: HeapProd<f32>) -> Result<(Listener, Joined)> {
+pub fn join(
+    host: &str,
+    key: &RoomKey,
+    name: &str,
+    prod: HeapProd<f32>,
+) -> Result<(Listener, Joined)> {
     let addr = resolve(host)?;
     if !lan::is_lan(addr.ip()) {
         bail!("{} is not on a local network", addr.ip());
@@ -109,13 +118,14 @@ pub fn join(host: &str, code: &str, name: &str, prod: HeapProd<f32>) -> Result<(
         .set_read_timeout(Some(Duration::from_millis(250)))
         .context("the audio socket must not block for ever")?;
 
-    // Join once up front, so a wrong code or an absent host is reported
+    // Join once up front, so a wrong key or an absent host is reported
     // immediately rather than disappearing into a retry loop.
-    let (stream, joined) =
-        handshake(addr, code, name, audio_port).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (link, cipher, joined) =
+        handshake(addr, key, name, audio_port).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let shared = Arc::new(Shared {
         running: AtomicBool::new(true),
+        cipher: Mutex::new(Arc::new(cipher)),
         buffer: Mutex::new(Some(new_buffer(&joined))),
         state: Mutex::new(Connection::Playing),
         room: Mutex::new(joined.room.clone()),
@@ -132,9 +142,9 @@ pub fn join(host: &str, code: &str, name: &str, prod: HeapProd<f32>) -> Result<(
         spawn_control(
             shared.clone(),
             addr,
-            code.to_string(),
+            key.clone(),
             name.to_string(),
-            stream,
+            link,
             joined.clone(),
         ),
     ];
@@ -228,14 +238,29 @@ impl std::fmt::Display for JoinFailure {
     }
 }
 
-/// Say hello and find out what the room sounds like.
+/// One live control connection: the socket, and the two counters numbering
+/// the messages in each direction.
+struct Link {
+    stream: TcpStream,
+    sending: Counter,
+    receiving: Counter,
+}
+
+/// What a successful join yields.
+type Joining = (Link, Session, Joined);
+
+/// Prove we know the room key, then say hello.
+///
+/// The key is checked first and by construction: a wrong one fails the Noise
+/// handshake, and nothing after it can be read or written. There is no moment
+/// at which a name, a port or a protocol version crosses the wire unencrypted.
 fn handshake(
     addr: SocketAddr,
-    code: &str,
+    key: &RoomKey,
     name: &str,
     audio_port: u16,
-) -> std::result::Result<(TcpStream, Joined), JoinFailure> {
-    let unreachable = |e: anyhow::Error| JoinFailure::Unreachable(e);
+) -> std::result::Result<Joining, JoinFailure> {
+    let unreachable = JoinFailure::Unreachable;
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .with_context(|| format!("no room answered at {addr}"))
         .map_err(unreachable)?;
@@ -248,10 +273,32 @@ fn handshake(
     let mut writer = stream.try_clone().map_err(|e| unreachable(e.into()))?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| unreachable(e.into()))?);
 
-    lan::send_json(
+    // We speak first, being the side making contact.
+    let mut shake = Handshake::initiator(key).map_err(|e| unreachable(anyhow::anyhow!(e)))?;
+    let opening = shake.write().map_err(|e| unreachable(anyhow::anyhow!(e)))?;
+    lan::write_frame(&mut writer, &opening).map_err(|e| unreachable(e.into()))?;
+
+    let answer = lan::read_frame(&mut reader)
+        .map_err(|e| unreachable(e.into()))?
+        .ok_or_else(|| {
+            // A host that drops the connection without answering is what a
+            // wrong key looks like from here: there is nothing to send back
+            // that would not tell an attacker something.
+            JoinFailure::Refused("wrong room key, or that is not a room".into())
+        })?;
+    shake.read(&answer).map_err(JoinFailure::Refused)?;
+    let cipher = shake
+        .into_session()
+        .map_err(|e| unreachable(anyhow::anyhow!(e)))?;
+
+    let mut sending = Counter::default();
+    let mut receiving = Counter::default();
+
+    lan::send_sealed(
         &mut writer,
+        &cipher,
+        &mut sending,
         &Request::Join {
-            code: code.to_string(),
             name: name.to_string(),
             audio_port,
             protocol: protocol::VERSION,
@@ -259,7 +306,9 @@ fn handshake(
     )
     .map_err(|e| unreachable(e.into()))?;
 
-    match lan::read_json::<Response, _>(&mut reader).map_err(|e| unreachable(e.into()))? {
+    match lan::read_sealed::<Response, _>(&mut reader, &cipher, &mut receiving)
+        .map_err(|e| unreachable(e.into()))?
+    {
         Some(Response::Joined {
             session,
             sample_rate,
@@ -267,7 +316,12 @@ fn handshake(
             frames_per_packet,
             room,
         }) => Ok((
-            stream,
+            Link {
+                stream,
+                sending,
+                receiving,
+            },
+            cipher,
             Joined {
                 room,
                 sample_rate,
@@ -297,6 +351,7 @@ fn spawn_audio(
     std::thread::spawn(move || {
         let mut datagram = vec![0u8; MAX_PACKET];
         let mut samples: Vec<f32> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
         let mut silence: Vec<f32> = Vec::new();
 
         while shared.running.load(Ordering::Relaxed) {
@@ -313,7 +368,16 @@ fn spawn_audio(
                         // logging every one would be its own denial of service.
                         continue;
                     };
-                    protocol::decode_samples(buf, &header, &mut samples);
+                    // Decrypt before anything else looks at it. A packet from
+                    // somebody without the room key fails here, which is why
+                    // audio from a stranger can never reach a speaker even if
+                    // it guesses the port and the session.
+                    let cipher = shared.cipher.lock().unwrap().clone();
+                    if protocol::decode_sealed(buf, &header, &cipher, &mut scratch, &mut samples)
+                        .is_err()
+                    {
+                        continue;
+                    }
                     shared.packets.fetch_add(1, Ordering::Relaxed);
                     shared.bytes.fetch_add(len as u64, Ordering::Relaxed);
 
@@ -364,19 +428,19 @@ fn spawn_audio(
 fn spawn_control(
     shared: Arc<Shared>,
     addr: SocketAddr,
-    code: String,
+    key: RoomKey,
     name: String,
-    first: TcpStream,
+    first: Link,
     first_joined: Joined,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut stream = Some(first);
+        let mut live = Some(first);
         let mut joined = first_joined;
         // Backoff, so a host that is off does not get hammered.
         let mut wait = Duration::from_millis(500);
 
         while shared.running.load(Ordering::Relaxed) {
-            let Some(live) = stream.take() else {
+            let Some(link) = live.take() else {
                 // Reconnect.
                 *shared.state.lock().unwrap() = Connection::Reconnecting("lost the host".into());
                 std::thread::sleep(wait);
@@ -385,23 +449,26 @@ fn spawn_control(
                     break;
                 }
                 let port = shared.audio_port.load(Ordering::Relaxed) as u16;
-                match handshake(addr, &code, &name, port) {
+                match handshake(addr, &key, &name, port) {
                     Err(JoinFailure::Refused(reason)) => {
                         // The host said no. Asking again every second would be
                         // rude and pointless.
                         *shared.state.lock().unwrap() = Connection::Stopped(reason);
                         return;
                     }
-                    Ok((s, j)) => {
-                        // A fresh session means a fresh stream: replace the
-                        // buffer rather than trying to splice two together.
+                    Ok((relinked, cipher, j)) => {
+                        // A fresh connection means a fresh handshake and fresh
+                        // keys, so the cipher is replaced along with the
+                        // buffer — audio sealed under the old session must not
+                        // be readable under the new one, and is not.
+                        *shared.cipher.lock().unwrap() = Arc::new(cipher);
                         *shared.buffer.lock().unwrap() = Some(new_buffer(&j));
                         *shared.room.lock().unwrap() = j.room.clone();
                         *shared.state.lock().unwrap() = Connection::Playing;
                         shared.reconnects.fetch_add(1, Ordering::Relaxed);
                         wait = Duration::from_millis(500);
                         joined = j;
-                        stream = Some(s);
+                        live = Some(relinked);
                     }
                     Err(e) => {
                         *shared.state.lock().unwrap() = Connection::Reconnecting(format!("{e}"));
@@ -411,13 +478,13 @@ fn spawn_control(
             };
 
             // Report once a second until something goes wrong.
-            match hold(&shared, live, &joined) {
+            match hold(&shared, link, &joined) {
                 HoldEnd::Closed(reason) => {
                     *shared.state.lock().unwrap() = Connection::Stopped(reason);
                     return;
                 }
                 HoldEnd::Dropped => {
-                    stream = None;
+                    live = None;
                 }
             }
         }
@@ -432,7 +499,13 @@ enum HoldEnd {
     Dropped,
 }
 
-fn hold(shared: &Arc<Shared>, stream: TcpStream, joined: &Joined) -> HoldEnd {
+fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
+    let Link {
+        stream,
+        mut sending,
+        mut receiving,
+    } = link;
+    let cipher = shared.cipher.lock().unwrap().clone();
     let Ok(mut writer) = stream.try_clone() else {
         return HoldEnd::Dropped;
     };
@@ -444,7 +517,7 @@ fn hold(shared: &Arc<Shared>, stream: TcpStream, joined: &Joined) -> HoldEnd {
 
     loop {
         if !shared.running.load(Ordering::Relaxed) {
-            let _ = lan::send_json(&mut writer, &Request::Leave);
+            let _ = lan::send_sealed(&mut writer, &cipher, &mut sending, &Request::Leave);
             return HoldEnd::Closed("left the room".into());
         }
 
@@ -460,10 +533,12 @@ fn hold(shared: &Arc<Shared>, stream: TcpStream, joined: &Joined) -> HoldEnd {
                 late: stats.late,
                 underruns: shared.underruns.load(Ordering::Relaxed),
             };
-            if lan::send_json(&mut writer, &Request::Report(report)).is_err() {
+            if lan::send_sealed(&mut writer, &cipher, &mut sending, &Request::Report(report))
+                .is_err()
+            {
                 return HoldEnd::Dropped;
             }
-            match lan::read_json::<Response, _>(&mut reader) {
+            match lan::read_sealed::<Response, _>(&mut reader, &cipher, &mut receiving) {
                 Ok(Some(Response::Ack)) => {
                     *shared.state.lock().unwrap() = Connection::Playing;
                 }

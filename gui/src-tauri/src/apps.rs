@@ -43,7 +43,6 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
-
 /// One program that has an audio stream open on the default output.
 #[derive(Clone, Debug, Serialize)]
 pub struct AppSession {
@@ -134,8 +133,12 @@ pub fn sessions() -> Result<Vec<AppSession>, String> {
 
 fn process_name(pid: u32) -> Option<String> {
     unsafe {
-        let handle =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+        .ok()?;
         let mut buf = [0u16; 260];
         let len = GetModuleBaseNameW(handle, None, &mut buf);
         let _ = CloseHandle(handle);
@@ -165,7 +168,14 @@ pub fn open_windows_sound_settings() -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::w;
     let result = unsafe {
-        ShellExecuteW(None, w!("open"), w!("ms-settings:apps-volume"), None, None, SW_SHOWNORMAL)
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:apps-volume"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
     };
     if result.0 as isize > 32 {
         Ok(())

@@ -173,7 +173,6 @@ fn no_random_bytes_ever_panic() {
 #[test]
 fn control_messages_survive_json() {
     let join = Request::Join {
-        code: "412 908".into(),
         name: "Studio PC".into(),
         audio_port: 45_555,
         protocol: VERSION,
@@ -182,9 +181,9 @@ fn control_messages_survive_json() {
     assert!(text.contains("\"type\":\"join\""), "{text}");
     match serde_json::from_str::<Request>(&text).unwrap() {
         Request::Join {
-            code, audio_port, ..
+            name, audio_port, ..
         } => {
-            assert_eq!(code, "412 908");
+            assert_eq!(name, "Studio PC");
             assert_eq!(audio_port, 45_555);
         }
         other => panic!("came back as {other:?}"),
@@ -199,7 +198,7 @@ fn an_unknown_control_message_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn an_advert_never_carries_the_code() {
+fn an_advert_never_carries_anything_secret() {
     let advert = Advert {
         magic: ADVERT_MAGIC.into(),
         room: "Living room".into(),
@@ -207,10 +206,12 @@ fn an_advert_never_carries_the_code() {
         sample_rate: 48_000,
         channels: 2,
         receivers: 2,
-        locked: true,
     };
     let text = serde_json::to_string(&advert).unwrap();
-    assert!(text.contains("\"locked\":true"));
-    // Broadcast goes to the whole subnet; the code must never be in it.
-    assert!(!text.contains("code"), "{text}");
+    assert!(text.contains("Living room"));
+    // Broadcast reaches the whole subnet. It may say a room exists and how to
+    // reach it; it must never carry what would let somebody in.
+    for secret in ["key", "code", "psk", "secret"] {
+        assert!(!text.contains(secret), "advert mentions {secret}: {text}");
+    }
 }

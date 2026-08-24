@@ -1923,26 +1923,35 @@ input[type="range"] { accent-color: var(--blue); }
 }
 .room-name { font-size: 15px; margin-bottom: 3px; }
 
-/* The code is meant to be read out across a room, so it is set large and
-   monospaced with the digits spaced apart. */
-.room-code {
-  text-align: right;
-  padding: 6px 12px;
+/* The key is the only thing somebody joining actually needs, and the only
+   thing they must not get wrong. Set large, monospaced and selectable, and
+   allowed to wrap — fifty-two characters do not fit on one line at a size
+   anybody can read across a room. */
+.room-key {
+  margin: 14px 0 4px;
+  padding: 11px 13px;
   border: 1px solid color-mix(in srgb, var(--blue) 45%, transparent);
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--blue) 14%, var(--panel-2));
+  background: color-mix(in srgb, var(--blue) 12%, var(--panel-2));
 }
-.room-code .k {
+.room-key .k {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   font-size: 9.5px;
   letter-spacing: 0.14em;
   color: var(--text-faint);
+  margin-bottom: 7px;
 }
-.room-code .v {
+.room-key .v {
   font-family: Consolas, ui-monospace, monospace;
-  font-size: 18px;
-  letter-spacing: 0.08em;
+  font-size: 17px;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
   color: var(--blue-bright);
+  word-break: break-all;
   user-select: text;
+  margin-bottom: 7px;
 }
 
 /* One word for how a receiver is doing, coloured so a list of them reads at

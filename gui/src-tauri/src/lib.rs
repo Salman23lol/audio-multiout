@@ -514,14 +514,14 @@ fn host_room(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     room: String,
-    code: String,
+    key: String,
     port: u16,
 ) -> Result<(), String> {
     let slot = state.engine.lock().unwrap();
     let engine = slot
         .as_ref()
         .ok_or("start mirroring first — a room sends what the engine is capturing")?;
-    state.rooms.host(engine, &room, &code, port)?;
+    state.rooms.host(engine, &room, &key, port)?;
     app.state::<appinfo::AppInfo>()
         .record("audio", format!("hosting the room \"{room}\""));
     Ok(())
@@ -545,11 +545,11 @@ fn join_room(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     address: String,
-    code: String,
+    key: String,
     name: String,
     device: String,
 ) -> Result<(), String> {
-    state.rooms.join(&address, &code, &name, &device)?;
+    state.rooms.join(&address, &key, &name, &device)?;
     app.state::<appinfo::AppInfo>()
         .record("audio", format!("joined the room at {address}"));
     Ok(())
