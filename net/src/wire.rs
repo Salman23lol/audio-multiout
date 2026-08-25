@@ -36,6 +36,7 @@ use serde::de::DeserializeOwned;
 use crate::crypto::{Handshake, RoomKey, Session};
 use crate::nat::Rendezvous;
 use crate::protocol;
+use crate::rendezvous::PeerId;
 
 /// A Noise handshake message, in the clear because it is the thing that
 /// establishes the secrecy.
@@ -65,6 +66,9 @@ pub const RETRY_EVERY: Duration = Duration::from_millis(300);
 /// milliseconds, this is about a second and a quarter of audio, against a
 /// jitter buffer that discards anything past a quarter of a second.
 pub const INBOX_LIMIT: usize = 256;
+
+/// A datagram as it waits to be read: who sent it, and what they sent.
+type Queued = (PeerId, Vec<u8>);
 
 /// What a datagram from the peer turned out to be.
 #[derive(Debug)]
@@ -131,8 +135,10 @@ pub fn classify(datagram: &[u8]) -> Option<Incoming> {
 /// what it received. Audio and control share the queue: they arrive on one
 /// socket and separating them earlier would mean a second thread doing it.
 pub struct Inbox {
-    rx: Receiver<Vec<u8>>,
+    rx: Receiver<Queued>,
     dropped: Arc<AtomicUsize>,
+    /// Puts back what [`Inbox::recv_from`] took out on somebody else's behalf.
+    replay: SyncSender<Queued>,
 }
 
 impl Inbox {
@@ -140,7 +146,7 @@ impl Inbox {
     ///
     /// Junk is skipped rather than returned, and does not extend the wait: a
     /// flood of rubbish must not be able to hold a caller here forever.
-    pub fn recv(&self, patience: Duration) -> Option<Incoming> {
+    pub fn recv(&self, patience: Duration) -> Option<(PeerId, Incoming)> {
         let deadline = Instant::now() + patience;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -148,14 +154,47 @@ impl Inbox {
                 return None;
             }
             match self.rx.recv_timeout(left) {
-                Ok(datagram) => {
+                Ok((from, datagram)) => {
                     if let Some(message) = classify(&datagram) {
-                        return Some(message);
+                        return Some((from, message));
                     }
                 }
                 Err(_) => return None,
             }
         }
+    }
+
+    /// The next thing from one particular peer, ignoring everybody else.
+    ///
+    /// A host in a room with several listeners has all of their traffic in one
+    /// queue, and the parts of a conversation that are strictly between two
+    /// machines — a handshake, a join — cannot be conducted out of a queue that
+    /// keeps handing over somebody else's turn.
+    ///
+    /// What arrives for anybody else is put back, so no other conversation
+    /// loses its place.
+    pub fn recv_from(&self, who: PeerId, patience: Duration) -> Option<Incoming> {
+        let deadline = Instant::now() + patience;
+        let mut others = Vec::new();
+        let mut found = None;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok((from, datagram)) = self.rx.recv_timeout(left) else {
+                break;
+            };
+            if from != who {
+                others.push((from, datagram));
+                continue;
+            }
+            if let Some(message) = classify(&datagram) {
+                found = Some(message);
+                break;
+            }
+        }
+        for put_back in others {
+            let _ = self.replay.send(put_back);
+        }
+        found
     }
 
     /// How many datagrams were thrown away for want of room.
@@ -168,12 +207,12 @@ impl Inbox {
     }
 
     /// Whatever is already waiting, without blocking.
-    pub fn try_recv(&self) -> Option<Incoming> {
+    pub fn try_recv(&self) -> Option<(PeerId, Incoming)> {
         loop {
             match self.rx.try_recv() {
-                Ok(datagram) => {
+                Ok((from, datagram)) => {
                     if let Some(message) = classify(&datagram) {
-                        return Some(message);
+                        return Some((from, message));
                     }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return None,
@@ -189,12 +228,13 @@ impl Inbox {
 /// and a keepalive that arrives late is a router mapping that closes, which
 /// ends the room. Blocking it to preserve one datagram would trade the packet
 /// for the path.
-pub fn inbox() -> (impl FnMut(&[u8]) + Send + 'static, Inbox) {
-    let (tx, rx): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) = sync_channel(INBOX_LIMIT);
+pub fn inbox() -> (impl FnMut(PeerId, &[u8]) + Send + 'static, Inbox) {
+    let (tx, rx): (SyncSender<Queued>, Receiver<Queued>) = sync_channel(INBOX_LIMIT);
     let dropped = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dropped);
-    let sink = move |datagram: &[u8]| {
-        match tx.try_send(datagram.to_vec()) {
+    let replay = tx.clone();
+    let sink = move |from: PeerId, datagram: &[u8]| {
+        match tx.try_send((from, datagram.to_vec())) {
             Ok(()) => {}
             // Nobody is keeping up. The newest packet is the one discarded
             // because it is the one not yet depended on: everything already
@@ -207,7 +247,14 @@ pub fn inbox() -> (impl FnMut(&[u8]) + Send + 'static, Inbox) {
             Err(TrySendError::Disconnected(_)) => {}
         }
     };
-    (sink, Inbox { rx, dropped })
+    (
+        sink,
+        Inbox {
+            rx,
+            dropped,
+            replay,
+        },
+    )
 }
 
 /* ------------------------------------------------------------------- link */
@@ -215,18 +262,26 @@ pub fn inbox() -> (impl FnMut(&[u8]) + Send + 'static, Inbox) {
 /// A sealed conversation with one peer over one punched socket.
 pub struct Link {
     rendezvous: Arc<Rendezvous>,
+    /// Who is at the other end. A room may hold several, and a session sealed
+    /// for one of them is unreadable to the rest.
+    peer: PeerId,
     session: Session,
     /// The nonce for the next control message. Never reused, never rewound.
     sending: AtomicU64,
 }
 
 impl Link {
-    pub fn new(rendezvous: Arc<Rendezvous>, session: Session) -> Self {
+    pub fn new(rendezvous: Arc<Rendezvous>, peer: PeerId, session: Session) -> Self {
         Self {
             rendezvous,
+            peer,
             session,
             sending: AtomicU64::new(0),
         }
+    }
+
+    pub fn peer(&self) -> PeerId {
+        self.peer
     }
 
     pub fn rendezvous(&self) -> &Arc<Rendezvous> {
@@ -241,14 +296,14 @@ impl Link {
         let len = self.session.seal_control(counter, &plain, &mut sealed)?;
         sealed.truncate(len);
         self.rendezvous
-            .send_to_peer(&encode_control(counter, &sealed))
+            .send_to(self.peer, &encode_control(counter, &sealed))
             .map_err(|e| e.to_string())
     }
 
     /// Send an audio packet that is already sealed by the protocol layer.
     pub fn send_audio(&self, packet: &[u8]) -> Result<(), String> {
         self.rendezvous
-            .send_to_peer(&encode_audio(packet))
+            .send_to(self.peer, &encode_audio(packet))
             .map_err(|e| e.to_string())
     }
 
@@ -281,6 +336,7 @@ impl Link {
 pub fn handshake_initiator(
     rendezvous: &Rendezvous,
     inbox: &Inbox,
+    to: PeerId,
     key: &RoomKey,
     patience: Duration,
 ) -> Result<Session, String> {
@@ -293,12 +349,12 @@ pub fn handshake_initiator(
             return Err("the other side never completed the handshake".into());
         }
         rendezvous
-            .send_to_peer(&encode_handshake(&first))
+            .send_to(to, &encode_handshake(&first))
             .map_err(|e| e.to_string())?;
 
         // One reply is all it takes; anything else on the wire this early is
         // either a straggler or somebody else's traffic.
-        if let Some(Incoming::Handshake(answer)) = inbox.recv(RETRY_EVERY) {
+        if let Some(Incoming::Handshake(answer)) = inbox.recv_from(to, RETRY_EVERY) {
             match attempt.read(&answer) {
                 Ok(()) => return attempt.into_session(),
                 // A wrong key looks exactly like this. Starting again would
@@ -322,14 +378,14 @@ pub fn handshake_responder(
     inbox: &Inbox,
     key: &RoomKey,
     patience: Duration,
-) -> Result<Session, String> {
+) -> Result<(PeerId, Session), String> {
     let deadline = Instant::now() + patience;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err("nobody offered a handshake".into());
         }
-        let Some(Incoming::Handshake(first)) = inbox.recv(left) else {
+        let Some((from, Incoming::Handshake(first))) = inbox.recv(left) else {
             continue;
         };
         let mut attempt = Handshake::responder(key)?;
@@ -340,9 +396,9 @@ pub fn handshake_responder(
         }
         let answer = attempt.write()?;
         rendezvous
-            .send_to_peer(&encode_handshake(&answer))
+            .send_to(from, &encode_handshake(&answer))
             .map_err(|e| e.to_string())?;
-        return attempt.into_session();
+        return attempt.into_session().map(|session| (from, session));
     }
 }
 

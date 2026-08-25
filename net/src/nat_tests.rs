@@ -53,15 +53,15 @@ impl FakeServer {
     }
 
     /// A packet the client asked to have forwarded.
-    fn next_relayed(&self, patience: Duration) -> Option<(RoomId, Vec<u8>)> {
+    fn next_relayed(&self, patience: Duration) -> Option<(RoomId, PeerId, Vec<u8>)> {
         let deadline = Instant::now() + patience;
         let mut buf = [0u8; 2048];
         while Instant::now() < deadline {
             let Ok((len, _)) = self.socket.recv_from(&mut buf) else {
                 continue;
             };
-            if let Some((room, payload)) = rendezvous::unwrap_relay(&buf[..len]) {
-                return Some((room, payload.to_vec()));
+            if let Some((room, _, to, payload)) = rendezvous::unwrap_relay(&buf[..len]) {
+                return Some((room, to, payload.to_vec()));
             }
         }
         None
@@ -71,7 +71,8 @@ impl FakeServer {
 /// A client, with everything its peer sent it collected for inspection.
 struct Client {
     rendezvous: Rendezvous,
-    from_peer: Receiver<Vec<u8>>,
+    id: PeerId,
+    from_peer: Receiver<(PeerId, Vec<u8>)>,
 }
 
 impl Client {
@@ -79,23 +80,35 @@ impl Client {
     /// token come out of it, and a client holding two that came from different
     /// keys is a client no test could reason about.
     fn join(server: &FakeServer, key: &RoomKey, role: Role) -> Self {
+        let id = match role {
+            Role::Host => PeerId::HOST,
+            Role::Guest => PeerId::generate().unwrap(),
+        };
+        Self::named(server, key, role, id)
+    }
+
+    fn named(server: &FakeServer, key: &RoomKey, role: Role, id: PeerId) -> Self {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let private = private_addresses(&socket, server.address());
-        let (tx, from_peer): (Sender<Vec<u8>>, _) = channel();
+        let (tx, from_peer): (Sender<(PeerId, Vec<u8>)>, _) = channel();
         let rendezvous = Rendezvous::start(
             socket,
-            server.address(),
-            RoomId::of(key),
-            role,
-            PunchToken::of(key),
-            private,
-            move |p| {
-                let _ = tx.send(p.to_vec());
+            Membership {
+                server: server.address(),
+                room: RoomId::of(key),
+                role,
+                me: id,
+                token: PunchToken::of(key),
+                private,
+            },
+            move |from, p| {
+                let _ = tx.send((from, p.to_vec()));
             },
         )
         .unwrap();
         Self {
             rendezvous,
+            id,
             from_peer,
         }
     }
@@ -105,7 +118,7 @@ impl Client {
     }
 
     fn heard(&self, patience: Duration) -> Option<Vec<u8>> {
-        self.from_peer.recv_timeout(patience).ok()
+        self.from_peer.recv_timeout(patience).ok().map(|(_, p)| p)
     }
 
     /// Wait for something to become true, rather than sleeping a guess.
@@ -143,12 +156,14 @@ fn joining_introduces_us_to_the_server() {
             ToServer::Hello {
                 room: said,
                 role,
+                peer,
                 private,
             },
             from,
         ) => {
             assert_eq!(said, room);
             assert_eq!(role, Role::Guest);
+            assert_eq!(peer, client.id);
             assert_eq!(from, client.address());
             // The private addresses are the point of sending them: a peer in
             // the same building should try the LAN before the internet.
@@ -186,10 +201,12 @@ fn waiting_becomes_found_when_the_other_side_arrives() {
     server.say(from, &FromServer::Waiting);
     client.until("waited", |r| r.status() == Status::Waiting);
 
+    let named = PeerId::HOST;
     server.say(
         from,
         &FromServer::Peer {
             role: Role::Host,
+            peer: named,
             public: "203.0.113.9:45778".parse().unwrap(),
             private: vec!["192.168.1.4:45778".parse().unwrap()],
         },
@@ -212,10 +229,12 @@ fn a_late_wait_does_not_forget_the_peer_we_already_have() {
     let client = Client::join(&server, &a_key(), Role::Host);
     let (_, from) = server.expect("a hello");
 
+    let named = PeerId::generate().unwrap();
     server.say(
         from,
         &FromServer::Peer {
             role: Role::Guest,
+            peer: named,
             public: "203.0.113.9:45778".parse().unwrap(),
             private: vec![],
         },
@@ -306,18 +325,82 @@ fn leaving_says_so() {
 /* ----------------------------------------------------------- peer traffic -- */
 
 #[test]
-fn a_packet_straight_from_the_peer_is_handed_over_untouched() {
+fn a_packet_straight_from_a_recognised_peer_is_handed_over_untouched() {
     let server = FakeServer::new();
-    let client = Client::join(&server, &a_key(), Role::Host);
+    let key = a_key();
+    let client = Client::join(&server, &key, Role::Host);
     server.expect("a hello");
 
+    // Recognised means it has probed first, which is the real order of events:
+    // punching settles a path before any audio travels down it. A datagram
+    // carries no name, so the address it came from is the only way to know
+    // whose audio it is.
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listener = PeerId::generate().unwrap();
+    let mut probe = [0u8; PUNCH_LEN];
+    rendezvous::write_punch(&mut probe, Probe::Ping, &PunchToken::of(&key), listener);
+    peer.send_to(&probe, client.address()).unwrap();
+    client.until("recognised the peer", |r| {
+        r.direct_address(listener).is_some()
+    });
+
     peer.send_to(b"sealed audio", client.address()).unwrap();
 
     assert_eq!(
         client.heard(Duration::from_secs(3)).as_deref(),
         Some(&b"sealed audio"[..])
     );
+}
+
+#[test]
+fn a_packet_from_a_stranger_never_reaches_the_audio() {
+    // This socket is reachable from the internet once a path is punched, so it
+    // will be sent things. Handing them on would put junk through a decryption
+    // that must fail and have it counted as a lost packet.
+    let server = FakeServer::new();
+    let client = Client::join(&server, &a_key(), Role::Host);
+    server.expect("a hello");
+
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    stranger
+        .send_to(b"not from anybody", client.address())
+        .unwrap();
+
+    assert_eq!(client.heard(Duration::from_millis(600)), None);
+}
+
+#[test]
+fn a_peer_whose_mapping_moved_is_still_heard() {
+    // A router can renumber a mapping under a peer. Its probes keep arriving
+    // and keep naming it, so its audio should keep being recognised — going
+    // deaf until the path is renegotiated would be a silence nobody could
+    // explain.
+    let server = FakeServer::new();
+    let key = a_key();
+    let client = Client::join(&server, &key, Role::Host);
+    server.expect("a hello");
+    let listener = PeerId::generate().unwrap();
+
+    let mut probe = [0u8; PUNCH_LEN];
+    rendezvous::write_punch(&mut probe, Probe::Ping, &PunchToken::of(&key), listener);
+
+    let first = UdpSocket::bind("127.0.0.1:0").unwrap();
+    first.send_to(&probe, client.address()).unwrap();
+    client.until("settled a path", |r| r.direct_address(listener).is_some());
+    let settled = client.rendezvous.direct_address(listener);
+
+    // The same peer, now arriving from somewhere else.
+    let moved = UdpSocket::bind("127.0.0.1:0").unwrap();
+    moved.send_to(&probe, client.address()).unwrap();
+    moved.send_to(b"still me", client.address()).unwrap();
+
+    assert_eq!(
+        client.heard(Duration::from_secs(3)).as_deref(),
+        Some(&b"still me"[..])
+    );
+    // The path it sends on does not chase every new address, though: that is
+    // first-answer-wins, and a later answer is usually the slower route.
+    assert_eq!(client.rendezvous.direct_address(listener), settled);
 }
 
 #[test]
@@ -331,7 +414,7 @@ fn a_relayed_packet_is_unwrapped_before_it_is_handed_over() {
     let (_, from) = server.expect("a hello");
 
     let mut wire = vec![0u8; rendezvous::RELAY_OVERHEAD + 5];
-    let len = rendezvous::wrap_relay(&mut wire, room, b"audio").unwrap();
+    let len = rendezvous::wrap_relay(&mut wire, room, PeerId::HOST, client.id, b"audio").unwrap();
     server.socket.send_to(&wire[..len], from).unwrap();
 
     assert_eq!(
@@ -347,7 +430,8 @@ fn a_relayed_packet_for_another_room_is_dropped() {
     let (_, from) = server.expect("a hello");
 
     let mut wire = vec![0u8; rendezvous::RELAY_OVERHEAD + 9];
-    let len = rendezvous::wrap_relay(&mut wire, a_room(), b"not yours").unwrap();
+    let len =
+        rendezvous::wrap_relay(&mut wire, a_room(), PeerId::HOST, client.id, b"not yours").unwrap();
     server.socket.send_to(&wire[..len], from).unwrap();
 
     assert_eq!(client.heard(Duration::from_millis(500)), None);
@@ -374,10 +458,16 @@ fn a_confirmed_direct_address_is_used_in_preference_to_the_server() {
     let client = Client::join(&server, &a_key(), Role::Host);
     server.expect("a hello");
 
+    let listener = PeerId::generate().unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    client.rendezvous.use_direct(peer.local_addr().unwrap());
-    client.rendezvous.send_to_peer(b"straight there").unwrap();
+    client
+        .rendezvous
+        .use_direct(listener, peer.local_addr().unwrap());
+    client
+        .rendezvous
+        .send_to(listener, b"straight there")
+        .unwrap();
 
     let mut buf = [0u8; 64];
     let (len, from) = peer.recv_from(&mut buf).expect("nothing arrived directly");
@@ -394,17 +484,18 @@ fn traffic_goes_through_the_server_once_it_says_to() {
     let client = Client::join(&server, &key, Role::Guest);
     let (_, from) = server.expect("a hello");
 
-    server.say(from, &FromServer::Relaying);
+    server.say(from, &FromServer::Relaying { with: PeerId::HOST });
     client.until("started relaying", |r| r.relaying());
 
     client
         .rendezvous
         .send_to_peer(b"through the middle")
         .unwrap();
-    let (said, payload) = server
+    let (said, to, payload) = server
         .next_relayed(Duration::from_secs(3))
         .expect("nothing was relayed");
     assert_eq!(said, room);
+    assert_eq!(to, PeerId::HOST, "a listener relays only to the host");
     assert_eq!(payload, b"through the middle");
 }
 
@@ -415,15 +506,18 @@ fn a_direct_path_takes_over_from_a_relay_when_one_is_found() {
     let server = FakeServer::new();
     let client = Client::join(&server, &a_key(), Role::Host);
     let (_, from) = server.expect("a hello");
-    server.say(from, &FromServer::Relaying);
+    let listener = PeerId::generate().unwrap();
+    server.say(from, &FromServer::Relaying { with: listener });
     client.until("started relaying", |r| r.relaying());
 
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    client.rendezvous.use_direct(peer.local_addr().unwrap());
+    client
+        .rendezvous
+        .use_direct(listener, peer.local_addr().unwrap());
     assert!(!client.rendezvous.relaying());
 
-    client.rendezvous.send_to_peer(b"direct now").unwrap();
+    client.rendezvous.send_to(listener, b"direct now").unwrap();
     let mut buf = [0u8; 64];
     let (len, _) = peer.recv_from(&mut buf).expect("nothing arrived directly");
     assert_eq!(&buf[..len], b"direct now");
@@ -437,12 +531,19 @@ fn giving_up_on_punching_asks_for_a_relay() {
     let client = Client::join(&server, &key, Role::Guest);
     server.expect("a hello");
 
-    client.rendezvous.request_relay();
+    client.rendezvous.request_relay(PeerId::HOST);
     let (message, _) = server.expect("a relay request");
     match message {
-        ToServer::NeedRelay { room: said, role } => {
+        ToServer::NeedRelay {
+            room: said,
+            role,
+            peer,
+            with,
+        } => {
             assert_eq!(said, room);
             assert_eq!(role, Role::Guest);
+            assert_eq!(peer, client.id);
+            assert_eq!(with, PeerId::HOST);
         }
         other => panic!("asked with {other:?}"),
     }
@@ -453,7 +554,7 @@ fn something_too_big_to_relay_is_an_error_rather_than_a_silent_loss() {
     let server = FakeServer::new();
     let client = Client::join(&server, &a_key(), Role::Guest);
     let (_, from) = server.expect("a hello");
-    server.say(from, &FromServer::Relaying);
+    server.say(from, &FromServer::Relaying { with: PeerId::HOST });
     client.until("started relaying", |r| r.relaying());
 
     let huge = vec![0u8; MAX_RELAY_PAYLOAD + 1];
@@ -466,6 +567,7 @@ fn something_too_big_to_relay_is_an_error_rather_than_a_silent_loss() {
 fn the_local_network_is_tried_before_the_internet() {
     let peer = Peer {
         role: Role::Host,
+        id: PeerId::HOST,
         public: "203.0.113.9:45778".parse().unwrap(),
         private: vec![
             "192.168.1.4:45778".parse().unwrap(),
@@ -485,6 +587,7 @@ fn an_address_is_not_tried_twice() {
     let same: SocketAddr = "203.0.113.9:45778".parse().unwrap();
     let peer = Peer {
         role: Role::Guest,
+        id: PeerId::generate().unwrap(),
         public: same,
         private: vec![same],
     };
@@ -494,9 +597,10 @@ fn an_address_is_not_tried_twice() {
 /* -------------------------------------------------------------- punching -- */
 
 /// The other side, described the way the server would describe it.
-fn peer_at(role: Role, address: SocketAddr) -> Peer {
+fn peer_at(role: Role, id: PeerId, address: SocketAddr) -> Peer {
     Peer {
         role,
+        id,
         public: address,
         private: vec![],
     }
@@ -517,13 +621,15 @@ fn two_peers_probing_at_once_find_each_other() {
 
     std::thread::scope(|s| {
         let found_by_guest = s.spawn(|| {
-            guest
-                .rendezvous
-                .punch(&peer_at(Role::Host, host_at), Duration::from_secs(3))
+            guest.rendezvous.punch(
+                &peer_at(Role::Host, PeerId::HOST, host_at),
+                Duration::from_secs(3),
+            )
         });
-        let found_by_host = host
-            .rendezvous
-            .punch(&peer_at(Role::Guest, guest_at), Duration::from_secs(3));
+        let found_by_host = host.rendezvous.punch(
+            &peer_at(Role::Guest, guest.id, guest_at),
+            Duration::from_secs(3),
+        );
 
         assert_eq!(found_by_host, Some(guest_at));
         assert_eq!(found_by_guest.join().unwrap(), Some(host_at));
@@ -543,12 +649,18 @@ fn a_probe_without_the_token_is_ignored() {
         .set_read_timeout(Some(Duration::from_millis(400)))
         .unwrap();
     let mut probe = [0u8; PUNCH_LEN];
-    rendezvous::write_punch(&mut probe, Probe::Ping, &PunchToken::of(&a_key()));
+    let stranger_id = PeerId::generate().unwrap();
+    rendezvous::write_punch(
+        &mut probe,
+        Probe::Ping,
+        &PunchToken::of(&a_key()),
+        stranger_id,
+    );
     stranger.send_to(&probe, client.address()).unwrap();
 
     let mut buf = [0u8; 64];
     assert!(stranger.recv_from(&mut buf).is_err(), "it answered");
-    assert_eq!(client.rendezvous.direct_address(), None);
+    assert_eq!(client.rendezvous.direct_address(stranger_id), None);
 }
 
 #[test]
@@ -562,16 +674,17 @@ fn a_probe_is_answered_so_the_other_side_learns_its_path_works() {
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let mut probe = [0u8; PUNCH_LEN];
-    rendezvous::write_punch(&mut probe, Probe::Ping, &PunchToken::of(&key));
+    rendezvous::write_punch(&mut probe, Probe::Ping, &PunchToken::of(&key), PeerId::HOST);
     other.send_to(&probe, client.address()).unwrap();
 
     let mut buf = [0u8; 64];
     let (len, from) = other.recv_from(&mut buf).expect("no answer came back");
     assert_eq!(from, client.address());
-    assert_eq!(
-        rendezvous::read_punch(&buf[..len]).map(|(p, _)| p),
-        Some(Probe::Pong)
-    );
+    let answer = rendezvous::read_punch(&buf[..len]).expect("not a probe");
+    assert_eq!(answer.0, Probe::Pong);
+    // The answer names the answerer, so whoever probed knows whose address it
+    // has just learned.
+    assert_eq!(answer.2, client.id);
 }
 
 #[test]
@@ -585,7 +698,12 @@ fn probes_never_reach_the_audio() {
 
     let other = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut probe = [0u8; PUNCH_LEN];
-    rendezvous::write_punch(&mut probe, Probe::Pong, &PunchToken::of(&key));
+    rendezvous::write_punch(
+        &mut probe,
+        Probe::Pong,
+        &PunchToken::of(&key),
+        PeerId::generate().unwrap(),
+    );
     other.send_to(&probe, client.address()).unwrap();
 
     assert_eq!(client.heard(Duration::from_millis(500)), None);
@@ -606,9 +724,10 @@ fn punching_at_nobody_falls_back_to_the_relay() {
     let address = nowhere.local_addr().unwrap();
     drop(nowhere);
 
-    let found = client
-        .rendezvous
-        .punch(&peer_at(Role::Host, address), Duration::from_millis(600));
+    let found = client.rendezvous.punch(
+        &peer_at(Role::Host, PeerId::HOST, address),
+        Duration::from_millis(600),
+    );
     assert_eq!(found, None);
 
     let (message, _) = server.expect("a relay request");
@@ -629,9 +748,10 @@ fn punching_stops_as_soon_as_a_path_is_known() {
     let guest_at = guest.address();
 
     let started = Instant::now();
-    let found = host
-        .rendezvous
-        .punch(&peer_at(Role::Guest, guest_at), Duration::from_secs(10));
+    let found = host.rendezvous.punch(
+        &peer_at(Role::Guest, guest.id, guest_at),
+        Duration::from_secs(10),
+    );
     assert_eq!(found, Some(guest_at));
     assert!(
         started.elapsed() < Duration::from_secs(3),

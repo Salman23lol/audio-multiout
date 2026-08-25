@@ -42,7 +42,7 @@ use serde::de::DeserializeOwned;
 use multiout_net::crypto::RoomKey;
 use multiout_net::nat::{self, Rendezvous};
 use multiout_net::protocol::{self, AudioHeader, Format, Request, Response};
-use multiout_net::rendezvous::{self, PunchToken, Role, RoomId, ToServer};
+use multiout_net::rendezvous::{self, PeerId, PunchToken, Role, RoomId, ToServer};
 use multiout_net::wire::{self, Inbox, Incoming, Link};
 
 /* --------------------------------------------------------------- patience -- */
@@ -146,6 +146,7 @@ impl Server {
         let hello = rendezvous::encode(&ToServer::Hello {
             room: RoomId::of(&a_key()),
             role: Role::Host,
+            peer: PeerId::HOST,
             private: vec![],
         })
         .unwrap();
@@ -186,13 +187,20 @@ impl End {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("no socket"));
         let private = nat::private_addresses(&socket, server.address);
         let (sink, inbox) = wire::inbox();
+        let me = match role {
+            Role::Host => PeerId::HOST,
+            Role::Guest => PeerId::generate().expect("randomness"),
+        };
         let rendezvous = Rendezvous::start(
             socket,
-            server.address,
-            RoomId::of(key),
-            role,
-            PunchToken::of(key),
-            private,
+            nat::Membership {
+                server: server.address,
+                room: RoomId::of(key),
+                role,
+                me,
+                token: PunchToken::of(key),
+                private,
+            },
             sink,
         )
         .expect("the registration should start");
@@ -231,7 +239,7 @@ impl Side {
             if left.is_zero() {
                 return None;
             }
-            if let Some(Incoming::Control { counter, body }) = self.inbox.recv(left) {
+            if let Some((_, Incoming::Control { counter, body })) = self.inbox.recv(left) {
                 return Some(
                     self.link
                         .open_control(counter, &body)
@@ -249,7 +257,7 @@ impl Side {
             if left.is_zero() {
                 return None;
             }
-            let Some(Incoming::Audio(packet)) = self.inbox.recv(left) else {
+            let Some((_, Incoming::Audio(packet))) = self.inbox.recv(left) else {
                 continue;
             };
             let header = protocol::decode_header(&packet)
@@ -339,7 +347,7 @@ fn fall_back_to_the_relay(host: &End, guest: &End) {
     host.peer("host");
     guest.peer("guest");
 
-    guest.rendezvous.request_relay();
+    guest.rendezvous.request_relay(PeerId::HOST);
     for (who, end) in [("host", host), ("guest", guest)] {
         wait_for(
             &format!("the {who} to be told the server is carrying the traffic"),
@@ -347,7 +355,10 @@ fn fall_back_to_the_relay(host: &End, guest: &End) {
             || end.rendezvous.relaying(),
         );
         assert!(
-            end.rendezvous.direct_address().is_none(),
+            end.rendezvous
+                .peers()
+                .iter()
+                .all(|peer| end.rendezvous.direct_address(peer.id).is_none()),
             "the {who} settled on a direct path when the relay was the point"
         );
     }
@@ -377,16 +388,22 @@ fn shake_hands(
 
     std::thread::scope(|s| {
         let guest_side = s.spawn(move || {
-            let session = wire::handshake_initiator(&guest_at, &guest_inbox, guest_key, patience);
+            let session = wire::handshake_initiator(
+                &guest_at,
+                &guest_inbox,
+                PeerId::HOST,
+                guest_key,
+                patience,
+            );
             session.map(|session| Side {
-                link: Link::new(guest_at, session),
+                link: Link::new(guest_at, PeerId::HOST, session),
                 inbox: guest_inbox,
             })
         });
 
         let host_session = wire::handshake_responder(&host_at, &host_inbox, host_key, patience);
-        let host_side = host_session.map(|session| Side {
-            link: Link::new(host_at, session),
+        let host_side = host_session.map(|(who, session)| Side {
+            link: Link::new(host_at, who, session),
             inbox: host_inbox,
         });
 
@@ -574,13 +591,14 @@ fn two_peers_find_each_other_and_punch_a_path_between_them() {
     // address is not the same thing: a probe carries the room's token and both
     // ends use the same one, so an end aimed at itself would answer itself and
     // look perfectly well connected right up until the handshake.
+    let guest_id = guest.rendezvous.me();
     assert_eq!(
-        host.rendezvous.direct_address(),
+        host.rendezvous.direct_address(guest_id),
         Some(guest_at),
         "the host settled on a path that does not lead to the guest"
     );
     assert_eq!(
-        guest.rendezvous.direct_address(),
+        guest.rendezvous.direct_address(PeerId::HOST),
         Some(host_at),
         "the guest settled on a path that does not lead to the host"
     );
@@ -717,8 +735,15 @@ fn the_same_room_works_when_the_server_is_carrying_the_packets() {
     // Still relayed at the end, so none of the above quietly found a direct
     // path and proved something easier than it was meant to.
     assert!(
-        host.link.rendezvous().direct_address().is_none()
-            && guest.link.rendezvous().direct_address().is_none(),
+        host.link
+            .rendezvous()
+            .direct_address(host.link.peer())
+            .is_none()
+            && guest
+                .link
+                .rendezvous()
+                .direct_address(PeerId::HOST)
+                .is_none(),
         "the traffic slipped onto a direct path partway through"
     );
 }

@@ -34,7 +34,7 @@ use crate::jitter::JitterBuffer;
 use crate::lan::{self, CONTROL_TIMEOUT, Counter};
 use crate::nat;
 use crate::protocol::{self, MAX_PACKET, ReceiverReport, Request, Response};
-use crate::rendezvous::{PunchToken, Role, RoomId};
+use crate::rendezvous::{PeerId, PunchToken, Role, RoomId};
 use crate::wire;
 
 /// The format a room turned out to be in, learned when joining.
@@ -758,11 +758,14 @@ fn connect_remote(
     let rendezvous = Arc::new(
         nat::Rendezvous::start(
             Arc::clone(&socket),
-            server,
-            RoomId::of(key),
-            Role::Guest,
-            PunchToken::of(key),
-            private,
+            nat::Membership {
+                server,
+                room: RoomId::of(key),
+                role: Role::Guest,
+                me: PeerId::generate().map_err(|e| unreachable(anyhow::anyhow!(e)))?,
+                token: PunchToken::of(key),
+                private,
+            },
             sink,
         )
         .map_err(|e| unreachable(e.into()))?,
@@ -788,9 +791,10 @@ fn connect_remote(
     let _ = rendezvous.punch(&peer, burst);
 
     let left = deadline.saturating_duration_since(Instant::now());
-    let session = wire::handshake_initiator(&rendezvous, &inbox, key, left)
+    // A listener has exactly one peer, and it is the host.
+    let session = wire::handshake_initiator(&rendezvous, &inbox, PeerId::HOST, key, left)
         .map_err(|e| unreachable(anyhow::anyhow!(e)))?;
-    let link = wire::Link::new(rendezvous, session);
+    let link = wire::Link::new(rendezvous, PeerId::HOST, session);
 
     // Ask to join, and keep asking: the request is a datagram now, and
     // whoever awaits an answer repeats the question. The host recognises a
@@ -822,7 +826,9 @@ fn connect_remote(
             // lost on the way; it is not worth keeping under a session
             // number we have not been told yet, and the jitter buffer will
             // treat the little that is skipped as ordinary loss.
-            let Some(wire::Incoming::Control { counter, body }) = inbox.recv(left) else {
+            let Some(wire::Incoming::Control { counter, body }) =
+                inbox.recv_from(PeerId::HOST, left)
+            else {
                 continue;
             };
             let Ok(response) = link.open_control::<Response>(counter, &body) else {
@@ -966,7 +972,7 @@ fn hold_remote(
             return HoldEnd::Closed("left the room".into());
         }
 
-        match inbox.recv(REMOTE_POLL) {
+        match inbox.recv_from(PeerId::HOST, REMOTE_POLL) {
             Some(wire::Incoming::Audio(packet)) => {
                 // Bounded exactly as the LAN socket's read buffer bounds it,
                 // so an oversized datagram cannot make `feed` grow anything.

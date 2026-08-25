@@ -16,7 +16,7 @@ use super::*;
 use ringbuf::HeapRb;
 use ringbuf::traits::Split;
 
-use crate::rendezvous::{FromServer, RELAY_OVERHEAD, ToServer, decode, encode};
+use crate::rendezvous::{FromServer, PeerId, RELAY_OVERHEAD, ToServer, decode, encode};
 
 const RATE: u32 = 48_000;
 const CH: u16 = 2;
@@ -65,6 +65,9 @@ fn wait_for(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
 struct Seat {
     address: SocketAddr,
     private: Vec<SocketAddr>,
+    /// The name the peer registered under. A listener picks its own; a host
+    /// always answers to the reserved one.
+    id: PeerId,
 }
 
 /// The two ends of one room, as the server knows them.
@@ -137,8 +140,16 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
         let datagram = &buf[..len];
 
         // A packet asked to be forwarded goes to whichever end did not send it.
-        if let Some((room, payload)) = crate::rendezvous::unwrap_relay(datagram) {
+        if let Some((room, _, _, payload)) = crate::rendezvous::unwrap_relay(datagram) {
             let Some(seats) = rooms.get(&room.0) else {
+                continue;
+            };
+            let sender = [&seats.host, &seats.guest]
+                .into_iter()
+                .flatten()
+                .find(|seat| seat.address == from)
+                .map(|seat| seat.id);
+            let Some(sender) = sender else {
                 continue;
             };
             for seat in [&seats.host, &seats.guest].into_iter().flatten() {
@@ -146,7 +157,7 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
                     continue;
                 }
                 let mut out = vec![0u8; RELAY_OVERHEAD + payload.len()];
-                if crate::rendezvous::wrap_relay(&mut out, room, payload).is_ok() {
+                if crate::rendezvous::wrap_relay(&mut out, room, sender, seat.id, payload).is_ok() {
                     let _ = socket.send_to(&out, seat.address);
                 }
             }
@@ -160,17 +171,19 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
             ToServer::Hello {
                 room,
                 role,
+                peer,
                 private,
             } => {
                 let seats = rooms.entry(room.0).or_default();
                 *seats.of(role) = Some(Seat {
                     address: from,
                     private,
+                    id: peer,
                 });
                 say(&socket, from, &FromServer::Seen { public: from });
                 introduce(&socket, seats);
             }
-            ToServer::Keepalive { room, role } => {
+            ToServer::Keepalive { room, role, .. } => {
                 let seats = rooms.entry(room.0).or_default();
                 if let Some(seat) = seats.of(role).as_mut() {
                     seat.address = from;
@@ -181,11 +194,16 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
                 let Some(seats) = rooms.get(&room.0) else {
                     continue;
                 };
-                for seat in [&seats.host, &seats.guest].into_iter().flatten() {
-                    say(&socket, seat.address, &FromServer::Relaying);
+                // Relaying is settled per pair, so each end is told the name of
+                // the other rather than merely that something is being carried.
+                let listener = seats.guest.as_ref().map(|seat| seat.id);
+                for (seat, with) in [(&seats.host, listener), (&seats.guest, Some(PeerId::HOST))] {
+                    if let (Some(seat), Some(with)) = (seat, with) {
+                        say(&socket, seat.address, &FromServer::Relaying { with });
+                    }
                 }
             }
-            ToServer::Bye { room, role } => {
+            ToServer::Bye { room, role, .. } => {
                 if let Some(seats) = rooms.get_mut(&room.0) {
                     *seats.of(role) = None;
                 }
@@ -203,6 +221,7 @@ fn introduce(socket: &UdpSocket, seats: &Seats) {
                 host.address,
                 &FromServer::Peer {
                     role: Role::Guest,
+                    peer: guest.id,
                     public: guest.address,
                     private: guest.private.clone(),
                 },
@@ -212,6 +231,7 @@ fn introduce(socket: &UdpSocket, seats: &Seats) {
                 guest.address,
                 &FromServer::Peer {
                     role: Role::Host,
+                    peer: host.id,
                     public: host.address,
                     private: host.private.clone(),
                 },
@@ -249,11 +269,14 @@ impl Guest {
         let (sink, inbox) = wire::inbox();
         let rendezvous = Rendezvous::start(
             Arc::new(socket),
-            server,
-            RoomId::of(key),
-            Role::Guest,
-            PunchToken::of(key),
-            private,
+            nat::Membership {
+                server,
+                room: RoomId::of(key),
+                role: Role::Guest,
+                me: PeerId::generate().expect("randomness"),
+                token: PunchToken::of(key),
+                private,
+            },
             sink,
         )
         .expect("the guest should register");
@@ -272,11 +295,17 @@ impl Guest {
             .expect("the server should not refuse")
             .expect("the server never introduced the host");
         self.rendezvous.punch(&peer, Duration::from_secs(3));
-        let session =
-            wire::handshake_initiator(&self.rendezvous, &self.inbox, key, Duration::from_secs(10))
-                .expect("the host should answer the handshake");
+        let session = wire::handshake_initiator(
+            &self.rendezvous,
+            &self.inbox,
+            PeerId::HOST,
+            key,
+            Duration::from_secs(10),
+        )
+        .expect("the host should answer the handshake");
         self.link = Some(Arc::new(wire::Link::new(
             Arc::clone(&self.rendezvous),
+            PeerId::HOST,
             session,
         )));
     }
@@ -302,7 +331,7 @@ impl Guest {
             let _ = self.link().send_control(request);
             let asked = Instant::now();
             while asked.elapsed() < wire::RETRY_EVERY {
-                if let Some(Incoming::Control { counter, body }) =
+                if let Some((_, Incoming::Control { counter, body })) =
                     self.inbox.recv(Duration::from_millis(50))
                     && let Ok(response) = self.link().open_control::<Response>(counter, &body)
                     && want(&response)
@@ -323,7 +352,7 @@ impl Guest {
     fn hears_audio(&self, session: u64, patience: Duration) -> bool {
         let deadline = Instant::now() + patience;
         while Instant::now() < deadline {
-            if let Some(Incoming::Audio(packet)) = self.inbox.recv(Duration::from_millis(100))
+            if let Some((_, Incoming::Audio(packet))) = self.inbox.recv(Duration::from_millis(100))
                 && let Ok(header) = protocol::decode_header(&packet)
                 && header.session == session
             {

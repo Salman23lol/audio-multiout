@@ -48,7 +48,7 @@ use crate::nat::{self, Rendezvous};
 use crate::protocol::{
     self, Advert, AudioHeader, Format, MAX_PACKET, ReceiverReport, Request, Response,
 };
-use crate::rendezvous::{PunchToken, Role, RoomId};
+use crate::rendezvous::{PeerId, PunchToken, Role, RoomId};
 use crate::wire::{self, Incoming};
 
 /// What the room is and how it sounds.
@@ -157,12 +157,12 @@ impl Route {
             Route::Direct(address, _) => address.ip().to_string(),
             Route::Punched(link) => {
                 let rendezvous = link.rendezvous();
-                if rendezvous.relaying() {
+                if rendezvous.relaying_to(link.peer()) {
                     // There is an address, but it is the relay server's.
                     // Printing it would put the receiver somewhere it is not.
                     return "relayed".into();
                 }
-                match rendezvous.direct_address() {
+                match rendezvous.direct_address(link.peer()) {
                     Some(address) => address.to_string(),
                     // Admitted, but the path has not settled yet. This is a
                     // second or two at the very start, not a resting state.
@@ -396,11 +396,16 @@ impl Room {
         let key = &self.shared.cfg.key;
         let rendezvous = Rendezvous::start(
             Arc::clone(&socket),
-            server,
-            RoomId::of(key),
-            Role::Host,
-            PunchToken::of(key),
-            private,
+            nat::Membership {
+                server,
+                room: RoomId::of(key),
+                role: Role::Host,
+                // A host answers to a fixed name, because a listener has to be
+                // able to address it before it has been told anything about it.
+                me: PeerId::HOST,
+                token: PunchToken::of(key),
+                private,
+            },
             sink,
         )
         .map_err(|e| format!("registering with {server}: {e}"))?;
@@ -1113,10 +1118,11 @@ fn drive_remote(
         // again from here rather than from the server: the path punched for it
         // is still perfectly good.
         while remote.open(&shared) {
-            let Some(session) = answer_handshake(&shared, &remote, &rendezvous, &inbox) else {
+            let Some((who, session)) = answer_handshake(&shared, &remote, &rendezvous, &inbox)
+            else {
                 break;
             };
-            let link = Arc::new(wire::Link::new(Arc::clone(&rendezvous), session));
+            let link = Arc::new(wire::Link::new(Arc::clone(&rendezvous), who, session));
             if !serve_remote(&shared, &remote, &link, &inbox) {
                 break;
             }
@@ -1135,13 +1141,13 @@ fn answer_handshake(
     remote: &Remote,
     rendezvous: &Rendezvous,
     inbox: &wire::Inbox,
-) -> Option<Session> {
+) -> Option<(PeerId, Session)> {
     let deadline = Instant::now() + HANDSHAKE_PATIENCE;
     while remote.open(shared) && Instant::now() < deadline {
-        if let Ok(session) =
+        if let Ok(settled) =
             wire::handshake_responder(rendezvous, inbox, &shared.cfg.key, REMOTE_SLICE)
         {
-            return Some(session);
+            return Some(settled);
         }
     }
     None
@@ -1186,7 +1192,9 @@ fn serve_remote(
             }
         }
 
-        match inbox.recv(REMOTE_SLICE) {
+        // Only this receiver's turn. Anything from anybody else is put back for
+        // whoever is serving them.
+        match inbox.recv_from(link.peer(), REMOTE_SLICE) {
             // Nothing said. Round again, so the checks above still happen.
             None => continue,
             // New ephemeral keys, which means nothing sealed under the old
