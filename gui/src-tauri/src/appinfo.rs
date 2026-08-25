@@ -235,5 +235,19 @@ pub fn win_hide(window: tauri::Window) {
     // Tell the page first: a hidden window never gets `visibilitychange`, so
     // this is what stops it polling and animating for nobody.
     crate::announce_visibility(window.app_handle(), false);
-    let _ = window.hide();
+    // A hide that fails leaves the window on screen with the page believing it
+    // is gone — polling stopped, nothing redrawing — which looks far more like
+    // a frozen app than like a button that did not work. Swallowing the error
+    // is how that becomes impossible to diagnose.
+    if let Err(e) = window.hide() {
+        window
+            .app_handle()
+            .state::<AppInfo>()
+            .record("app", format!("could not hide the window: {e}"));
+        crate::announce_visibility(window.app_handle(), true);
+        return;
+    }
+    // With the window gone, a room that is still running has nothing on screen
+    // to say so. This is where the floating panel takes over.
+    crate::mini::sync(window.app_handle());
 }

@@ -389,3 +389,38 @@ fn an_address_off_the_local_network_is_refused_before_connecting() {
     };
     assert!(format!("{err}").contains("local network"), "{err}");
 }
+
+/// The engine can stop and start under a room — changing the buffer size is
+/// exactly that — and the tap the room was opened with dies with it. What the
+/// listeners must hear is a pause and then the music, not silence forever.
+#[test]
+fn a_room_follows_the_engine_being_restarted() {
+    let key = a_key();
+    let (room, first) = open_room(&key);
+    let mut client = ok(join(&room, &key, "Kitchen"));
+
+    wait_for("audio before the restart", Duration::from_secs(10), || {
+        client.cons.occupied_len() > FRAMES * CH as usize * 4
+    });
+
+    // The old source goes away, exactly as it does when the engine is stopped.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    client.cons.clear();
+
+    // A new source, as a restarted engine would hand over.
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    room.replace_source(cons).expect("the room should take a new source");
+    let _second = Source::start(prod);
+
+    wait_for("audio after the restart", Duration::from_secs(10), || {
+        client.cons.occupied_len() > FRAMES * CH as usize * 4
+    });
+
+    // And nobody was thrown out along the way.
+    assert_eq!(
+        room.status().receivers.len(),
+        1,
+        "the receiver should have stayed through the interruption"
+    );
+}

@@ -12,6 +12,7 @@ mod appinfo;
 #[cfg(windows)]
 mod apps;
 mod keyboard;
+mod mini;
 mod rooms;
 mod settings;
 mod setup;
@@ -221,6 +222,19 @@ fn start(
 
     for t in &running.targets {
         apply_target_setting(&state, &t.name);
+    }
+
+    // A room open across the restart is still holding the old engine's tap,
+    // which nothing will ever fill again. Hand it the new one before anybody
+    // notices the silence.
+    {
+        let slot = state.engine.lock().unwrap();
+        if let Some(engine) = slot.as_ref()
+            && let Err(e) = state.rooms.retap(engine)
+        {
+            app.state::<appinfo::AppInfo>()
+                .record("audio", format!("the open room could not follow: {e}"));
+        }
     }
     app.state::<appinfo::AppInfo>().record(
         "audio",
@@ -517,9 +531,13 @@ fn set_theme(
 /// a socket and puts the app on a broadcast port, which is not something to do
 /// to somebody who never opens the page.
 #[tauri::command]
-fn rooms_state(state: tauri::State<'_, AppState>) -> rooms::RoomsState {
+fn rooms_state(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> rooms::RoomsState {
     state.rooms.watch();
     let running = state.engine.lock().unwrap().is_some();
+    // Whoever is asking — the page, or the floating panel — has just made the
+    // app read whether a room is live, so this is the moment the panel's own
+    // reason to exist is known without any timer of its own.
+    mini::sync(&app);
     state.rooms.state(running)
 }
 
@@ -742,6 +760,7 @@ fn show_window(app: &tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
         announce_visibility(app, true);
+        mini::sync(app);
     }
 }
 
@@ -862,6 +881,8 @@ pub fn run() {
             rooms::join_room_remote,
             rooms::join_room_invite,
             rooms::set_rendezvous_server,
+            mini::open_main_window,
+            mini::set_mini_position,
             open_sound_settings,
             virtual_input,
             set_default_output,
@@ -876,7 +897,15 @@ pub fn run() {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     announce_visibility(window.app_handle(), false);
-                    let _ = window.hide();
+                    if let Err(e) = window.hide() {
+                        window
+                            .app_handle()
+                            .state::<appinfo::AppInfo>()
+                            .record("app", format!("could not hide the window: {e}"));
+                        announce_visibility(window.app_handle(), true);
+                        return;
+                    }
+                    mini::sync(window.app_handle());
                 }
                 // Whatever put the window back on screen — the tray, the task
                 // bar, another program — it ends up focused. Telling the page

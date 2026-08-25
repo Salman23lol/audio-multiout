@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Audio MultiOut — room</title>
+    <!-- The same two sheets the main page uses: the panel is part of the same
+         application and follows whichever theme is set, so it cannot have a
+         palette of its own. Its own rules live under `.mini`. -->
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="themes.css" />
+  </head>
+  <body class="mini">
+    <!-- Dragged by its own body. Buttons are excluded automatically, so every
+         part of the panel that is not a control is somewhere to pick it up. -->
+    <div class="card" id="panel" data-tauri-drag-region="deep"></div>
+
+    <script src="icons.js"></script>
+    <script src="mini.js"></script>
+  </body>
+</html>

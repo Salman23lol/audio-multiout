@@ -45,6 +45,13 @@ pub struct Settings {
     /// through.
     #[serde(default)]
     pub rendezvous_server: String,
+    /// Where the floating room panel was last left, in logical pixels. Absent
+    /// until somebody moves it, which is what leaves "the corner" as the
+    /// answer for everybody who never does.
+    #[serde(default)]
+    pub mini_x: Option<f64>,
+    #[serde(default)]
+    pub mini_y: Option<f64>,
 }
 
 /// What one output remembers between runs.
@@ -81,6 +88,8 @@ impl Default for Settings {
             onboarded: false,
             target_settings: BTreeMap::new(),
             rendezvous_server: String::new(),
+            mini_x: None,
+            mini_y: None,
         }
     }
 }

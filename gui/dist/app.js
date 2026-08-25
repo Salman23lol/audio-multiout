@@ -4073,11 +4073,14 @@ function serverValue() {
 /// remembering once somebody has finished typing it, not letter by letter.
 function serverField() {
   const f = h("div", "field");
-  f.append(h("label", null, "Rendezvous server"));
+  // "for example" in the label, because a placeholder that looks like an
+  // address reads as one already filled in — which is exactly how somebody
+  // ends up pressing the button and being told to set the thing they can see.
+  f.append(h("label", null, "Rendezvous server (for example rooms.example.org)"));
   const i = document.createElement("input");
   i.type = "text";
   i.value = S.roomForm.server || S.settings.rendezvous_server || "";
-  i.placeholder = "rooms.example.org:45780";
+  i.placeholder = "type an address…";
   i.style.minWidth = "220px";
   i.addEventListener("input", () => (S.roomForm.server = i.value));
   i.addEventListener("change", () => {
@@ -4463,13 +4466,17 @@ function wireChrome() {
   window.addEventListener("resize", fitBoards);
   document.getElementById("btn-min").addEventListener("click", () => invoke("win_minimize"));
   document.getElementById("btn-max").addEventListener("click", () => invoke("win_toggle_maximize"));
-  document.getElementById("btn-close").addEventListener("click", () => invoke("win_hide"));
+  // A hide that fails must say so: silently ignoring the rejection is how a
+  // button that does nothing looks like a window that will not close.
+  document.getElementById("btn-close").addEventListener("click", () =>
+    invoke("win_hide").catch((e) => say(`Could not hide the window: ${e}`)));
   const themeBtn = document.getElementById("btn-theme");
   themeBtn.title = "Next theme";
   themeBtn.addEventListener("click", cycleTheme);
   // Hiding to the tray is the only real mode change available from here: if
   // you can read this, the window is already in front.
-  document.getElementById("seg-tray").addEventListener("click", () => invoke("win_hide"));
+  document.getElementById("seg-tray").addEventListener("click", () =>
+    invoke("win_hide").catch((e) => say(`Could not hide the window: ${e}`)));
   document.getElementById("sb-updates").addEventListener("click", () =>
     say("You are running the latest local build.", true));
   document.getElementById("sw-startup").addEventListener("click", () =>
@@ -4578,6 +4585,14 @@ async function boot() {
   const ev = window.__TAURI__ && window.__TAURI__.event;
   if (ev) {
     await ev.listen("window-visible", (e) => setWindowVisible(!!e.payload));
+    // The floating panel is a window of its own with nothing to navigate;
+    // when it sends somebody back here it says which page they were after.
+    await ev.listen("show-view", (e) => {
+      const view = String(e.payload || "");
+      if (!VIEWS[view]) return;
+      S.view = view;
+      render();
+    });
     // Installing the driver is minutes of work in the backend; this is how it
     // says which minute it is on.
     await ev.listen("cable-stage", (e) => {

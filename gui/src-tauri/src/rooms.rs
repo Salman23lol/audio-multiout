@@ -171,7 +171,8 @@ pub struct FoundView {
 /// it unhooks the room from the capture fan-out.
 struct Hosting {
     room: Room,
-    #[allow(dead_code)]
+    /// Kept so that it lives exactly as long as the room, and replaced when
+    /// the engine restarts. Dropping it unhooks the room from the fan-out.
     tap: Tap,
     /// Kept so the page can show it: somebody has to be able to read the key
     /// out to the person joining.
@@ -264,6 +265,30 @@ impl Rooms {
             server: None,
             opened: Instant::now(),
         });
+        Ok(())
+    }
+
+    /// Point a hosted room at the engine that is running now.
+    ///
+    /// Stopping the engine — which is what changing the buffer does — kills
+    /// the tap the room was opened with, and a room holding a dead tap sends
+    /// silence for the rest of its life. Rather than close the room out from
+    /// under everybody listening, it is handed the new engine's tap: the
+    /// listeners hear a pause and then the music, which is the truth of what
+    /// happened. Does nothing when no room is open.
+    pub fn retap(&self, engine: &Engine) -> Result<(), String> {
+        let mut slot = self.hosting.lock().unwrap();
+        let Some(hosting) = slot.as_mut() else {
+            return Ok(());
+        };
+        let mut tap = engine.add_tap(TAP_BUFFER_MS).map_err(|e| format!("{e:#}"))?;
+        let audio = tap
+            .take_audio()
+            .ok_or("the engine handed back a tap with no audio")?;
+        hosting.room.replace_source(audio).map_err(|e| format!("{e:#}"))?;
+        // The old tap is dropped only now: holding it until the new one is
+        // accepted means a failure leaves the room exactly as it was.
+        hosting.tap = tap;
         Ok(())
     }
 
@@ -464,6 +489,20 @@ impl Rooms {
 
     /* ---------------------------------------------------------- status -- */
 
+    /// Whether this machine is in a room at all, either end of it.
+    ///
+    /// Deliberately cheaper than [`Rooms::state`]: it is what the floating
+    /// panel asks to decide whether it should be on screen, and answering
+    /// that should not mean building a status report, reading a room's
+    /// counters and formatting an invite.
+    pub fn live(&self) -> bool {
+        // One lock at a time. Joining takes the listening side before it looks
+        // at the hosting side, so a reader holding both in the other order is
+        // how two threads end up waiting for each other.
+        let hosting = self.hosting.lock().unwrap().is_some();
+        hosting || self.listening.lock().unwrap().is_some()
+    }
+
     pub fn state(&self, engine_running: bool) -> RoomsState {
         let hosting = self.hosting.lock().unwrap().as_ref().map(|h| {
             let status = h.room.status();
@@ -615,7 +654,12 @@ fn display_name(room: &str) -> String {
 fn rendezvous_addr(server: &str) -> Result<SocketAddr, String> {
     let typed = server.trim();
     if typed.is_empty() {
-        return Err("set a rendezvous server first".into());
+        // The box shows an example, which is easy to read as a value that is
+        // already there. Say what is missing and why it is needed, because
+        // "set a rendezvous server first" tells somebody who has never heard
+        // of one exactly nothing.
+        return Err("Type the address of a rendezvous server in the box first.                     It is a machine at a fixed address that introduces two                     computers behind routers — without one there is nobody to                     make the introduction."
+            .into());
     }
     let first = |s: &str| s.to_socket_addrs().ok().and_then(|mut a| a.next());
     first(typed)

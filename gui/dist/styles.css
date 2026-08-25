@@ -2081,3 +2081,72 @@ input[type="range"] { accent-color: var(--blue); }
   color: var(--text-faint);
   line-height: 1.5;
 }
+
+/* ============================================ the floating room panel ====
+ *
+ * A second window of its own, so this is the whole of a page: the panel fills
+ * it edge to edge and the window's frame is the border. Every rule here sits
+ * under `.mini`, which nothing in the main interface ever carries, so the two
+ * pages share a stylesheet without being able to reach each other's layout.
+ *
+ * It borrows the components rather than restating them — `.btn`, `.dot` and
+ * `.health` are the ones the Network Rooms page uses, in whatever theme is
+ * set — and only sets what a strip 320 pixels wide needs differently.
+ */
+
+body.mini { background: var(--panel); }
+
+.mini .card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 9px 11px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  /* Nothing here is text to be selected, and the whole surface is something
+     to pick the panel up by. */
+  cursor: default;
+}
+
+.mini .top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The name is a button because pressing it is how somebody gets back to the
+   room it names — which also keeps it out of the drag region, where a click
+   would be swallowed by the move. */
+.mini .who {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+.mini .who .name,
+.mini .who .sub {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mini .who .name { font-size: 13.5px; font-weight: 500; }
+.mini .who .sub { font-size: 10.5px; color: var(--text-faint); }
+.mini .who:hover .name { color: var(--blue-bright); }
+
+/* With the window away, the dot is the one thing that says "still running"
+   from across a desk. It breathes only while there is sound. */
+.mini .dot.live { animation: miniPulse 2.4s ease-in-out infinite; }
+@keyframes miniPulse { 50% { opacity: 0.3; } }
+
+.mini .acts { display: flex; align-items: center; gap: 7px; }
+
+/* Three buttons and a room name have to share 320 pixels, so the panel's own
+   copies are cut closer than the page's. */
+.mini .btn.sm { padding: 6px 9px; gap: 6px; font-size: 11.5px; }
+.mini .health { font-size: 9.5px; padding: 3px 8px; }

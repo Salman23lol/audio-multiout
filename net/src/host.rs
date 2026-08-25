@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -227,6 +228,14 @@ impl Shared {
 /// A room that is open. Dropping it closes the room and stops every thread.
 pub struct Room {
     shared: Arc<Shared>,
+    /// How a fresh source is handed to the audio thread.
+    ///
+    /// The engine can stop and start again underneath a room — changing the
+    /// buffer size is exactly that — and the tap a room was opened with dies
+    /// with the engine that made it. Without a way to swap it the room would
+    /// go on sending silence forever, which looks identical to a network
+    /// fault and is the one failure nobody would think to check for.
+    source: mpsc::Sender<HeapCons<f32>>,
     /// The room's half of a rendezvous. Present from the start but idle until
     /// somebody opens the room to the internet, so the state a status has to
     /// report exists whether or not anything is using it.
@@ -270,8 +279,9 @@ impl Room {
         });
 
         let mut threads = Vec::new();
+        let (source, swaps) = mpsc::channel();
         threads.push(spawn_control(shared.clone(), listener));
-        threads.push(spawn_audio(shared.clone(), audio, cons));
+        threads.push(spawn_audio(shared.clone(), audio, cons, swaps));
         if shared.cfg.advertise {
             threads.push(spawn_advert(shared.clone()));
         }
@@ -279,8 +289,22 @@ impl Room {
         Ok(Self {
             shared,
             remote: Arc::new(Remote::idle()),
+            source,
             threads,
         })
+    }
+
+    /// Feed the room from somewhere new, without closing it.
+    ///
+    /// Used when the engine has been stopped and started again — a new buffer
+    /// size, a different source device — which leaves the room holding a tap
+    /// nothing will ever fill again. The listeners hear the interruption as a
+    /// pause, which is what it was, and carry on when audio returns rather
+    /// than having to be told the room is gone and come back to it.
+    pub fn replace_source(&self, cons: HeapCons<f32>) -> Result<()> {
+        self.source
+            .send(cons)
+            .map_err(|_| anyhow::anyhow!("the room's audio thread has stopped"))
     }
 
     pub fn control_port(&self) -> u16 {
@@ -735,6 +759,7 @@ fn spawn_audio(
     shared: Arc<Shared>,
     socket: UdpSocket,
     mut cons: HeapCons<f32>,
+    swaps: mpsc::Receiver<HeapCons<f32>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let channels = shared.cfg.channels as usize;
@@ -778,6 +803,20 @@ fn spawn_audio(
         cons.clear();
 
         while shared.running.load(Ordering::Relaxed) {
+            // A new tap, because the engine was restarted. Take the newest one
+            // offered and start from the present: whatever the old source had
+            // left is audio from before the interruption, and playing it now
+            // would put every listener behind by however long the gap was.
+            let mut swapped = false;
+            while let Ok(fresh) = swaps.try_recv() {
+                cons = fresh;
+                swapped = true;
+            }
+            if swapped {
+                cons.clear();
+                last_audio = Instant::now();
+            }
+
             let have_audio = cons.occupied_len() >= per_packet;
 
             if have_audio {
