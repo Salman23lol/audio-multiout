@@ -20,10 +20,11 @@ pub mod nat;
 pub mod protocol;
 pub mod receiver;
 pub mod rendezvous;
+pub mod wire;
 
 pub use crypto::{RoomKey, Session};
 pub use discovery::{Discovery, Found};
-pub use host::{Room, RoomConfig, RoomStatus};
+pub use host::{RemoteStatus, Room, RoomConfig, RoomStatus};
 pub use jitter::{JitterBuffer, Stats as JitterStats};
 pub use protocol::{Advert, AudioHeader, Format, PacketError, ReceiverReport, Request, Response};
 pub use receiver::{Connection, Joined, Listener, ReceiverStatus};

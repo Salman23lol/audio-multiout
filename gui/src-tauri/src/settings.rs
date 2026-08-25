@@ -39,6 +39,12 @@ pub struct Settings {
     /// from `targets` so older config files still load unchanged.
     #[serde(default)]
     pub target_settings: BTreeMap<String, TargetSetting>,
+    /// Rendezvous server for rooms reached over the internet, as "host:port".
+    /// Empty means nobody has set one up, which is a state the rooms page has
+    /// to say out loud — there is no default server to quietly send traffic
+    /// through.
+    #[serde(default)]
+    pub rendezvous_server: String,
 }
 
 /// What one output remembers between runs.
@@ -74,6 +80,7 @@ impl Default for Settings {
             eq: multiout_engine::EqSettings::default(),
             onboarded: false,
             target_settings: BTreeMap::new(),
+            rendezvous_server: String::new(),
         }
     }
 }

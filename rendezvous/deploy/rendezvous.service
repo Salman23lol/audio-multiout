@@ -1,0 +1,32 @@
+# The rendezvous server as a systemd unit, for a plain Linux VPS.
+#
+#   scp target/release/rendezvous  server:/usr/local/bin/rendezvous
+#   scp rendezvous/deploy/rendezvous.service  server:/etc/systemd/system/
+#   ssh server 'systemctl daemon-reload && systemctl enable --now rendezvous'
+#   ssh server 'ufw allow 45780/udp'      # or the firewall the box actually runs
+#
+# The server holds no state and needs no directory of its own, so a crash or a
+# restart costs peers one re-registration — which they do every five seconds
+# anyway.
+
+[Unit]
+Description=Audio MultiOut rendezvous server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/rendezvous --port 45780
+Restart=always
+RestartSec=2
+
+# It reads nothing, writes nothing and answers one UDP port; let the sandbox
+# say so.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

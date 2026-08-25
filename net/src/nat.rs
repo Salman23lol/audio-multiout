@@ -93,6 +93,23 @@ struct Shared {
     relaying: AtomicBool,
     /// The address a direct path was confirmed at, once one has been.
     direct: Mutex<Option<SocketAddr>>,
+    /// Every address this socket answers to, both as it sees itself and as
+    /// the server sees it. Kept because the punch token is deliberately the
+    /// same on both sides — so without this list, a probe that loops back to
+    /// its sender passes every check and records the sender as its own peer,
+    /// after which every packet goes to exactly the wrong machine.
+    ourselves: Mutex<Vec<SocketAddr>>,
+}
+
+impl Shared {
+    /// True for an address this socket must never treat as the peer.
+    ///
+    /// The port is compared as well as the address: two machines on one
+    /// network can land on the same ephemeral port, and refusing a genuine
+    /// peer for sharing a number with us would be its own bug.
+    fn is_ourselves(&self, addr: SocketAddr) -> bool {
+        self.ourselves.lock().unwrap().contains(&addr)
+    }
 }
 
 /// A live registration. Dropping it says goodbye and stops the reader.
@@ -131,6 +148,15 @@ impl Rendezvous {
             public: Mutex::new(None),
             relaying: AtomicBool::new(false),
             direct: Mutex::new(None),
+            // The bound address as well as the private list: on loopback the
+            // socket sees its own probes arrive from exactly where it bound.
+            ourselves: Mutex::new(
+                socket
+                    .local_addr()
+                    .into_iter()
+                    .chain(private.iter().copied())
+                    .collect(),
+            ),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -241,7 +267,10 @@ impl Rendezvous {
                 "too big to relay",
             ));
         }
-        let mut out = [0u8; rendezvous::RELAY_OVERHEAD + MAX_RELAY_PAYLOAD];
+        // Sized to the payload, not the theoretical maximum: this runs a
+        // couple of hundred times a second on the audio path, and the largest
+        // permitted packet is sixteen times the size of a real one.
+        let mut out = vec![0u8; rendezvous::RELAY_OVERHEAD + payload.len()];
         let len = rendezvous::wrap_relay(&mut out, self.room, payload)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         self.socket.send_to(&out[..len], self.server)?;
@@ -268,7 +297,12 @@ impl Rendezvous {
     /// Returns the address that answered, or `None` after asking the server to
     /// relay instead.
     pub fn punch(&self, peer: &Peer, patience: Duration) -> Option<SocketAddr> {
-        let candidates = peer.candidates();
+        // Never probe an address that is our own: on the same machine or
+        // behind a hairpinning router the probe comes straight back, and the
+        // answering side would have to recognise and refuse it — better that
+        // it never goes out at all.
+        let mut candidates = peer.candidates();
+        candidates.retain(|address| !self.shared.is_ourselves(*address));
         let mut probe = [0u8; PUNCH_LEN];
         rendezvous::write_punch(&mut probe, Probe::Ping, &self.token);
 
@@ -394,6 +428,14 @@ fn answer_probe(
         return;
     }
 
+    // Our own probe, come back round. The token cannot tell the difference —
+    // both ends derive the same one from the key on purpose — so the address
+    // has to. Answering it would be harmless; *recording* it would latch this
+    // socket as its own peer and send the room's audio nowhere.
+    if shared.is_ourselves(from) {
+        return;
+    }
+
     if probe == Probe::Ping {
         // Answer before recording anything: the other side is waiting on this
         // to learn that its own path works.
@@ -418,6 +460,12 @@ fn handle(shared: &Shared, message: FromServer) {
     match message {
         FromServer::Seen { public } => {
             *shared.public.lock().unwrap() = Some(public);
+            // The router's idea of us is also us: hairpin NAT can bounce our
+            // own probe back from the public address.
+            let mut ourselves = shared.ourselves.lock().unwrap();
+            if !ourselves.contains(&public) {
+                ourselves.push(public);
+            }
         }
         FromServer::Peer {
             role,

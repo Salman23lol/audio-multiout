@@ -15,14 +15,16 @@
 //! already playing that audio locally; joining its own room would play it
 //! twice, slightly out of step.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use multiout_engine::{Engine, Playback, Tap};
 use multiout_net::crypto::RoomKey;
 use multiout_net::host::{Room, RoomConfig};
 use multiout_net::{Discovery, protocol, receiver};
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
 /// How much captured audio a room may fall behind by before the oldest is
 /// dropped.
@@ -37,6 +39,15 @@ const TAP_BUFFER_MS: u32 = 500;
 /// Small on purpose: riding out network jitter is the jitter buffer's job, and
 /// stacking a second cushion on top of it would only add delay.
 const PLAYBACK_BUFFER_MS: u32 = 40;
+
+/// How long a remote join keeps at it before giving up.
+///
+/// Reaching a room across the internet means registering with the rendezvous
+/// server, waiting for the host to be told, punching, and possibly falling
+/// back to the relay. Each step has its own timeouts; fifteen seconds covers
+/// the slow path without leaving somebody staring at a button that appears to
+/// have done nothing.
+const REMOTE_JOIN_PATIENCE: Duration = Duration::from_secs(15);
 
 /// Everything the Network Rooms page needs, in one reading.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +77,40 @@ pub struct HostView {
     pub bytes_sent: u64,
     /// Kilobits per second on the wire, for the whole room.
     pub kbps: u64,
+    /// Where the room stands with the wider internet, so the page can show
+    /// the punching-through story rather than a button that just sits there.
+    pub remote: RemoteView,
+}
+
+/// The room's reach beyond the LAN, in terms the page can print.
+///
+/// Addresses come through as text: the page only ever shows them to somebody,
+/// and a `SocketAddr` would be parsed back out of JSON for no reason.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteView {
+    pub enabled: bool,
+    /// `off`, `registering`, `waiting`, `punching`, `connected` — whatever
+    /// the room reports, passed through untranslated so the page and the
+    /// backend can never disagree about what a state is called.
+    pub state: String,
+    /// What this machine looks like from outside, once the server has said.
+    pub public: Option<String>,
+    /// True once a direct path has been given up on and the server is
+    /// carrying the audio.
+    pub relaying: bool,
+    pub peer: Option<String>,
+}
+
+impl RemoteView {
+    fn off() -> Self {
+        Self {
+            enabled: false,
+            state: "off".into(),
+            public: None,
+            relaying: false,
+            peer: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,6 +148,9 @@ pub struct ListenView {
     pub packets: u64,
     pub gain: f32,
     pub muted: bool,
+    /// True when the room was joined through a rendezvous server rather than
+    /// found on the LAN, so the page can say which kind of connection it is.
+    pub remote: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +180,9 @@ struct Hosting {
 struct Listening {
     listener: receiver::Listener,
     playback: Playback,
+    /// Remembered because the listener does not say: once joined, LAN and
+    /// internet rooms look identical from in here.
+    remote: bool,
 }
 
 #[derive(Default)]
@@ -222,6 +273,26 @@ impl Rooms {
         }
     }
 
+    /// Register the hosted room with a rendezvous server, so machines beyond
+    /// this network can find and join it.
+    pub fn open_remote(&self, server: &str) -> Result<(), String> {
+        let addr = rendezvous_addr(server)?;
+        match self.hosting.lock().unwrap().as_ref() {
+            Some(h) => h.room.open_remote(addr).map_err(|e| format!("{e:#}")),
+            None => Err("host a room first".into()),
+        }
+    }
+
+    pub fn close_remote(&self) -> Result<(), String> {
+        match self.hosting.lock().unwrap().as_ref() {
+            Some(h) => {
+                h.room.close_remote();
+                Ok(())
+            }
+            None => Err("no room is open".into()),
+        }
+    }
+
     /* ------------------------------------------------------------ join -- */
 
     /// Join a room and play it on `device`.
@@ -259,7 +330,63 @@ impl Rooms {
         let (listener, _) =
             receiver::join(address, &key, name, prod).map_err(|e| format!("{e:#}"))?;
 
-        *slot = Some(Listening { listener, playback });
+        *slot = Some(Listening {
+            listener,
+            playback,
+            remote: false,
+        });
+        Ok(())
+    }
+
+    /// Join a room through a rendezvous server and play it on `device`.
+    ///
+    /// The same two-step dance as [`Rooms::join`], for the same reason: the
+    /// format is only known once the host has answered, and the output cannot
+    /// be opened until the format is known. The probe join costs a second
+    /// punch, but a wrong code still surfaces before any device is touched.
+    pub fn join_remote(
+        &self,
+        server: &str,
+        key: &str,
+        name: &str,
+        device: &str,
+    ) -> Result<(), String> {
+        let mut slot = self.listening.lock().unwrap();
+        if slot.is_some() {
+            return Err("already listening to a room".into());
+        }
+        if self.hosting.lock().unwrap().is_some() {
+            return Err("close the room you are hosting before joining one".into());
+        }
+
+        let server = rendezvous_addr(server)?;
+        let key = RoomKey::parse(key)?;
+        let (probe_prod, _probe_cons) = {
+            use ringbuf::traits::Split;
+            ringbuf::HeapRb::<f32>::new(1024).split()
+        };
+        let (probe, joined) =
+            receiver::join_remote(server, &key, name, probe_prod, REMOTE_JOIN_PATIENCE)
+                .map_err(|e| format!("{e:#}"))?;
+        drop(probe);
+
+        let (playback, prod) = Playback::open(
+            device,
+            joined.sample_rate,
+            joined.channels,
+            PLAYBACK_BUFFER_MS,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+
+        let (listener, _) =
+            receiver::join_remote(server, &key, name, prod, REMOTE_JOIN_PATIENCE)
+                .map_err(|e| format!("{e:#}"))?;
+
+        *slot = Some(Listening {
+            listener,
+            playback,
+            remote: true,
+        });
         Ok(())
     }
 
@@ -285,6 +412,7 @@ impl Rooms {
         let hosting = self.hosting.lock().unwrap().as_ref().map(|h| {
             let status = h.room.status();
             let secs = h.opened.elapsed().as_secs().max(1);
+            let remote = h.room.remote();
             HostView {
                 room: status.room,
                 key: h.key.to_text(),
@@ -295,6 +423,17 @@ impl Rooms {
                 packets_sent: status.packets_sent,
                 bytes_sent: status.bytes_sent,
                 kbps: status.bytes_sent * 8 / 1000 / secs,
+                remote: if remote.enabled {
+                    RemoteView {
+                        enabled: true,
+                        state: remote.state,
+                        public: remote.public.map(|a| a.to_string()),
+                        relaying: remote.relaying,
+                        peer: remote.peer,
+                    }
+                } else {
+                    RemoteView::off()
+                },
             }
         });
 
@@ -326,6 +465,7 @@ impl Rooms {
                 packets: s.packets,
                 gain: l.playback.gain(),
                 muted: l.playback.muted(),
+                remote: l.remote,
             }
         });
 
@@ -396,4 +536,85 @@ fn display_name(room: &str) -> String {
     } else {
         trimmed.chars().take(48).collect()
     }
+}
+
+/// Turn what somebody typed into the box into a rendezvous server address.
+///
+/// The port is optional on purpose: "rooms.example.org" is what gets passed
+/// around, and making everybody remember the port would only manufacture
+/// support questions. A name is resolved here, once, so a server that does
+/// not exist fails with a message rather than a punch that never lands.
+fn rendezvous_addr(server: &str) -> Result<SocketAddr, String> {
+    let typed = server.trim();
+    if typed.is_empty() {
+        return Err("set a rendezvous server first".into());
+    }
+    let first = |s: &str| s.to_socket_addrs().ok().and_then(|mut a| a.next());
+    first(typed)
+        .or_else(|| {
+            first(&format!(
+                "{typed}:{}",
+                multiout_net::rendezvous::DEFAULT_PORT
+            ))
+        })
+        .ok_or_else(|| format!("cannot make sense of \"{typed}\" as a server address"))
+}
+
+/* ---------------------------------------------------------- commands ----- */
+//
+// The LAN commands live in lib.rs with the rest of the app's surface; the
+// internet ones live here because everything they touch does. Each is a thin
+// translation to the methods above, plus the activity note the others leave.
+
+#[tauri::command]
+pub fn open_room_remote(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    server: String,
+) -> Result<(), String> {
+    state.rooms.open_remote(&server)?;
+    app.state::<crate::appinfo::AppInfo>()
+        .record("audio", "opened the room to the internet");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_room_remote(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
+    state.rooms.close_remote()?;
+    app.state::<crate::appinfo::AppInfo>()
+        .record("audio", "closed the room to the internet");
+    Ok(())
+}
+
+/// Join a room across the internet and play it on one of this machine's
+/// outputs.
+#[tauri::command]
+pub fn join_room_remote(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    server: String,
+    key: String,
+    name: String,
+    device: String,
+) -> Result<(), String> {
+    state.rooms.join_remote(&server, &key, &name, &device)?;
+    app.state::<crate::appinfo::AppInfo>()
+        .record("audio", format!("joined a room via {server}"));
+    Ok(())
+}
+
+/// Remember the rendezvous server, so it is filled in next time on both the
+/// hosting and joining sides.
+#[tauri::command]
+pub fn set_rendezvous_server(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    server: String,
+) -> Result<(), String> {
+    let mut s = state.settings.lock().unwrap();
+    s.rendezvous_server = server.trim().to_string();
+    crate::settings::save(&app, &s)
 }

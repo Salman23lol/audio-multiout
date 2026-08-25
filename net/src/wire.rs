@@ -1,0 +1,309 @@
+//! One socket, both channels: control and audio as datagrams.
+//!
+//! # Why this exists
+//!
+//! On a local network a room uses two sockets — TCP for control, because a
+//! join must not be lost, and UDP for audio, because a late packet is worse
+//! than a missing one. Across the internet neither is available: what NAT
+//! traversal produces is *one* UDP socket whose mapping was opened by the
+//! packets it sent to the rendezvous server, and a second socket would have a
+//! different mapping that leads nowhere. So both channels come down this one,
+//! told apart by a tag byte.
+//!
+//! # What that costs, and what is done about it
+//!
+//! Control messages become losable. Audio was always losable and the jitter
+//! buffer already treats a hole as silence, so it needs nothing; control does.
+//! The rule here is that **whoever is waiting for an answer repeats the
+//! question**: a join is re-sent until the acceptance arrives, a handshake
+//! message until the reply does. Both are idempotent by construction — the
+//! host recognises a repeated join from a peer it already has and answers
+//! again rather than admitting it twice.
+//!
+//! Nothing here talks to a socket directly. Sending goes through the
+//! [`Rendezvous`], which knows whether the peer is reachable directly or has to
+//! be relayed; receiving arrives through the callback it was started with,
+//! because that reader owns the socket and there can only be one.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::crypto::{Handshake, RoomKey, Session};
+use crate::nat::Rendezvous;
+use crate::protocol;
+
+/// A Noise handshake message, in the clear because it is the thing that
+/// establishes the secrecy.
+pub const TAG_HANDSHAKE: u8 = 1;
+/// A sealed control message, prefixed with the counter that was its nonce.
+pub const TAG_CONTROL: u8 = 2;
+/// A sealed audio packet, exactly as the local network sends it.
+pub const TAG_AUDIO: u8 = 3;
+
+/// Tag, plus the counter a control message carries.
+const CONTROL_PREFIX: usize = 1 + 8;
+
+/// Room for the largest audio packet and its tag.
+pub const MAX_DATAGRAM: usize = protocol::MAX_PACKET + CONTROL_PREFIX;
+
+/// How often an unanswered question is asked again.
+pub const RETRY_EVERY: Duration = Duration::from_millis(300);
+
+/// What a datagram from the peer turned out to be.
+#[derive(Debug)]
+pub enum Incoming {
+    Handshake(Vec<u8>),
+    /// A sealed control message and the counter it was sealed with. The
+    /// counter travels because UDP reorders, and a nonce that counted
+    /// arrivals would disagree with the sender the first time it did.
+    Control { counter: u64, body: Vec<u8> },
+    Audio(Vec<u8>),
+}
+
+pub fn encode_handshake(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + message.len());
+    out.push(TAG_HANDSHAKE);
+    out.extend_from_slice(message);
+    out
+}
+
+pub fn encode_control(counter: u64, sealed: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CONTROL_PREFIX + sealed.len());
+    out.push(TAG_CONTROL);
+    out.extend_from_slice(&counter.to_be_bytes());
+    out.extend_from_slice(sealed);
+    out
+}
+
+pub fn encode_audio(packet: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + packet.len());
+    out.push(TAG_AUDIO);
+    out.extend_from_slice(packet);
+    out
+}
+
+/// Sort a datagram into one of the three kinds, or discard it.
+///
+/// Anything unrecognised returns `None` and is dropped without comment: this
+/// socket is reachable from the internet, so it will be sent rubbish, and
+/// saying so would only be a way to make it expensive.
+pub fn classify(datagram: &[u8]) -> Option<Incoming> {
+    match *datagram.first()? {
+        TAG_HANDSHAKE if datagram.len() > 1 => Some(Incoming::Handshake(datagram[1..].to_vec())),
+        TAG_CONTROL if datagram.len() > CONTROL_PREFIX => {
+            let mut counter = [0u8; 8];
+            counter.copy_from_slice(&datagram[1..CONTROL_PREFIX]);
+            Some(Incoming::Control {
+                counter: u64::from_be_bytes(counter),
+                body: datagram[CONTROL_PREFIX..].to_vec(),
+            })
+        }
+        TAG_AUDIO if datagram.len() > 1 => Some(Incoming::Audio(datagram[1..].to_vec())),
+        _ => None,
+    }
+}
+
+/* ------------------------------------------------------------------ inbox */
+
+/// Everything the peer has sent, in arrival order.
+///
+/// The rendezvous reader owns the socket, so this is where its callback puts
+/// what it received. Audio and control share the queue: they arrive on one
+/// socket and separating them earlier would mean a second thread doing it.
+pub struct Inbox {
+    rx: Receiver<Vec<u8>>,
+}
+
+impl Inbox {
+    /// The next datagram that made sense, or `None` once patience runs out.
+    ///
+    /// Junk is skipped rather than returned, and does not extend the wait: a
+    /// flood of rubbish must not be able to hold a caller here forever.
+    pub fn recv(&self, patience: Duration) -> Option<Incoming> {
+        let deadline = Instant::now() + patience;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(datagram) => {
+                    if let Some(message) = classify(&datagram) {
+                        return Some(message);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Whatever is already waiting, without blocking.
+    pub fn try_recv(&self) -> Option<Incoming> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(datagram) => {
+                    if let Some(message) = classify(&datagram) {
+                        return Some(message);
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
+/// The callback to hand [`Rendezvous::start`], and the queue it feeds.
+pub fn inbox() -> (impl FnMut(&[u8]) + Send + 'static, Inbox) {
+    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+    let sink = move |datagram: &[u8]| {
+        // A send that fails means the room is gone and nobody is reading; the
+        // reader thread must not die of it.
+        let _ = tx.send(datagram.to_vec());
+    };
+    (sink, Inbox { rx })
+}
+
+/* ------------------------------------------------------------------- link */
+
+/// A sealed conversation with one peer over one punched socket.
+pub struct Link {
+    rendezvous: Arc<Rendezvous>,
+    session: Session,
+    /// The nonce for the next control message. Never reused, never rewound.
+    sending: AtomicU64,
+}
+
+impl Link {
+    pub fn new(rendezvous: Arc<Rendezvous>, session: Session) -> Self {
+        Self {
+            rendezvous,
+            session,
+            sending: AtomicU64::new(0),
+        }
+    }
+
+    pub fn rendezvous(&self) -> &Arc<Rendezvous> {
+        &self.rendezvous
+    }
+
+    /// Seal a control message and send it, direct or relayed as required.
+    pub fn send_control<T: Serialize>(&self, message: &T) -> Result<(), String> {
+        let plain = serde_json::to_vec(message).map_err(|e| e.to_string())?;
+        let counter = self.sending.fetch_add(1, Ordering::Relaxed);
+        let mut sealed = vec![0u8; plain.len() + crate::crypto::TAG_LEN];
+        let len = self.session.seal_control(counter, &plain, &mut sealed)?;
+        sealed.truncate(len);
+        self.rendezvous
+            .send_to_peer(&encode_control(counter, &sealed))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Send an audio packet that is already sealed by the protocol layer.
+    pub fn send_audio(&self, packet: &[u8]) -> Result<(), String> {
+        self.rendezvous
+            .send_to_peer(&encode_audio(packet))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Open a control message that arrived with its counter.
+    pub fn open_control<T: DeserializeOwned>(
+        &self,
+        counter: u64,
+        body: &[u8],
+    ) -> Result<T, String> {
+        let mut plain = vec![0u8; body.len()];
+        let len = self.session.open_control(counter, body, &mut plain)?;
+        serde_json::from_slice(&plain[..len]).map_err(|e| e.to_string())
+    }
+
+    /// The session itself, for the audio path: packets are opened with
+    /// [`Session::open_audio`] directly, because their nonce is the sequence
+    /// number in the header the caller has already read.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+}
+
+/* -------------------------------------------------------------- handshake */
+
+/// Speak first and keep speaking until answered.
+///
+/// The message is repeated rather than merely waited for, because the loss
+/// this exists to survive is most likely on the very first packet through a
+/// hole that has only just been punched.
+pub fn handshake_initiator(
+    rendezvous: &Rendezvous,
+    inbox: &Inbox,
+    key: &RoomKey,
+    patience: Duration,
+) -> Result<Session, String> {
+    let deadline = Instant::now() + patience;
+    let mut attempt = Handshake::initiator(key)?;
+    let first = attempt.write()?;
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err("the other side never completed the handshake".into());
+        }
+        rendezvous
+            .send_to_peer(&encode_handshake(&first))
+            .map_err(|e| e.to_string())?;
+
+        // One reply is all it takes; anything else on the wire this early is
+        // either a straggler or somebody else's traffic.
+        if let Some(Incoming::Handshake(answer)) = inbox.recv(RETRY_EVERY) {
+            match attempt.read(&answer) {
+                Ok(()) => return attempt.into_session(),
+                // A wrong key looks exactly like this. Starting again would
+                // only produce the same failure more slowly.
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Answer a handshake, and keep answering while the other side repeats itself.
+///
+/// The initiator re-sends the *same* first message until it hears back, and
+/// this side answers each repetition with a fresh handshake of its own. Only
+/// one answer can ever be completed: the initiator's state advances on the
+/// first reply it reads, and every other responder session is abandoned with
+/// nothing sealed under it. What a lost reply costs is one wasted ephemeral
+/// key, not a replayable answer.
+pub fn handshake_responder(
+    rendezvous: &Rendezvous,
+    inbox: &Inbox,
+    key: &RoomKey,
+    patience: Duration,
+) -> Result<Session, String> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("nobody offered a handshake".into());
+        }
+        let Some(Incoming::Handshake(first)) = inbox.recv(left) else {
+            continue;
+        };
+        let mut attempt = Handshake::responder(key)?;
+        if attempt.read(&first).is_err() {
+            // Wrong key, or not a handshake at all. Say nothing: an answer
+            // would tell somebody guessing that they had found a room.
+            continue;
+        }
+        let answer = attempt.write()?;
+        rendezvous
+            .send_to_peer(&encode_handshake(&answer))
+            .map_err(|e| e.to_string())?;
+        return attempt.into_session();
+    }
+}
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod tests;

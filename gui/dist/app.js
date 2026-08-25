@@ -20,7 +20,11 @@ const S = {
   appSessions: [],
   // Network rooms, read only while their page is open.
   rooms: { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: null },
-  roomForm: { name: "", address: "", joinKey: "", device: "", myName: "" },
+  roomForm: { name: "", address: "", joinKey: "", device: "", myName: "", server: "", remote: false },
+  // One line for where a remote join has got to. It lives here rather than in
+  // the backend because the join call blocks until it lands or fails — until
+  // it returns there is nothing over there to poll.
+  roomBusy: null,
   // Outputs as Windows sees them, and whether a virtual cable is in play.
   vin: null,
   vinLoading: false,
@@ -3789,13 +3793,20 @@ function hostPanel(r) {
 
   if (r.hosting) {
     body.append(liveRoom(r.hosting));
-    return panel("HOSTING", "speaker", [
+    body.append(remoteAccess(r.hosting.remote));
+    const sub = h("div", "sub-head");
+    sub.append(h("span", null, "Room statistics"));
+    body.append(sub);
+    const p = panel("HOSTING", "speaker", [
+      h("span", "health good", "room active"),
       btn("btn danger", "Close room", async () => {
         await invoke("stop_hosting");
         await refreshRooms();
         render();
       }, "power", 14),
     ], body);
+    p.append(roomStats(r.hosting));
+    return p;
   }
 
   if (!r.can_host) {
@@ -3889,10 +3900,7 @@ function liveRoom(hosting) {
   wrap.append(keyBox);
 
   const sub = h("div", "sub-head");
-  sub.append(h("span", null,
-    hosting.receivers.length === 1
-      ? "1 computer listening"
-      : `${hosting.receivers.length} computers listening`));
+  sub.append(h("span", null, `Connected devices (${hosting.receivers.length})`));
   wrap.append(sub);
 
   if (!hosting.receivers.length) {
@@ -3942,6 +3950,143 @@ function describeHealth(rx) {
   return bits.join(" · ");
 }
 
+/// The strip of numbers that describes the whole room rather than any one
+/// receiver, sat at the foot of the panel the way the dashboard's tiles are.
+function roomStats(hosting) {
+  const rx = hosting.receivers;
+  const avg = rx.length
+    ? Math.round(rx.reduce((a, r) => a + r.buffered_ms, 0) / rx.length)
+    : 0;
+  const lost = rx.reduce((a, r) => a + r.lost, 0);
+  // Loss against everything sent. Two decimals, because on a healthy network
+  // the honest answer is a very small number, not a rounded-away zero.
+  const loss = hosting.packets_sent
+    ? ((lost * 100) / hosting.packets_sent).toFixed(lost ? 2 : 0)
+    : "0";
+  // The room is only as well as its worst listener.
+  const worst =
+    ["silent", "struggling", "lossy", "starting"].find((w) =>
+      rx.some((r) => r.health === w),
+    ) || (rx.length ? "good" : "—");
+
+  const tiles = h("div", "mini-tiles");
+  for (const [tone, ic, k, v] of [
+    ["blue", "monitor", "Connected", String(rx.length)],
+    ["green", "gauge", "Avg buffered", `${avg} ms`],
+    ["amber", "drop", "Loss", `${loss}%`],
+    ["purple", "health", "Health", worst],
+  ]) {
+    const t = h("div", `mini ${tone}`);
+    const box = h("div", "ico");
+    box.append(icon(ic, 15));
+    t.append(box);
+    const txt = h("div");
+    txt.append(h("div", "k", k));
+    txt.append(h("div", "v", v));
+    t.append(txt);
+    tiles.append(t);
+  }
+  return tiles;
+}
+
+/// The room's reach beyond this network.
+///
+/// State words arrive from the backend untranslated — registering, waiting,
+/// punching, connected — so the page can never disagree with it about what a
+/// state is called; the job here is colouring them, and printing the public
+/// address once the server has said what it is.
+function remoteAccess(remote = { enabled: false, state: "off", relaying: false }) {
+  const box = h("div", "room-remote");
+  const head = h("div", "k");
+  head.append(icon("globe", 13));
+  head.append(h("span", null, "INTERNET ACCESS"));
+  head.append(h("div", "grow"));
+  if (remote.relaying) head.append(h("span", "tag relay", "relayed"));
+  // Anything beyond the expected words is the server's refusal, spelled out.
+  // A sentence belongs in the body; the pill is reduced to the one word.
+  const known = ["off", "registering", "waiting", "punching", "connected"];
+  const refused = remote.enabled && !known.includes(remote.state);
+  head.append(h("span", `health ${refused ? "stopped" : remote.state}`,
+    refused ? "refused" : remote.state));
+  box.append(head);
+
+  if (remote.enabled) {
+    const bits = [];
+    if (refused) bits.push(remote.state);
+    if (remote.public) bits.push(`public address ${remote.public}`);
+    if (remote.peer) bits.push(`peer ${remote.peer}`);
+    box.append(h("div", "empty",
+      bits.length
+        ? bits.join(" · ")
+        : "Registered; waiting to hear what this machine looks like from outside."));
+    const row = h("div", "row-wrap");
+    row.append(btn("btn danger sm", "Close internet access", async () => {
+      try {
+        await invoke("close_room_remote");
+      } catch (e) {
+        say(String(e), false);
+      }
+      await refreshRooms();
+      render();
+    }, "power", 13));
+    box.append(row);
+    return box;
+  }
+
+  box.append(h("div", "empty",
+    "A rendezvous server lets machines beyond this network find the room. " +
+    "Audio still goes machine to machine whenever it can; the server makes " +
+    "the introduction, and carries the stream only when no direct path " +
+    "opens."));
+  const row = h("div", "row-wrap");
+  row.append(serverField());
+  row.append(btn("btn sm", "Open to the internet", async () => {
+    try {
+      await invoke("open_room_remote", { server: serverValue() });
+    } catch (e) {
+      say(String(e), false);
+    }
+    await refreshRooms();
+    render();
+  }, "globe", 13));
+  box.append(row);
+  return box;
+}
+
+/// What the rendezvous box currently holds, falling back to the saved one.
+function serverValue() {
+  return (S.roomForm.server || S.settings.rendezvous_server || "").trim();
+}
+
+/// The rendezvous server input, shared by both halves of the page.
+///
+/// Saved on change rather than per keystroke: the address is worth
+/// remembering once somebody has finished typing it, not letter by letter.
+function serverField() {
+  const f = h("div", "field");
+  f.append(h("label", null, "Rendezvous server"));
+  const i = document.createElement("input");
+  i.type = "text";
+  i.value = S.roomForm.server || S.settings.rendezvous_server || "";
+  i.placeholder = "rooms.example.org:45780";
+  i.style.minWidth = "220px";
+  i.addEventListener("input", () => (S.roomForm.server = i.value));
+  i.addEventListener("change", () => {
+    const server = i.value.trim();
+    S.settings.rendezvous_server = server;
+    // Failure here costs retyping the address next launch, nothing more.
+    invoke("set_rendezvous_server", { server }).catch(() => {});
+  });
+  f.append(i);
+  return f;
+}
+
+function orDivider(text) {
+  const d = h("div", "or-div");
+  d.append(h("span", null, text));
+  return d;
+}
+
 /* ----------------------------------------------------------------- join -- */
 
 function joinPanel(r) {
@@ -3962,7 +4107,7 @@ function joinPanel(r) {
   }
 
   const sub = h("div", "sub-head");
-  sub.append(h("span", null, "Rooms on this network"));
+  sub.append(h("span", null, "Discovered rooms"));
   sub.append(btn("btn sm", "Rescan", async () => {
     await refreshRooms();
     render();
@@ -3976,7 +4121,9 @@ function joinPanel(r) {
   }
 
   for (const room of r.discovered) {
-    const row = h("div", "app-row");
+    // The whole row is the control: press it and the form below is filled
+    // in, leaving only the key to paste.
+    const row = h("button", "app-row room-found");
     const ico = h("div", "app-ico live");
     ico.append(icon("speaker", 16));
     row.append(ico);
@@ -3988,36 +4135,55 @@ function joinPanel(r) {
       (room.receivers ? ` · ${room.receivers} listening` : "")));
     row.append(who);
     row.append(h("div", "grow"));
-    row.append(btn("btn primary sm", "Join", () => {
+    row.append(h("span", "tag", "needs key"));
+    row.addEventListener("click", () => {
       S.roomForm.address = room.address;
+      S.roomForm.remote = false;
       render();
       say("Paste the room's key below, then Join.", true);
-    }));
+    });
     body.append(row);
   }
 
+  body.append(orDivider("or join manually"));
   body.append(joinForm());
   return panel("JOIN A ROOM", "monitor", [], body);
 }
 
 function joinForm() {
   const wrap = h("div");
-  const sub = h("div", "sub-head");
-  sub.append(h("span", null, "Connect"));
-  wrap.append(sub);
+  const remote = !!S.roomForm.remote;
+
+  // One switch swaps what the first box means: the address of a host on this
+  // network, or the rendezvous server both sides agreed on. Everything else
+  // about joining is the same, so it stays one form rather than two pages.
+  const mode = h("div", "row-wrap");
+  const sw = h("button", `switch${remote ? " on" : ""}`);
+  sw.addEventListener("click", () => {
+    S.roomForm.remote = !remote;
+    render();
+  });
+  mode.append(sw);
+  mode.append(h("span", null, "Join over the internet"));
+  wrap.append(mode);
 
   const row = h("div", "row-wrap");
+  row.style.marginTop = "12px";
 
-  const addrF = h("div", "field");
-  addrF.append(h("label", null, "Host address"));
-  const ai = document.createElement("input");
-  ai.type = "text";
-  ai.value = S.roomForm.address;
-  ai.placeholder = "192.168.1.20";
-  ai.style.minWidth = "200px";
-  ai.addEventListener("input", () => (S.roomForm.address = ai.value));
-  addrF.append(ai);
-  row.append(addrF);
+  if (remote) {
+    row.append(serverField());
+  } else {
+    const addrF = h("div", "field");
+    addrF.append(h("label", null, "Host address"));
+    const ai = document.createElement("input");
+    ai.type = "text";
+    ai.value = S.roomForm.address;
+    ai.placeholder = "192.168.1.20";
+    ai.style.minWidth = "200px";
+    ai.addEventListener("input", () => (S.roomForm.address = ai.value));
+    addrF.append(ai);
+    row.append(addrF);
+  }
 
   const keyF = h("div", "field");
   keyF.append(h("label", null, "Room key"));
@@ -4047,22 +4213,47 @@ function joinForm() {
   row.append(devF);
   wrap.append(row);
 
+  if (S.roomBusy) {
+    const line = h("div", "room-progress");
+    line.append(icon("globe", 13));
+    line.append(h("span", null, S.roomBusy));
+    wrap.append(line);
+  }
+
   const actions = h("div", "row-wrap");
   actions.style.marginTop = "12px";
   actions.append(btn("btn primary", "Join", async () => {
+    if (S.roomBusy) return;
     const device =
       S.roomForm.device ||
       (S.devices.find((d) => d.is_default) || S.devices[0] || {}).name ||
       "";
     try {
-      await invoke("join_room", {
-        address: S.roomForm.address.trim(),
-        key: S.roomForm.joinKey,
-        name: S.roomForm.myName,
-        device,
-      });
+      if (S.roomForm.remote) {
+        // The call blocks through registering, punching and the relay
+        // fallback, so this side narrates: until it returns there is no
+        // state on the backend to poll.
+        S.roomBusy = "Reaching the room — registering, punching through, " +
+          "falling back to the relay if it must…";
+        render();
+        await invoke("join_room_remote", {
+          server: serverValue(),
+          key: S.roomForm.joinKey,
+          name: S.roomForm.myName,
+          device,
+        });
+      } else {
+        await invoke("join_room", {
+          address: S.roomForm.address.trim(),
+          key: S.roomForm.joinKey,
+          name: S.roomForm.myName,
+          device,
+        });
+      }
+      S.roomBusy = null;
       say("Joined.", true);
     } catch (e) {
+      S.roomBusy = null;
       say(String(e), false);
     }
     await refreshRooms();
@@ -4080,6 +4271,7 @@ function listeningBody(l) {
   what.append(h("div", "room-name", l.room || "Room"));
   what.append(h("div", "empty",
     `${l.host} · playing on ${l.device}` +
+    (l.remote ? " · over the internet" : "") +
     (l.rate_converted ? " · rate converted" : "")));
   head.append(what);
   head.append(h("div", "grow"));

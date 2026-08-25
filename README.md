@@ -231,6 +231,36 @@ number before it can decrypt anything. It carries no secret.
 Cryptography is `snow`'s Noise implementation and the operating system's
 randomness. Nothing here invents any.
 
+### Leaving the building
+
+A room can also admit one receiver from across the internet. Two machines
+behind home routers have no address the other can type, so a **rendezvous
+server** at a fixed address introduces them: each says which room it belongs
+to, learns how its own router presents it to the world, and is told where the
+other appears to be. Then they hole-punch — both send to the other's addresses
+at once, which opens each router's mapping from the inside — and talk
+directly. When a router refuses (some do, by design), the server carries the
+packets instead, and neither side has to care which happened.
+
+The server learns nothing worth stealing. A room is identified to it by a
+*hash* of the key, so the key never leaves the two machines; relayed packets
+are already sealed end to end, so an operator sees two addresses exchanging
+encrypted bytes at a steady rate, and that is the whole of it. On the host the
+Internet access block shows registering → waiting → punching → connected, the
+public address, and whether the path is relayed; on the receiver, Join over
+the internet takes the server's address and the room key.
+
+Because control now crosses networks that lose packets, it rides the same
+punched UDP socket as the audio — a router mapping belongs to a socket, so a
+second socket would have carefully learned an address that leads nowhere —
+and whoever is waiting for an answer repeats the question until it comes.
+
+The server is `rendezvous/`: one UDP port, no state on disk, forgets a room a
+minute after both sides stop talking. `rendezvous/deploy/` has a Dockerfile
+and a systemd unit, and CI builds a static Linux binary. It needs a host that
+accepts public UDP — a plain VPS does; most PaaS front ends (Railway
+included) only forward TCP and cannot run it.
+
 ### Staying on the local network
 
 Discovery uses the limited broadcast address, `255.255.255.255`, which routers
@@ -426,8 +456,9 @@ drew, rather than something the renderer thickens by hand.
   this app is elevated too.
 - **Audio is per process, never per tab.** See [Apps](#apps); this is a
   property of Windows and of browsers, not of this app.
-- **Rooms are local only, by design.** No relays, no accounts, no internet
-  rooms. The code is what keeps a room private on a network you already trust;
-  it is not a defence against somebody who is already on it and determined.
+- **An internet room carries one remote receiver.** The punched socket is a
+  pair, so a host serves its local network as before plus one guest from
+  outside. More guests would mean one socket per guest at the rendezvous,
+  which is the natural next step.
 - **A room is stereo 48 kHz.** Other formats are negotiated by being refused,
   cleanly, rather than played wrongly.

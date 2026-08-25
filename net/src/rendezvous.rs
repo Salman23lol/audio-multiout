@@ -50,11 +50,15 @@ pub const RELAY_MAGIC: [u8; 4] = *b"MORX";
 /// room it belongs to.
 pub const RELAY_OVERHEAD: usize = 4 + 16;
 
-/// The largest payload a relay will carry: one audio packet, sealed.
+/// The largest payload a relay will carry: one audio packet, sealed, plus the
+/// tag and counter the punched-socket framing puts in front of it. Without
+/// that allowance a packet at the protocol's own maximum would travel the
+/// direct path and be refused by the relay — and whether the path is direct
+/// is exactly what callers are promised they need not know.
 ///
 /// Sized from the protocol rather than picked, so a packet that fits the wire
 /// cannot fail to fit the relay.
-pub const MAX_RELAY_PAYLOAD: usize = crate::protocol::MAX_PACKET;
+pub const MAX_RELAY_PAYLOAD: usize = crate::protocol::MAX_PACKET + 16;
 
 /// Marks a hole-punching probe, which is neither a server message nor audio.
 pub const PUNCH_MAGIC: [u8; 4] = *b"MOP1";

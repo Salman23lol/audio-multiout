@@ -1,0 +1,33 @@
+# Build the rendezvous server for Linux, so deploying it is a download rather
+# than a toolchain. The rest of the workspace is Windows-only by nature; this
+# one binary is the piece that runs somewhere else.
+name: rendezvous
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "net/**"
+      - "rendezvous/**"
+      - "Cargo.*"
+      - ".github/workflows/rendezvous.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # musl, so the binary runs on any distribution without caring which
+      # libc the box happens to have.
+      - run: rustup target add x86_64-unknown-linux-musl
+      # libasound2-dev because the net crate's dev-dependencies include the
+      # audio engine, and cpal on Linux builds against ALSA even for tests
+      # that never open a device.
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools libasound2-dev
+      - run: cargo test -p multiout-net --lib
+      - run: cargo build --release -p multiout-rendezvous --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rendezvous-linux-x86_64
+          path: target/x86_64-unknown-linux-musl/release/rendezvous
