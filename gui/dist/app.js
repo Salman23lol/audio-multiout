@@ -4049,7 +4049,11 @@ function remoteAccess(remote = { enabled: false, state: "off", relaying: false }
     "opens."));
   const row = h("div", "row-wrap");
   row.append(serverField());
-  row.append(btn("btn sm", "Open to the internet", async () => {
+  // Disabled while the box is empty rather than refusing after the press:
+  // pressing a button should not be how somebody discovers they had nothing
+  // to press it with.
+  const ready = !!serverValue();
+  const go = btn("btn sm", "Open to the internet", async () => {
     try {
       await invoke("open_room_remote", { server: serverValue() });
     } catch (e) {
@@ -4057,8 +4061,22 @@ function remoteAccess(remote = { enabled: false, state: "off", relaying: false }
     }
     await refreshRooms();
     render();
-  }, "globe", 13));
+  }, "globe", 13);
+  go.disabled = !ready;
+  go.title = ready
+    ? "Register this room with that server"
+    : "Type the address of a rendezvous server first";
+  row.append(go);
   box.append(row);
+
+  // What the box wants, said where it can be read before anything is pressed.
+  if (!ready) {
+    box.append(h("div", "hint",
+      "There is no public server for this yet — it is a small program you run " +
+      "somewhere with a fixed address, one UDP port, nothing stored. The " +
+      "repository has it under rendezvous/, with a Dockerfile and a systemd " +
+      "unit. Until one is running, a room stays on this network."));
+  }
   return box;
 }
 

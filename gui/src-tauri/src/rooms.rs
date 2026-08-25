@@ -654,12 +654,10 @@ fn display_name(room: &str) -> String {
 fn rendezvous_addr(server: &str) -> Result<SocketAddr, String> {
     let typed = server.trim();
     if typed.is_empty() {
-        // The box shows an example, which is easy to read as a value that is
-        // already there. Say what is missing and why it is needed, because
-        // "set a rendezvous server first" tells somebody who has never heard
-        // of one exactly nothing.
-        return Err("Type the address of a rendezvous server in the box first.                     It is a machine at a fixed address that introduces two                     computers behind routers — without one there is nobody to                     make the introduction."
-            .into());
+        // Short, because it goes in a one-line banner. What a rendezvous
+        // server is for belongs on the page next to the box, where it can be
+        // read before the button is pressed rather than after.
+        return Err("The rendezvous server box is empty.".into());
     }
     let first = |s: &str| s.to_socket_addrs().ok().and_then(|mut a| a.next());
     first(typed)
