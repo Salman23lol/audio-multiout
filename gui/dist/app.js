@@ -35,6 +35,9 @@ const S = {
   // Outputs as Windows sees them, and whether a virtual cable is in play.
   vin: null,
   vinLoading: false,
+  /// Set once the outputs have been read, so a machine that cannot be read
+  /// is not asked again on every frame.
+  vinTried: false,
   // The real output Windows used before the cable took over, so the chain can
   // be handed back to exactly where it came from.
   vinPrevious: null,
@@ -1374,19 +1377,20 @@ function viewAudio() {
   const v = document.createDocumentFragment();
   v.append(pageHead("Audio", "Route one device's audio to as many outputs as you like"));
 
-  v.append(flowHero());
-  // Ahead of the device lists: on a one-output machine this panel is the only
-  // thing on the page that can change the situation at all, and on any other
-  // it is what puts the app in front of the audio rather than beside it.
-  v.append(vinPanel());
+  // Every block on this page is spaced by the page itself, so a panel added
+  // later cannot end up flush against its neighbour — which is exactly what
+  // happened when the virtual input block arrived.
+  const page = h("div", "audio-page");
+  page.append(flowHero());
 
   const grid = h("div", "audio-grid");
   grid.append(sourcePanel());
   grid.append(outputsPanel());
-  v.append(grid);
+  page.append(grid);
 
-  v.append(eqPanel());
-  v.append(healthPanel());
+  page.append(eqPanel());
+  page.append(healthPanel());
+  v.append(page);
   return v;
 }
 
@@ -1501,9 +1505,99 @@ function flowLink(active) {
 
 /* --------------------------------------------------------------- source -- */
 
+/// Whether everything on this machine is currently going through the app.
+///
+/// True when Windows is pointed at a cable and the engine is capturing that
+/// same cable — both halves, because either on its own is a state somebody is
+/// halfway through rather than one that plays any audio.
+function chainLive() {
+  const vin = S.vin;
+  if (!vin || !vin.cable_is_default) return false;
+  return S.audio.running && vin.cables.includes(S.audio.source_name);
+}
+
+/// The one control the virtual input block existed for.
+///
+/// It used to be a panel of its own carrying two paragraphs, a diagram and
+/// four buttons, sitting above the very panel it was talking about. It is one
+/// switch: everything through this app, or straight at the hardware. What it
+/// means is a sentence, and the rest is behind the question mark.
+function throughAppRow() {
+  const vin = S.vin;
+  const row = h("div", "input-mode");
+
+  if (!vin) {
+    // Asked for once per visit, not once per poll.
+    if (!S.vinLoading && !S.vinTried) {
+      S.vinTried = true;
+      refreshVin(true).then(render);
+    }
+    row.append(h("div", "empty", "Looking at this machine's outputs…"));
+    return row;
+  }
+
+  const cable = vin.cables[0];
+  const live = chainLive();
+  const busy = S.busy.has("vin");
+
+  const head = h("div", "input-mode-head");
+  const sw = h("button", `switch${live ? " on" : ""}`);
+  sw.disabled = busy || !cable;
+  sw.title = cable
+    ? "Send every program through this app"
+    : "Needs a virtual cable — install one below";
+  sw.addEventListener("click", () => {
+    if (!cable) return;
+    if (live) restoreDirectOutput(vin.physical[0]);
+    else routeThroughCable(cable);
+  });
+  head.append(sw);
+
+  const words = h("div", "input-mode-words");
+  words.append(h("div", "input-mode-title", "Everything through this app"));
+  words.append(h("div", "empty",
+    live
+      ? "Every program plays into the app, so the equaliser is in the path."
+      : cable
+        ? "Programs play straight at the hardware; the equaliser is not in the path."
+        : "Needs a virtual cable: Windows only lets a driver create one."));
+  head.append(words);
+  head.append(h("div", "grow"));
+  head.append(hintBtn("through-app"));
+  row.append(head);
+
+  hintBody(row, "through-app",
+    "Loopback capture taps an output, so on its own the app can only copy what " +
+    "a device is already playing — it cannot stand in front of it. A virtual " +
+    "cable is a driver that looks like an output to Windows and like an input " +
+    "here, which is what puts the equaliser between your programs and your " +
+    "speakers. Turning this off points Windows back at the hardware.");
+
+  if (live) {
+    row.append(vinChain(S.audio.source_name, S.audio.levels.map((l) => l.name)));
+  } else if (!cable) {
+    const act = h("div", "act-row");
+    const go = btn("btn primary sm", busy ? "Installing…" : "Install the virtual cable",
+      installCable, "install", 13);
+    go.disabled = busy;
+    act.append(go);
+    row.append(act);
+  }
+
+  if (busy && S.cableStage) {
+    const line = h("div", "vin-progress");
+    line.append(icon("globe", 13));
+    line.append(h("span", null, CABLE_STAGE[S.cableStage] || "Working…"));
+    row.append(line);
+  }
+  return row;
+}
+
 function sourcePanel() {
   const body = h("div", "panel-body");
   const running = S.audio.running;
+
+  body.append(throughAppRow());
 
   const f = h("div", "field");
   f.append(h("label", null, "Capture from"));
@@ -1526,17 +1620,19 @@ function sourcePanel() {
   );
   body.append(f);
 
-  const spec = h("div", "spec-table");
-  for (const [k, val] of [
-    ["Format", S.audio.source_detail || "—"],
-    ["Engine", "WASAPI Loopback"],
-    ["Outputs", `${S.audio.levels.length} active`],
-  ]) {
-    const r = h("div", "spec-row");
-    r.append(h("span", "k", k), h("span", "v", val));
-    spec.append(r);
+  if (S.roomHints.has("input-detail")) {
+    const spec = h("div", "spec-table");
+    for (const [k, val] of [
+      ["Format", S.audio.source_detail || "—"],
+      ["Engine", "WASAPI Loopback"],
+      ["Outputs", `${S.audio.levels.length} active`],
+    ]) {
+      const r = h("div", "spec-row");
+      r.append(h("span", "k", k), h("span", "v", val));
+      spec.append(r);
+    }
+    body.append(spec);
   }
-  body.append(spec);
 
   const sub = h("div", "sub-head");
   sub.append(h("span", null, "Buffer"));
@@ -1556,12 +1652,12 @@ function sourcePanel() {
     }),
   );
   body.append(sub);
-  body.append(
-    h("div", "hint",
-      running
-        ? "Stop routing to change the buffer."
-        : "Lower is tighter sync between devices; higher is safer against dropouts."),
-  );
+  if (running) {
+    body.append(h("div", "hint", "Stop routing to change the buffer."));
+  }
+  hintBody(body, "input-detail",
+    "Lower is tighter sync between devices; higher is safer against dropouts. " +
+    "The format above is what the captured device is actually running at.");
 
   const actions = h("div", "transport");
   if (running) {
@@ -1576,7 +1672,12 @@ function sourcePanel() {
   }, "refresh", 15));
   body.append(actions);
 
-  return panel("SOURCE", "activity", [], body);
+  // The panel says what it is doing rather than what it is called: "source"
+  // is a word for whoever wrote it, not for whoever is reading it.
+  return panel("INPUT", "activity", [
+    h("span", "count", chainLive() ? "through this app" : "straight from a device"),
+    hintBtn("input-detail"),
+  ], body);
 }
 
 /* -------------------------------------------------------------- outputs -- */
@@ -3669,200 +3770,6 @@ function vinChain(cable, outs) {
   line.append(step(outs.length ? outs.join(" + ") : "no output", "out"));
   return line;
 }
-
-function vinPanel() {
-  const body = h("div", "panel-body");
-  const vin = S.vin;
-
-  if (!vin) {
-    // The slow half of the poll keeps this current, but the first visit to the
-    // page happens before that comes round: ask once, on sight.
-    if (!S.vinLoading) {
-      S.vinLoading = true;
-      refreshVin(true).then(() => {
-        S.vinLoading = false;
-        render();
-      });
-    }
-    body.append(h("div", "empty", "Reading the machine…"));
-    return panel("VIRTUAL INPUT", "import", [], body);
-  }
-
-  const cable = vin.cables[0];
-  const outs = vin.physical;
-  // What the chain would actually feed — one device, unless more were ticked.
-  const chainOuts = cableTargets(vin);
-  const single = outs.length <= 1;
-  const busy = S.busy.has("vin");
-  const capturingCable = S.audio.running && vin.cable_is_default &&
-    vin.cables.includes(S.audio.source_name);
-
-  // --- state 3: the chain is up
-  if (vin.cable_is_default && cable) {
-    body.append(vinChain(cable, S.audio.running ? S.audio.levels.map((l) => l.name) : chainOuts));
-    body.append(
-      h(
-        "div",
-        "hint",
-        capturingCable
-          ? "Windows sends everything to the cable, this app reads it, and what you hear is " +
-            "the processed copy. Unticking an output below genuinely silences it."
-          : "Windows is sending everything to the cable, but nothing is reading it — so there " +
-            "is no sound at all until the chain starts.",
-      ),
-    );
-    // With the cable as the default output, this app is the only thing between
-    // Windows and the speakers. If it is not running, nothing is — so say so
-    // once, with the switch that fixes it, rather than leaving someone to
-    // discover it in silence after a reboot.
-    if (capturingCable && !S.settings.auto_mirror) {
-      const warn = h("div", "ob-note");
-      warn.append(icon("alert", 15));
-      const text = h("span", null);
-      text.append(
-        h("span", null,
-          "Sound now depends on this app running. Turn on Resume mirroring on launch so it " +
-          "comes back by itself after a restart. "),
-      );
-      const fix = btn("btn sm", "Turn it on", () => saveSettings("auto_mirror", true), "power", 13);
-      text.append(fix);
-      warn.append(text);
-      body.append(warn);
-    }
-
-    const row = h("div", "act-row");
-    if (!capturingCable) {
-      const go = btn("btn primary", busy ? "Working…" : "Start the chain",
-        () => routeThroughCable(cable), "power");
-      go.disabled = busy || !outs.length;
-      row.append(go);
-    }
-    // Hand back to the device Windows had before the cable took over, not to
-    // whichever output happens to be first in the list.
-    const home = S.vinPrevious && outs.includes(S.vinPrevious) ? S.vinPrevious : chainOuts[0];
-    const back = btn("btn", busy ? "Working…" : `Restore direct output`,
-      () => restoreDirectOutput(home), "restart");
-    back.disabled = busy || !outs.length;
-    row.append(back);
-    row.append(btn("btn", "Re-check", () => refreshVin(true).then(render), "refresh"));
-    body.append(row);
-    return panel(
-      "VIRTUAL INPUT",
-      "import",
-      [el("span", "count", h("span", `dot ${capturingCable ? "green" : "amber"}`),
-        h("span", null, capturingCable ? "Chain live" : "Cable idle"))],
-      body,
-    );
-  }
-
-  // --- state 2: a cable is installed, but Windows is not using it
-  if (cable) {
-    body.append(
-      h("div", null, `${cable} is installed and can act as the input.`),
-      h(
-        "div",
-        "hint",
-        `Switching to it makes every program play into this app instead of straight at the ` +
-          `hardware — which is what puts the equaliser in the path. It will then feed ` +
-          `${chainOuts.length ? chainOuts.join(" and ") : "your output"}, and one click puts it ` +
-          `back. Tick more outputs below to send it to several at once.`,
-      ),
-    );
-    body.append(vinChain(cable, chainOuts));
-    const row = h("div", "act-row");
-    if (vin.can_set_default) {
-      const go = btn("btn primary", busy ? "Working…" : "Send all audio through this app",
-        () => routeThroughCable(cable), "import");
-      go.disabled = busy || !outs.length;
-      row.append(go);
-    } else {
-      body.append(
-        h("div", "hint",
-          "This Windows build will not let the app change the default output, so that part " +
-          "has to be done by hand."),
-      );
-    }
-    row.append(btn("btn", "Windows sound settings", () => invoke("open_output_settings"), "gear"));
-    row.append(btn("btn", "Re-check", () => refreshVin(true).then(render), "refresh"));
-    const drop = btn("btn danger", busy ? "Working…" : "Remove the cable", removeCable, "trash");
-    drop.disabled = busy;
-    row.append(drop);
-    body.append(row);
-    if (busy) {
-      body.append(
-        el("div", "vin-progress",
-          h("span", "spin"),
-          h("span", null, CABLE_STAGE[S.cableStage] || "Working…")),
-      );
-    }
-    return panel("VIRTUAL INPUT", "import",
-      [el("span", "count", h("span", "dot grey"), h("span", null, "Cable idle"))], body);
-  }
-
-  // --- state 1: no cable at all. On a one-output machine this is the whole story.
-  if (single) {
-    const note = h("div", "ob-note");
-    note.append(icon("alert", 15));
-    note.append(
-      h("span", null,
-        `This machine has one output — ${outs[0] || "none detected"} — and nothing else to ` +
-        `mirror to. Loopback capture taps an output, so on its own it cannot take sound out ` +
-        `of the speakers and put it back through the equaliser first.`),
-    );
-    body.append(note);
-  }
-  body.append(
-    h("div", null, "Set up the input device"),
-    h(
-      "div",
-      "hint",
-      "Windows only lets a driver create an audio device, so the app installs one: a cable " +
-        "that looks like an output to Windows and like an input here. Programs play into it, " +
-        "this app reads it, and the equaliser finally has somewhere to sit. One click, one " +
-        "Windows prompt — the driver is VB-Audio's, free for personal use, and the Uninstall " +
-        "page takes it away again.",
-    ),
-  );
-  body.append(vinChain("virtual cable", outs));
-
-  if (busy) {
-    // A download, an elevated installer and a wait for Windows: say which.
-    body.append(
-      el("div", "vin-progress",
-        h("span", "spin"),
-        h("span", null, CABLE_STAGE[S.cableStage] || "Working…")),
-    );
-  }
-
-  const row = h("div", "act-row");
-  const go = btn("btn primary", busy ? "Installing…" : "Install the virtual cable",
-    installCable, "install");
-  go.disabled = busy;
-  row.append(go);
-  row.append(btn("btn", "Download page", () => invoke("open_cable_download"), "cloud"));
-  row.append(btn("btn", "Re-check", () => refreshVin(true).then(render), "refresh"));
-  body.append(row);
-  return panel("VIRTUAL INPUT", "import",
-    [el("span", "count", h("span", "dot grey"), h("span", null, single ? "One output only" : "Not installed"))],
-    body);
-}
-
-/* ----------------------------------------------------------------- rooms */
-//
-// Network rooms: one machine's audio, played on others.
-//
-// The page is two halves that are mutually exclusive by design — a machine
-// that hosts is already playing the audio, so joining its own room would play
-// it twice, slightly out of step. The interface says so rather than letting
-// somebody find out.
-//
-// It also says as little as it can get away with. This page used to explain
-// itself in full on every visit to somebody who needed the explanation once:
-// four paragraphs, two competing sets of statistics, and a sixty-character
-// key across the middle. None of it was wrong, so all of it is still here —
-// behind the `?` beside each panel, spent only when it is asked for.
-
-let roomTab = "host";
 
 /// The microphone meter, while one is on screen. Painted by the meter tick
 /// rather than by a render, the way the output meters are: a level that moved
