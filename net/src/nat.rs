@@ -36,6 +36,15 @@ use crate::rendezvous::{
 /// hundred-odd bytes, so there is nothing to be gained by pushing it.
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
+/// How often to say hello again while the server has said nothing at all.
+///
+/// The keepalive interval is the wrong one to introduce yourself on. A hello
+/// that is lost — and the first packet through a mapping that has only just
+/// been created is the likeliest one to be — would otherwise cost five seconds
+/// of a join that should feel instant, and two of them ten. Once the server has
+/// answered anything, this stops and the keepalive cadence takes over.
+pub const HELLO_AGAIN: Duration = Duration::from_millis(400);
+
 /// How long the reader waits before looking up to do its housekeeping.
 const POLL: Duration = Duration::from_millis(250);
 
@@ -490,12 +499,17 @@ fn read_loop(
             Err(_) => continue,
         }
 
-        if last_keepalive.elapsed() >= KEEPALIVE {
+        // Nothing heard back yet means the introduction itself may not have
+        // arrived, and that is worth repeating far sooner than a keepalive.
+        let unheard = matches!(&*shared.status.lock().unwrap(), Status::Registering);
+        let due = if unheard { HELLO_AGAIN } else { KEEPALIVE };
+
+        if last_keepalive.elapsed() >= due {
             last_keepalive = Instant::now();
             // A refusal means the server has forgotten the room — after a
             // restart, say. Introducing ourselves again is the way back.
             let refused = matches!(&*shared.status.lock().unwrap(), Status::Refused(_));
-            let message = if refused {
+            let message = if refused || unheard {
                 ToServer::Hello {
                     room,
                     role,

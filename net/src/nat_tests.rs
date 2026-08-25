@@ -295,6 +295,48 @@ fn a_forgotten_room_is_rejoined_rather_than_kept_alive() {
 }
 
 #[test]
+fn a_hello_nobody_answered_is_said_again_quickly() {
+    // The first packet out through a mapping that has only just been created is
+    // the likeliest one to be lost, and it is also the one a join waits on.
+    // Repeating it on the keepalive interval would make an unlucky join take
+    // five seconds, and a twice-unlucky one ten.
+    let server = FakeServer::new();
+    let _client = Client::join(&server, &a_key(), Role::Guest);
+
+    let first = server.expect("a hello");
+    assert!(matches!(first.0, ToServer::Hello { .. }));
+
+    let (again, _) = server
+        .next(KEEPALIVE)
+        .expect("nothing was said again while the server stayed silent");
+    assert!(
+        matches!(again, ToServer::Hello { .. }),
+        "sent {again:?} to a server that has never answered"
+    );
+}
+
+#[test]
+fn once_the_server_answers_the_hellos_stop() {
+    // Repeating an introduction the server has already acted on is noise, and
+    // on a busy server it is noise multiplied by everybody in every room.
+    let server = FakeServer::new();
+    let client = Client::join(&server, &a_key(), Role::Guest);
+    let (_, from) = server.expect("a hello");
+    server.say(from, &FromServer::Waiting);
+    client.until("heard the server", |r| r.status() == Status::Waiting);
+
+    // Long enough for several of the hurried hellos, had they kept coming.
+    let mut hellos = 0;
+    let deadline = Instant::now() + HELLO_AGAIN * 4;
+    while Instant::now() < deadline {
+        if let Some((ToServer::Hello { .. }, _)) = server.next(HELLO_AGAIN) {
+            hellos += 1;
+        }
+    }
+    assert_eq!(hellos, 0, "still introducing itself after being answered");
+}
+
+#[test]
 fn the_mapping_is_held_open_without_being_asked() {
     // The whole reason this module exists. A home router drops an idle UDP
     // mapping in well under a minute, and the address the peer was given goes

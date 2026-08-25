@@ -360,10 +360,10 @@ impl Room {
             // A remote receiver has no address worth holding. The punched
             // mapping dies with the link, and the public one belongs to a
             // router that may stand in front of a whole building. So the
-            // rendezvous thread holds the remote slot closed instead, by the id
-            // the receiver was admitted under — which is also what stops it
-            // being let straight back in on the join it is about to repeat.
-            Route::Punched(_) => self.remote.evict(id),
+            // rendezvous thread holds that listener out by the name it
+            // registered under — which is also what stops it being let straight
+            // back in on the join it is about to repeat.
+            Route::Punched(link) => self.remote.evict(link.peer()),
         }
         true
     }
@@ -414,7 +414,7 @@ impl Room {
         self.remote.stop.store(false, Ordering::SeqCst);
         *self.remote.state.lock().unwrap() = "registering".into();
         *self.remote.peer.lock().unwrap() = None;
-        *self.remote.evicted.lock().unwrap() = None;
+        self.remote.evicted.lock().unwrap().clear();
 
         let thread = std::thread::Builder::new()
             .name("room-remote".into())
@@ -974,12 +974,11 @@ const REMOTE_SLICE: Duration = Duration::from_millis(250);
 /// — and so it bounds how long closing the remote half takes.
 const PUNCH_PATIENCE: Duration = Duration::from_secs(3);
 
-/// How long to keep answering handshakes before going back to the server to ask
-/// where the other side is now.
+/// How long before punching to an unreachable listener is worth another go.
 ///
-/// A receiver that has changed networks is at a different address, and no
-/// number of answers sent to the old one will ever reach it.
-const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(10);
+/// Long enough that a room does not spend itself on probes, short enough that
+/// somebody who joined during a bad minute is not left on the relay all evening.
+const PUNCH_AGAIN: Duration = Duration::from_secs(45);
 
 /// What the room's remote half is doing, for anything showing it to a person.
 #[derive(Clone, Debug, Serialize)]
@@ -1011,11 +1010,12 @@ struct Remote {
     peer: Mutex<Option<String>>,
     /// Asks the thread to finish at its next slice.
     stop: AtomicBool,
-    /// The receiver the host removed, and when. A remote receiver cannot be
-    /// refused by address the way a local one is, and the wire layer has it
-    /// repeating its join until something answers, so what gets held closed is
-    /// the remote slot itself.
-    evicted: Mutex<Option<(u64, Instant)>>,
+    /// Listeners the host removed, and when. A remote receiver cannot be
+    /// refused by address the way a local one is — the punched mapping dies
+    /// with the link and the public one may stand in front of a whole building
+    /// — so what is held closed is the name it registered at the rendezvous
+    /// under, which is the one thing about it that survives.
+    evicted: Mutex<HashMap<PeerId, Instant>>,
 }
 
 impl Remote {
@@ -1027,7 +1027,7 @@ impl Remote {
             state: Mutex::new("off".into()),
             peer: Mutex::new(None),
             stop: AtomicBool::new(false),
-            evicted: Mutex::new(None),
+            evicted: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1041,11 +1041,18 @@ impl Remote {
         *self.state.lock().unwrap() = state.to_string();
     }
 
-    /// Show what the registration itself is doing, in the words a status uses.
-    fn follow(&self, rendezvous: &Rendezvous) {
+    /// Show what the registration is doing, in the words a status uses.
+    ///
+    /// Having been introduced to somebody is not the same as being connected to
+    /// them, which is why the count matters: between the introduction and the
+    /// first join there is punching and a handshake, and a room that said
+    /// "connected" through all of it would be lying for several seconds.
+    fn follow(&self, rendezvous: &Rendezvous, listening: usize) {
         match rendezvous.status() {
             nat::Status::Registering => self.say("registering"),
-            nat::Status::Waiting | nat::Status::Found(_) => self.say("waiting"),
+            nat::Status::Waiting => self.say("waiting"),
+            nat::Status::Found(_) if listening > 0 => self.say("connected"),
+            nat::Status::Found(_) => self.say("punching"),
             // The server's own words. They are the only thing that can explain
             // why a room with the right key is getting nowhere.
             nat::Status::Refused(why) => self.say(&why),
@@ -1058,184 +1065,280 @@ impl Remote {
     /// Without this the removal would undo itself: the receiver is already
     /// repeating its join, and the next repetition would arrive to find nothing
     /// standing in its way.
-    fn evict(&self, id: u64) {
-        *self.evicted.lock().unwrap() = Some((id, Instant::now()));
+    fn evict(&self, who: PeerId) {
+        self.evicted.lock().unwrap().insert(who, Instant::now());
     }
 
     /// Whether a join should be refused because the host has just removed the
-    /// receiver making it.
-    fn is_evicted(&self) -> bool {
+    /// listener making it.
+    fn is_evicted(&self, who: PeerId) -> bool {
         let mut evicted = self.evicted.lock().unwrap();
-        match *evicted {
-            Some((_, at)) if at.elapsed() < EVICTION_HOLDS => true,
-            // The hold has run out. Forgetting it here means a later join is
-            // decided without consulting a clock at all.
-            Some(_) => {
-                *evicted = None;
-                false
-            }
-            None => false,
-        }
+        // Holds that have run out are dropped on the way past, so this never
+        // grows with the listeners a long-lived room has removed.
+        evicted.retain(|_, at| at.elapsed() < EVICTION_HOLDS);
+        evicted.contains_key(&who)
     }
 }
 
 /// Drive the room's side of a rendezvous for as long as the remote half is
 /// open.
 ///
-/// One receiver at a time, because a punched mapping has exactly one peer at
-/// the far end of it. A second remote listener would need a second socket, and
-/// a second socket is precisely what NAT traversal cannot give us.
+/// **One thread, several listeners.** Everything arrives on one socket and
+/// therefore in one queue, so this reads that queue and hands each message to
+/// the conversation it belongs to. Nothing here waits on any particular
+/// listener: a room with three of them cannot afford to be held up by whichever
+/// one has gone quiet, and a queue has exactly one reader, so a thread each was
+/// never an option anyway.
+///
+/// Punching is the exception, and gets a thread of its own per listener. It
+/// takes seconds and is nothing but outbound probes — the answers are recorded
+/// by the reader that owns the socket, not by whoever is probing — so there is
+/// nothing to wait for and nothing to share.
 fn drive_remote(
     shared: Arc<Shared>,
     remote: Arc<Remote>,
     rendezvous: Arc<Rendezvous>,
     inbox: wire::Inbox,
 ) {
-    while remote.open(&shared) {
-        remote.follow(&rendezvous);
+    let mut talking: HashMap<PeerId, Talking> = HashMap::new();
+    let mut probed: HashMap<PeerId, Instant> = HashMap::new();
+    let mut last_look = Instant::now();
+    open_to_everybody(&rendezvous, &mut probed);
 
-        let peer = match rendezvous.wait_for_peer(REMOTE_SLICE) {
-            Ok(Some(peer)) => peer,
-            Ok(None) => continue,
-            // A refusal is worth showing but not worth giving up over: the
-            // reader introduces the room again with every keepalive, and a
-            // refusal caused by the server restarting does not outlive it.
-            Err(why) => {
-                remote.say(&why);
-                std::thread::sleep(REMOTE_SLICE);
-                continue;
+    while remote.open(&shared) {
+        // Every time round, because this is what the page shows and the things
+        // that change it — a handshake, a join, a goodbye — arrive whenever
+        // they arrive. On a timer instead, a room that had just admitted
+        // somebody would go on claiming to be registering until the timer came
+        // round, which on a quiet queue can be the better part of a second.
+        remote.follow(&rendezvous, talking.len());
+
+        // The sweeps stay on the timer: they walk every peer and take the
+        // room's lock, and nothing about them is urgent.
+        if last_look.elapsed() >= REMOTE_SLICE {
+            last_look = Instant::now();
+            open_to_everybody(&rendezvous, &mut probed);
+            drop_the_departed(&shared, &remote, &mut talking);
+        }
+
+        match inbox.recv(REMOTE_SLICE) {
+            // Nothing said. Round again, so the checks above still happen.
+            None => continue,
+            // A handshake is either somebody new or somebody who restarted with
+            // fresh keys. Both mean the same thing: nothing sealed under the old
+            // session can be read any more, so the conversation begins again.
+            Some((who, Incoming::Handshake(first))) => {
+                if let Some(mut earlier) = talking.remove(&who) {
+                    forget(&shared, &remote, &mut earlier.admitted);
+                }
+                if let Some(session) = answer_handshake(&rendezvous, &shared.cfg.key, who, &first) {
+                    talking.insert(
+                        who,
+                        Talking {
+                            link: Arc::new(wire::Link::new(Arc::clone(&rendezvous), who, session)),
+                            admitted: None,
+                            last_heard: Instant::now(),
+                        },
+                    );
+                }
+            }
+            // A host has no use for audio and a listener sends none, so this is
+            // somebody else's packet or one left over from a session that has
+            // already ended.
+            Some((_, Incoming::Audio(_))) => continue,
+            Some((who, Incoming::Control { counter, body })) => {
+                // Sealed under a session this room does not have. It gets no
+                // answer: replying is a way of telling somebody guessing that
+                // they have found a room.
+                let Some(conversation) = talking.get_mut(&who) else {
+                    continue;
+                };
+                conversation.last_heard = Instant::now();
+                if !hear(&shared, &remote, conversation, counter, &body)
+                    && let Some(mut leaving) = talking.remove(&who)
+                {
+                    forget(&shared, &remote, &mut leaving.admitted);
+                }
+            }
+        }
+    }
+
+    // The room is closing. Take every listener back out, so the audio thread
+    // stops sending to links that are about to be dropped.
+    for (_, mut conversation) in talking {
+        forget(&shared, &remote, &mut conversation.admitted);
+    }
+}
+
+/// One remote listener's conversation.
+struct Talking {
+    link: Arc<wire::Link>,
+    /// The receiver id it was admitted under, once it has joined. A listener
+    /// that has shaken hands but not yet asked to join has none, and so has one
+    /// the host has just removed — which is not the same as having nothing more
+    /// to say to it.
+    admitted: Option<u64>,
+    /// When it last said anything, so a conversation nobody is having cannot
+    /// sit in the map for the life of the room.
+    last_heard: Instant,
+}
+
+/// Start punching to anybody the server has introduced and we have no path to.
+///
+/// Tried again rather than done once. A listener that could not be punched to
+/// keeps working — the server carries it — but a listener that arrived while
+/// the network was briefly unhappy would otherwise stay on the relay for the
+/// life of the room, paying somebody else's bandwidth for a path that would
+/// open on the second attempt.
+fn open_to_everybody(rendezvous: &Arc<Rendezvous>, probed: &mut HashMap<PeerId, Instant>) {
+    for peer in rendezvous.peers() {
+        // Already reachable, or already settled on the server carrying it.
+        if rendezvous.direct_address(peer.id).is_some() || rendezvous.relaying_to(peer.id) {
+            continue;
+        }
+        let due = probed
+            .get(&peer.id)
+            .is_none_or(|last| last.elapsed() > PUNCH_AGAIN);
+        if !due {
+            continue;
+        }
+        probed.insert(peer.id, Instant::now());
+
+        let rendezvous = Arc::clone(rendezvous);
+        // Detached: a burst of probes with a deadline of its own, and nothing
+        // here has anything to do with the result.
+        let _ = std::thread::Builder::new()
+            .name("room-punch".into())
+            .spawn(move || {
+                rendezvous.punch(&peer, PUNCH_PATIENCE);
+            });
+    }
+}
+
+/// Answer one handshake offer, or say nothing at all.
+///
+/// A wrong key looks exactly like a malformed message from here, and both are
+/// met with silence: an answer would tell somebody guessing that they had found
+/// a room.
+///
+/// Every repetition of an offer is answered with a fresh handshake of its own,
+/// because the listener repeats its first message until something comes back
+/// and cannot be expected to know which answer was lost. Only one of them can
+/// ever be completed — the listener's state advances on the first reply it
+/// reads — so what a lost answer costs is one ephemeral key, not a replayable
+/// one.
+fn answer_handshake(
+    rendezvous: &Rendezvous,
+    key: &RoomKey,
+    who: PeerId,
+    first: &[u8],
+) -> Option<Session> {
+    let mut attempt = Handshake::responder(key).ok()?;
+    attempt.read(first).ok()?;
+    let answer = attempt.write().ok()?;
+    rendezvous
+        .send_to(who, &wire::encode_handshake(&answer))
+        .ok()?;
+    attempt.into_session().ok()
+}
+
+/// Act on one sealed message from a listener.
+///
+/// `false` means it has said goodbye and there is nothing further to say to it.
+fn hear(
+    shared: &Arc<Shared>,
+    remote: &Remote,
+    conversation: &mut Talking,
+    counter: u64,
+    body: &[u8],
+) -> bool {
+    // Anything that will not open was not sealed by this listener, and gets no
+    // answer for the same reason a bad handshake gets none.
+    let Ok(request) = conversation.link.open_control::<Request>(counter, body) else {
+        return true;
+    };
+
+    match request {
+        // The port a remote listener offers is meaningless here. Its audio goes
+        // back down the link, which is the only path to it that exists.
+        Request::Join {
+            name,
+            protocol: version,
+            ..
+        } => {
+            join_remote(
+                shared,
+                remote,
+                &conversation.link,
+                &mut conversation.admitted,
+                &name,
+                version,
+            );
+            true
+        }
+        Request::Report(report) => {
+            let Some(id) = conversation.admitted else {
+                return true;
+            };
+            if let Some(peer) = shared.peers.lock().unwrap().get_mut(&id) {
+                peer.report = report;
+                peer.last_seen = Instant::now();
+            }
+            let _ = conversation.link.send_control(&Response::Ack);
+            true
+        }
+        Request::Leave => false,
+    }
+}
+
+/// Notice listeners the host removed, and listeners that have gone quiet.
+///
+/// Both are noticed here rather than on the next message from them, which is
+/// exactly the thing that may never come.
+fn drop_the_departed(
+    shared: &Arc<Shared>,
+    remote: &Remote,
+    talking: &mut HashMap<PeerId, Talking>,
+) {
+    let mut gone = Vec::new();
+
+    for (who, conversation) in talking.iter_mut() {
+        let Some(id) = conversation.admitted else {
+            // Not in the room: either it has not asked yet, or it was removed
+            // and is asking again. Either way it goes when it stops talking.
+            if conversation.last_heard.elapsed() >= CONTROL_TIMEOUT {
+                gone.push(*who);
+            }
+            continue;
+        };
+
+        let (present, removed) = {
+            let peers = shared.peers.lock().unwrap();
+            match peers.get(&id) {
+                Some(peer) => (peer.last_seen.elapsed() < CONTROL_TIMEOUT, peer.evicted),
+                None => (false, false),
             }
         };
 
-        remote.say("punching");
-        // `None` means no direct path opened and the server has been asked to
-        // carry the packets instead. That is a slower path, not a dead one, so
-        // the conversation goes on either way.
-        rendezvous.punch(&peer, PUNCH_PATIENCE);
-
-        // Everything below is one receiver. A handshake arriving part way
-        // through means that receiver restarted with new keys, so it begins
-        // again from here rather than from the server: the path punched for it
-        // is still perfectly good.
-        while remote.open(&shared) {
-            let Some((who, session)) = answer_handshake(&shared, &remote, &rendezvous, &inbox)
-            else {
-                break;
-            };
-            let link = Arc::new(wire::Link::new(Arc::clone(&rendezvous), who, session));
-            if !serve_remote(&shared, &remote, &link, &inbox) {
-                break;
-            }
+        if removed {
+            // Take its seat away but keep talking to it. It is already
+            // repeating its join, and a removal that left nobody to answer
+            // would be a removal it could not be told about — it would simply
+            // ask into silence until it timed out, and then ask again.
+            let _ = conversation.link.send_control(&Response::Closed {
+                reason: "removed by the host".into(),
+            });
+            forget(shared, remote, &mut conversation.admitted);
+        } else if !present {
+            gone.push(*who);
         }
     }
-}
 
-/// Answer handshakes until one completes, or until it is time to ask the server
-/// where the other side has got to.
-///
-/// Taken in slices and repeated, which costs nothing: the initiator repeats its
-/// first message until it is answered, so a slice that expires only means
-/// another chance to notice the room closing.
-fn answer_handshake(
-    shared: &Shared,
-    remote: &Remote,
-    rendezvous: &Rendezvous,
-    inbox: &wire::Inbox,
-) -> Option<(PeerId, Session)> {
-    let deadline = Instant::now() + HANDSHAKE_PATIENCE;
-    while remote.open(shared) && Instant::now() < deadline {
-        if let Ok(settled) =
-            wire::handshake_responder(rendezvous, inbox, &shared.cfg.key, REMOTE_SLICE)
-        {
-            return Some(settled);
+    for who in gone {
+        if let Some(mut conversation) = talking.remove(&who) {
+            forget(shared, remote, &mut conversation.admitted);
         }
     }
-    None
-}
-
-/// One remote receiver's conversation, from its join to its goodbye.
-///
-/// Returns `true` when the receiver started again and wants a fresh handshake,
-/// and `false` when there is nothing further to say to it.
-fn serve_remote(
-    shared: &Arc<Shared>,
-    remote: &Remote,
-    link: &Arc<wire::Link>,
-    inbox: &wire::Inbox,
-) -> bool {
-    let mut admitted: Option<u64> = None;
-
-    let restart = loop {
-        if !remote.open(shared) {
-            break false;
-        }
-
-        // The host may have removed the receiver, and the receiver may have
-        // stopped speaking. Both are noticed here rather than on its next
-        // message, which is exactly the thing that may never come.
-        if let Some(id) = admitted {
-            let (present, removed) = {
-                let peers = shared.peers.lock().unwrap();
-                match peers.get(&id) {
-                    Some(p) => (p.last_seen.elapsed() < CONTROL_TIMEOUT, p.evicted),
-                    None => (false, false),
-                }
-            };
-            if removed {
-                let _ = link.send_control(&Response::Closed {
-                    reason: "removed by the host".into(),
-                });
-            }
-            if removed || !present {
-                forget(shared, remote, &mut admitted);
-                continue;
-            }
-        }
-
-        // Only this receiver's turn. Anything from anybody else is put back for
-        // whoever is serving them.
-        match inbox.recv_from(link.peer(), REMOTE_SLICE) {
-            // Nothing said. Round again, so the checks above still happen.
-            None => continue,
-            // New ephemeral keys, which means nothing sealed under the old
-            // session can be read any more. The conversation starts over.
-            Some(Incoming::Handshake(_)) => break true,
-            // A host has no use for audio and a receiver sends none, so this is
-            // somebody else's packet or one left over from a session that has
-            // already ended.
-            Some(Incoming::Audio(_)) => continue,
-            Some(Incoming::Control { counter, body }) => {
-                // Anything that will not open was not sealed by this receiver,
-                // and gets no answer: a reply is a way of telling somebody
-                // guessing that they have found a room.
-                let Ok(request) = link.open_control::<Request>(counter, &body) else {
-                    continue;
-                };
-                match request {
-                    // The port a remote receiver offers is meaningless here.
-                    // Its audio goes back down the link, which is the only path
-                    // to it that exists.
-                    Request::Join {
-                        name,
-                        protocol: version,
-                        ..
-                    } => join_remote(shared, remote, link, &mut admitted, &name, version),
-                    Request::Report(report) => {
-                        let Some(id) = admitted else { continue };
-                        if let Some(p) = shared.peers.lock().unwrap().get_mut(&id) {
-                            p.report = report;
-                            p.last_seen = Instant::now();
-                        }
-                        let _ = link.send_control(&Response::Ack);
-                    }
-                    Request::Leave => break false,
-                }
-            }
-        }
-    };
-
-    forget(shared, remote, &mut admitted);
-    restart
 }
 
 /// Let a remote receiver in, or say why not.
@@ -1270,7 +1373,7 @@ fn join_remote(
         }
     }
 
-    if remote.is_evicted() {
+    if remote.is_evicted(link.peer()) {
         let _ = link.send_control(&Response::Refused {
             reason: "removed by the host".into(),
         });
@@ -1290,7 +1393,7 @@ fn join_remote(
         id,
         Peer {
             id,
-            name: display.clone(),
+            name: display,
             route,
             session,
             joined: now,
@@ -1309,22 +1412,37 @@ fn join_remote(
     }
 
     *admitted = Some(id);
-    *remote.peer.lock().unwrap() = Some(display);
-    remote.say("connected");
+    name_listeners(shared, remote);
 }
 
-/// Drop the remote receiver, so the audio thread stops sending to it and the
+/// Drop a remote receiver, so the audio thread stops sending to it and the
 /// status stops naming it.
 fn forget(shared: &Shared, remote: &Remote, admitted: &mut Option<u64>) {
     if let Some(id) = admitted.take() {
         shared.peers.lock().unwrap().remove(&id);
     }
-    *remote.peer.lock().unwrap() = None;
-    // Only while the room is still open to the internet: a room being closed
-    // has already had the last word on what its state is.
-    if remote.open(shared) {
-        remote.say("waiting");
-    }
+    name_listeners(shared, remote);
+}
+
+/// Say who is listening from outside, in the space a status line has.
+///
+/// One of them is worth naming. Five of them are a number: a status is read at
+/// a glance, and the receivers panel below has every name in it anyway.
+fn name_listeners(shared: &Shared, remote: &Remote) {
+    let names: Vec<String> = shared
+        .peers
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|peer| matches!(peer.route, Route::Punched(_)))
+        .map(|peer| peer.name.clone())
+        .collect();
+
+    *remote.peer.lock().unwrap() = match names.len() {
+        0 => None,
+        1 => names.into_iter().next(),
+        several => Some(format!("{several} listening")),
+    };
 }
 
 #[cfg(test)]
