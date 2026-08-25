@@ -4,6 +4,8 @@ Windows plays to one output device at a time, and remaps nothing. This does
 both: it mirrors one device's audio to as many outputs as you like, processes
 it on the way through, and remaps your keyboard.
 
+Built by **Golden Salman** at **GS Minds**.
+
 | | |
 | --- | --- |
 | **GUI** | `target/release/audio-multiout-gui.exe` — Tauri desktop app |
@@ -291,6 +293,39 @@ audio with nothing to click.
 Devices are remembered **by name**, so unplugging a headset and plugging it
 into another port still matches. A remembered device that is missing at launch
 is skipped, and the rest still start.
+
+## Updates
+
+The **About** page says who made this, what this particular build is, and
+whether there is a newer one. It is the only page that talks to the internet,
+and only about releases.
+
+A check is one request to `api.github.com` for the newest release of
+[Salman23lol/audio-multiout](https://github.com/Salman23lol/audio-multiout). It
+runs once at launch — the switch on the About page turns that off, and with it
+off nothing here reaches the network unless **Check now** is pressed. Nothing
+about you or the machine is sent: it is a `GET` of a public release list, over
+the `curl` Windows has shipped since 10/1803, which is also what fetches the
+virtual cable. An HTTP stack and a TLS root store are a lot to link in for one
+JSON document.
+
+Versions are compared as numbers, component by component, so `0.10.0` is newer
+than `0.9.0`. A pre-release tag counts as the version it precedes, so `1.0.0`
+is never offered `1.0.0-rc2` as an upgrade. A repository with no releases is an
+answer — "none published yet" — not an error, and reads differently on the page
+from "GitHub could not be reached", which is also shown, with the reason.
+
+**There is no self-updater, deliberately.** A program cannot replace the binary
+it is currently executing without a helper process, a restart and a way to undo
+a half-finished swap — and this ships both as an installer and as a loose exe,
+so there is no single right way to do it. When there is a newer release the
+page shows its tag, its date, its notes as published and which installer is
+attached, and the button opens the release page. Downloading and installing
+stays somewhere you can watch it happen.
+
+When an update is waiting, the sidebar puts a dot on **About** and the status
+bar offers it by version. That is the whole of the notification: a version
+number is not an emergency.
 
 ## Appearance
 

@@ -32,20 +32,20 @@
 }
 
 :root {
-  --bg: #080b10;
-  --sidebar: #0b0f16;
-  --panel: #0e131b;
-  --panel-2: #131a24;
-  --raised: #172030;
-  --line: #1c2634;
-  --line-soft: #161f2b;
+  --bg: #070a10;
+  --sidebar: #0a0e16;
+  --panel: #0d121b;
+  --panel-2: #121926;
+  --raised: #1a2333;
+  --line: #202b3d;
+  --line-soft: #18202e;
 
-  --text: #e8edf5;
-  --text-dim: #94a3b8;
+  --text: #eaeff8;
+  --text-dim: #94a5bd;
   --text-faint: #64748b;
 
   --blue: #3b82f6;
-  --blue-bright: #60a5fa;
+  --blue-bright: #7cb0ff;
   --green: #22c55e;
   --green-bright: #4ade80;
   --purple: #a855f7;
@@ -73,8 +73,12 @@
 
 html, body { height: 100%; margin: 0; overflow: hidden; }
 
+/* The ground colour belongs to html, not body. A background on body is
+   propagated to the canvas and painted over everything behind the content,
+   which would swallow the light each theme puts there. */
+html { background: var(--bg); }
+
 body {
-  background: var(--bg);
   color: var(--text);
   font: 13px/1.5 "Space Grotesk", "Segoe UI", system-ui, -apple-system, sans-serif;
   /* A geometric face with tall figures; smoothing keeps it crisp at UI sizes. */
@@ -90,7 +94,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 6px; border: 3px solid var(--bg); }
-::-webkit-scrollbar-thumb:hover { background: #2b3a4d; }
+::-webkit-scrollbar-thumb:hover { background: var(--raised); }
 
 /* ============================================================== title bar */
 
@@ -125,11 +129,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
   display: block;
   width: 29px;
   height: 29px;
-  filter: drop-shadow(0 0 5px rgba(96, 165, 250, 0.28));
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--blue-bright) 40%, transparent));
 }
 .brand-copy { min-width: 0; }
 .brand .name {
-  color: #f5f8fc;
+  color: var(--text);
   font-size: 14.5px;
   font-weight: 500;
   letter-spacing: -0.02em;
@@ -353,7 +357,7 @@ button.seg:hover { background: var(--panel-2); color: var(--text); }
   min-width: 0;
 }
 .select .grow { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
-.select:hover { border-color: #2a394f; }
+.select:hover { border-color: color-mix(in srgb, var(--text-faint) 45%, var(--line)); }
 
 .btn {
   display: inline-flex;
@@ -367,11 +371,11 @@ button.seg:hover { background: var(--panel-2); color: var(--text); }
   font-size: 12.5px;
   white-space: nowrap;
 }
-.btn:hover { background: var(--raised); border-color: #2a394f; }
+.btn:hover { background: var(--raised); border-color: color-mix(in srgb, var(--text-faint) 45%, var(--line)); }
 .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 500; }
-.btn.primary:hover { background: #4f8ef7; }
+.btn.primary:hover { background: var(--blue-bright); border-color: var(--blue-bright); }
 .btn.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 35%, var(--panel)); background: color-mix(in srgb, var(--red) 12%, var(--panel)); }
-.btn.danger:hover { background: #2a1618; border-color: var(--red); }
+.btn.danger:hover { background: color-mix(in srgb, var(--red) 22%, var(--panel)); border-color: var(--red); }
 .btn.sm { padding: 6px 11px; font-size: 12px; }
 
 .stat {
@@ -769,6 +773,9 @@ button.seg:hover { background: var(--panel-2); color: var(--text); }
 .statusbar .grow { flex: 1; }
 .statusbar .item { display: flex; align-items: center; gap: 8px; background: none; border: none; }
 .statusbar button.item:hover { color: var(--text-dim); }
+/* The one status-bar item that is ever news rather than a label. */
+.statusbar button.item.has-news { color: var(--green-bright); }
+.statusbar button.item.has-news:hover { color: var(--green-bright); }
 
 .switch {
   width: 34px; height: 19px;
@@ -909,44 +916,8 @@ input[type="range"] { accent-color: var(--blue); }
 .transport { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 16px; }
 .transport .btn { flex: 1; justify-content: center; min-width: 104px; }
 
-/* One row per device: tick it, and its live level is right there. */
-.out-row {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 10px 12px;
-  margin-bottom: 7px;
-  background: var(--panel-2);
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-}
-.out-row:hover { border-color: var(--line); }
-.out-row.on { background: #0f2036; border-color: #1d3a5c; }
-.out-row.is-source { opacity: 0.55; cursor: default; }
-.out-row:last-child { margin-bottom: 0; }
-
-.out-ico {
-  width: 30px; height: 30px; flex: none;
-  border-radius: 7px;
-  background: var(--raised);
-  display: grid; place-items: center;
-  color: var(--text-dim);
-}
-.out-row.on .out-ico { background: #14304f; color: var(--blue-bright); }
-
-.out-body { flex: 1; min-width: 0; }
-.out-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.out-name {
-  font-size: 12.5px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.out-sub { font-size: 10.5px; color: var(--text-faint); margin-top: 1px; }
-
-.out-meter { display: flex; align-items: center; gap: 9px; margin-top: 6px; }
+/* The live level meter: an output card's, and the room microphone's. */
+.out-meter { display: flex; align-items: center; gap: 9px; margin-top: 8px; }
 .out-meter .bar { flex: 1; margin-top: 0; }
 .out-meter .db {
   flex: none;
@@ -956,7 +927,6 @@ input[type="range"] { accent-color: var(--blue); }
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
 }
-.out-meter.idle .bar { opacity: 0.4; }
 
 /* ==================================================== custom dropdown ==== */
 
@@ -1113,43 +1083,41 @@ input[type="range"] { accent-color: var(--blue); }
   .eq-fx { width: auto; }
 }
 
-/* per-device volume, mute and delay */
+/* Per-device mute, volume and delay: a fixed three-column row so the controls
+   land in the same place on every card, and the two steppers split whatever
+   width the card has rather than fighting the labels for it. */
 .dev-ctl {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+  align-items: end;
   gap: 8px;
-  margin-top: 8px;
-  padding-top: 8px;
+  margin-top: 11px;
+  padding-top: 10px;
   border-top: 1px solid var(--line-soft);
   cursor: default;
 }
+.dev-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.dev-field-label {
+  font-size: 9px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-faint);
+  padding-left: 1px;
+}
 .dev-mute {
-  width: 26px; height: 24px;
-  flex: none;
+  width: 32px; height: 30px;
   display: grid; place-items: center;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--panel);
   color: var(--text-dim);
 }
-.dev-mute:hover { color: var(--text); border-color: #2a394f; }
-.dev-mute.on { color: #fca5a5; border-color: #4a2222; background: #1d1113; }
-
-.dev-num {
-  flex: none;
-  width: 46px;
-  font-size: 10.5px;
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-.dev-sep {
-  flex: none;
-  font-size: 10px;
-  color: var(--text-faint);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  padding-left: 4px;
+.dev-mute:hover { color: var(--text); border-color: color-mix(in srgb, var(--blue) 30%, var(--line)); }
+.dev-mute.on {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  background: color-mix(in srgb, var(--red) 12%, var(--panel));
 }
 
 /* ================================================= audio page (redesign) === */
@@ -1248,16 +1216,26 @@ input[type="range"] { accent-color: var(--blue); }
   color: var(--text-faint);
 }
 
-/* ---------------------------------------------------------- output cards -- */
+/* ---------------------------------------------------------- output cards --
+ *
+ * A card is one line while it is quiet and grows a meter and its controls once
+ * audio is actually going there. The grid does not stretch the quiet ones to
+ * match, so a row reads as "this one is playing" without needing to be told.
+ */
 
+/* Columns rather than a grid, because the cards are deliberately different
+   heights: a grid row is as tall as its tallest card, so one playing output
+   would leave a band of empty panel beside every quiet one next to it. Columns
+   pack each card under the one above it instead. */
 .out-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 10px;
+  columns: 272px;
+  column-gap: 10px;
 }
-
 .out-card {
-  padding: 12px;
+  /* A card must never be split down the middle of a column break. */
+  break-inside: avoid;
+  margin-bottom: 10px;
+  padding: 11px 12px;
   background: var(--panel-2);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
@@ -1265,10 +1243,18 @@ input[type="range"] { accent-color: var(--blue); }
 }
 .out-card:hover { border-color: var(--line); }
 .out-card.on {
-  background: linear-gradient(165deg, #10233a 0%, var(--panel-2) 75%);
-  border-color: #1d3a5c;
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--blue) 14%, var(--panel-2)) 0%,
+    var(--panel-2) 78%
+  );
+  border-color: color-mix(in srgb, var(--blue) 34%, var(--line));
 }
-.out-card.is-source { opacity: 0.55; }
+/* The one card that is carrying audio right now gets an edge the others do
+   not, so a ticked-but-idle card is not mistaken for a working one. */
+.out-card.on.live { box-shadow: inset 2px 0 0 var(--blue-bright); }
+.out-card.is-source { opacity: 0.68; }
+.out-card.is-source:hover { border-color: transparent; }
 
 .out-card-top { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .out-card.is-source .out-card-top { cursor: default; }
@@ -1281,23 +1267,39 @@ input[type="range"] { accent-color: var(--blue); }
   display: grid; place-items: center;
   color: var(--text-dim);
 }
-.out-card.on .out-ico { background: #14304f; color: var(--blue-bright); }
+.out-card.on .out-ico {
+  background: color-mix(in srgb, var(--blue) 24%, var(--raised));
+  color: var(--blue-bright);
+}
 
 .out-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .out-name {
   font-size: 12.5px; font-weight: 500;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.out-sub { font-size: 10.5px; color: var(--text-faint); margin-top: 1px; }
+.out-sub { font-size: 10.5px; color: var(--text-faint); margin-top: 2px; }
 
-.out-meter { display: flex; align-items: center; gap: 9px; margin-top: 10px; }
-.out-meter .bar { flex: 1; margin-top: 0; }
-.out-meter .db {
-  flex: none; width: 58px; text-align: right;
-  font-size: 10.5px; color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
+/* Tags and the state word live on the right edge, clear of the name. */
+.out-marks { display: flex; align-items: center; gap: 5px; flex: none; }
+.out-state {
+  flex: none;
+  font-size: 9px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-faint);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 8px;
 }
-.out-meter.idle .bar { opacity: 0.35; }
+.out-state.wait {
+  color: var(--amber-bright);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+}
+
+.out-card .out-meter { margin-top: 11px; }
+.out-card .out-meter .bar { height: 7px; }
+.out-card .out-meter .db { color: var(--text-dim); }
 
 /* ----------------------------------------------------------- eq curve ----- */
 
@@ -1922,9 +1924,9 @@ input[type="range"] { accent-color: var(--blue); }
   font-size: 12.5px;
 }
 
-/* In a row of device controls the value is the widest part, so it may shrink. */
-.dev-ctl .stepper { min-width: 0; }
-.dev-ctl .stepper-value { min-width: 52px; font-size: 11px; }
+/* In a row of device controls the column sets the width, not the number. */
+.dev-ctl .stepper { width: 100%; min-width: 0; height: 30px; }
+.dev-ctl .stepper-value { flex: 1; min-width: 0; font-size: 11px; padding: 0 2px; }
 .fx-row .stepper { width: 100%; }
 .fx-row .stepper .stepper-value { flex: 1; }
 
@@ -2379,3 +2381,321 @@ body.mini { background: var(--panel); }
 
 /* The caveat, folded away behind its question mark. */
 .flow-note { display: flex; align-items: center; gap: 9px; }
+
+/* ==================================================== about ============= */
+
+.about-page { display: flex; flex-direction: column; gap: 16px; }
+/* The sub-lines under a heading here are one line each, not a whole empty
+   panel, so they do not want the padding an empty panel is given. */
+.about-page .empty,
+.update-state .empty { padding: 3px 0 0; font-size: 11px; line-height: 1.45; }
+/* A spec table that opens a panel needs no rule of its own: the panel head has
+   already drawn one directly above it. */
+.about-page .panel-body > .spec-table:first-child { margin-top: 0; border-top: none; }
+
+/* --- who and what -------------------------------------------------------- */
+
+.about-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background:
+    radial-gradient(900px 240px at 8% 0%, color-mix(in srgb, var(--blue) 12%, transparent), transparent 70%),
+    var(--panel);
+}
+.about-mark {
+  flex: none;
+  width: 62px; height: 62px;
+  display: grid; place-items: center;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--blue) 28%, var(--line));
+  background: color-mix(in srgb, var(--blue) 12%, var(--panel-2));
+}
+.about-mark img { width: 34px; height: 34px; display: block; }
+.about-words { flex: 1; min-width: 0; }
+
+.about-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 9px; }
+.about-title h2 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-transform: none;
+}
+.about-ver {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+/* The version pill that is news rather than a fact. */
+.about-ver.new {
+  color: var(--green-bright);
+  border-color: color-mix(in srgb, var(--green) 45%, transparent);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.about-tagline {
+  margin-top: 7px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-dim);
+  max-width: 62ch;
+}
+
+.about-by {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 11px;
+  font-size: 12px;
+}
+.about-by-k { color: var(--text-faint); }
+.about-by-v { color: var(--text); font-weight: 500; }
+.about-by-dot { color: var(--text-faint); }
+
+.about-hero .act-row { margin-top: 15px; }
+
+.about-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.about-foot {
+  padding-top: 4px;
+  font-size: 11px;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+/* --- the update panel ---------------------------------------------------- */
+
+/* One row that says where things stand, coloured by which of the five states
+   it is in: not asked, asking, current, behind, or unreachable. */
+.update-state {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.update-ico {
+  flex: none;
+  width: 34px; height: 34px;
+  display: grid; place-items: center;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--text-dim);
+}
+.update-words { min-width: 0; }
+.update-line { font-size: 12.5px; font-weight: 500; }
+
+.update-state.ok { border-color: color-mix(in srgb, var(--green) 30%, var(--line)); }
+.update-state.ok .update-ico {
+  background: color-mix(in srgb, var(--green) 18%, var(--raised));
+  color: var(--green-bright);
+}
+.update-state.new {
+  border-color: color-mix(in srgb, var(--blue) 38%, var(--line));
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--blue) 13%, var(--panel-2)) 0%,
+    var(--panel-2) 78%
+  );
+}
+.update-state.new .update-ico {
+  background: color-mix(in srgb, var(--blue) 24%, var(--raised));
+  color: var(--blue-bright);
+}
+.update-state.bad { border-color: color-mix(in srgb, var(--red) 32%, var(--line)); }
+.update-state.bad .update-ico {
+  background: color-mix(in srgb, var(--red) 15%, var(--raised));
+  color: var(--red);
+}
+/* The check is the one thing here that takes time, so it is the one thing that
+   moves while it is happening. */
+.update-state.busy .update-ico svg { animation: spin 1.1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.release {
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.release-head { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.release-tag {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--blue-bright);
+  border: 1px solid color-mix(in srgb, var(--blue) 40%, transparent);
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+.release-name { font-size: 13px; font-weight: 500; }
+
+/* The release body, as published: somebody wrote those line breaks, so it
+   keeps them, and it scrolls rather than making the panel as long as it is. */
+.release-notes {
+  margin: 11px 0 0;
+  padding: 11px 12px;
+  max-height: 210px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.release-asset { margin-top: 10px; font-size: 11px; color: var(--text-dim); }
+
+.update-pref {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.update-pref .switch { margin-top: 1px; }
+.update-pref-words { min-width: 0; }
+
+/* --- maker and build ----------------------------------------------------- */
+
+.maker-list { display: flex; flex-direction: column; }
+.maker-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+}
+.maker-row:last-child { border-bottom: none; }
+.maker-row .k { color: var(--text-faint); flex: none; }
+.maker-row .v {
+  color: var(--text);
+  text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A value that is also a link. Underlined on hover only, so a column of these
+   does not read as a wall of links. */
+.linkish {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--blue-bright);
+  text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.linkish:hover { text-decoration: underline; }
+
+/* A path is worth showing only next to the thing that opens it. */
+.path-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-top: 10px;
+  padding: 10px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.path-words { flex: 1; min-width: 0; }
+.path-words .k {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--text-faint);
+}
+/* Clipped from the left: the end of a path says which folder, the start says
+   which drive, and only one of those is worth the width. */
+.path {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+/* --- what it does, and what it is built on ------------------------------- */
+
+.cap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 11px;
+}
+.cap {
+  padding: 13px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+.cap-head { display: flex; align-items: center; gap: 9px; }
+.cap-ico {
+  flex: none;
+  width: 26px; height: 26px;
+  display: grid; place-items: center;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--blue) 16%, var(--raised));
+  color: var(--blue-bright);
+}
+.cap-title { font-size: 12.5px; font-weight: 500; }
+.cap-text { margin-top: 8px; font-size: 11px; line-height: 1.55; color: var(--text-faint); }
+
+.credit-list { display: flex; flex-direction: column; }
+.credit {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) 1fr;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.credit:last-child { border-bottom: none; }
+.credit-name { font-size: 12px; font-weight: 500; }
+.credit-what { font-size: 11px; line-height: 1.5; color: var(--text-faint); }
+
+@media (max-width: 620px) {
+  .credit { grid-template-columns: 1fr; gap: 3px; }
+}
+
+/* A newer release is the only thing the sidebar ever announces unprompted. */
+.nav-item.has-news { position: relative; }
+.nav-item.has-news::after {
+  content: "";
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--green-bright);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 22%, transparent);
+}
+.nav-item.active.has-news::after { background: #fff; box-shadow: none; }

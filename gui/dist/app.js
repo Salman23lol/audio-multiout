@@ -56,6 +56,11 @@ const S = {
   removePick: { startup: true, shortcuts: true, config: false },
   removeConfirm: false,
   removeResults: null,
+  // What the last update check found, whether one is running, and why the
+  // last one failed. Kept apart: an error must not erase the answer before it.
+  update: null,
+  updateBusy: false,
+  updateError: null,
   profileIndex: 0,
   selectedKey: "F5",
   selectedDevices: new Set(),
@@ -427,6 +432,7 @@ function stateSignature() {
     S.appSessions, roomsSignature(), S.vin, S.cableStage,
     [...S.roomHints], S.roomKeyShown, S.roomSetup, roomTab,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
+    S.update, S.updateBusy, S.updateError,
   ]);
 }
 
@@ -492,17 +498,17 @@ const countTapHold = () =>
 
 const THEMES = [
   { id: "midnight", name: "Midnight",
-    note: "Deep navy, quiet blue light. The calm default.",
-    swatch: ["#080b10", "#131a24", "#3b82f6", "#60a5fa", "#4ade80"] },
+    note: "Deep navy, lit by one cold lamp at the top-left. The calm default.",
+    swatch: ["#070a10", "#121926", "#3b82f6", "#7cb0ff", "#4ade80"] },
   { id: "graphite", name: "Graphite",
-    note: "Monochrome and mechanical. Square corners, and motion that takes no time at all.",
-    swatch: ["#0d0d0d", "#1c1c1c", "#6f6f6f", "#d4d4d4", "#ffffff"] },
+    note: "Monochrome instrument. Square corners, motion that takes no time, and a drafting grid behind it.",
+    swatch: ["#0a0a0a", "#191919", "#6b6b6b", "#d4d4d4", "#6fce93"] },
   { id: "nord", name: "Nord",
-    note: "Arctic and desaturated. Panels are frosted glass that blurs what is behind them.",
-    swatch: ["#2e3440", "#3b4252", "#5e81ac", "#88c0d0", "#a3be8c"] },
+    note: "Polar night with an aurora drifting behind the glass.",
+    swatch: ["#0f141d", "#1e2839", "#3d87b8", "#8ad3e8", "#8ecb78"] },
   { id: "daylight", name: "Daylight",
-    note: "The light one. Real shadows, and surfaces that lift under the pointer.",
-    swatch: ["#eef1f6", "#ffffff", "#2563eb", "#7c3aed", "#16a34a"] },
+    note: "Warm paper by a window. Real shadows, and surfaces that lift under the pointer.",
+    swatch: ["#f1efeb", "#ffffff", "#4f46e5", "#9333ea", "#0f9960"] },
   { id: "synthwave", name: "Synthwave",
     note: "Neon on violet, with a scanline crossing the window.",
     swatch: ["#14082a", "#251349", "#b14aff", "#ff2d95", "#00f0b5"] },
@@ -587,6 +593,7 @@ function renderNav() {
     for (const b of nav.querySelectorAll("[data-view]")) {
       b.classList.toggle("active", b.dataset.view === S.view);
     }
+    paintUpdateBadge(nav);
     return;
   }
   nav.dataset.built = "1";
@@ -608,10 +615,24 @@ function renderNav() {
       nav.append(b);
     }
   }
+  paintUpdateBadge(nav);
   paintIcons(nav);
 }
 
 /* --------------------------------------------------------------- panels */
+
+/// A dot on About when there is a newer release.
+///
+/// The sidebar is built once and never rebuilt, so this is a class toggled on
+/// an item that already exists — and it is the only place the news appears
+/// unprompted, because a modal about a version number is not an emergency.
+function paintUpdateBadge(nav) {
+  const item = nav.querySelector('[data-view="about"]');
+  if (!item) return;
+  const news = Boolean(S.update?.newer);
+  item.classList.toggle("has-news", news);
+  item.title = news ? `Version ${S.update.latest.version} is available` : "";
+}
 
 function panel(title, leadIcon, headExtras, body) {
   const head = el("div", "panel-head");
@@ -1729,9 +1750,14 @@ function outputsPanel() {
   const targets = S.devices.filter((d) => d.name !== src);
   const grid = h("div", "out-grid");
 
-  for (const d of S.devices) {
-    grid.append(outputCard(d, d.name === src));
-  }
+  // The source is the one card nobody can tick, so it goes last instead of
+  // sitting greyed out in the middle of the run of real choices. Ticked and
+  // unticked keep device order between them: re-sorting on every toggle would
+  // slide a card out from under the pointer that just clicked it.
+  for (const d of targets) grid.append(outputCard(d, false));
+  const source = S.devices.find((d) => d.name === src);
+  if (source) grid.append(outputCard(source, true));
+
   body.append(grid);
   if (!targets.length) {
     body.append(h("div", "empty", "No other output devices are available."));
@@ -1744,8 +1770,12 @@ function outputsPanel() {
 function outputCard(d, isSource) {
   const on = S.selectedDevices.has(d.name);
   const lvl = S.audio.levels.find((l) => l.name === d.name);
+  const live = Boolean(lvl);
 
-  const card = h("div", `out-card${on ? " on" : ""}${isSource ? " is-source" : ""}`);
+  const card = h(
+    "div",
+    `out-card${on ? " on" : ""}${live ? " live" : ""}${isSource ? " is-source" : ""}`,
+  );
 
   const top = h("label", "out-card-top");
   const box = document.createElement("input");
@@ -1761,34 +1791,46 @@ function outputCard(d, isSource) {
 
   const text = h("div", "out-text");
   const nameRow = h("div", "out-top");
-  nameRow.append(h("span", "out-name", d.name));
-  if (isSource) nameRow.append(h("span", "tag", "source"));
-  else if (lvl?.rate_converted) nameRow.append(h("span", "tag", "converted"));
+  const name = h("span", "out-name", d.name);
+  // Device names run long enough that the card always clips one, and the
+  // clipped half is usually the half that says which device it is.
+  name.title = d.name;
+  nameRow.append(name);
+  text.append(nameRow);
+  text.append(h("div", "out-sub", lvl?.detail || d.detail));
+  top.append(text);
+
+  // Tags and the on/off word share the right edge rather than trailing the
+  // name, so the name keeps every pixel of width the card can spare.
+  const marks = h("div", "out-marks");
+  if (isSource) marks.append(h("span", "tag", "source"));
+  else if (lvl?.rate_converted) marks.append(h("span", "tag", "converted"));
   // A cable is a destination nobody listens to: sending audio there is how you
   // feed another program, not how you hear anything. Saying so beats leaving
   // someone to tick it and wonder where the sound went.
   if (!isSource && S.vin?.cables.includes(d.name)) {
-    nameRow.append(h("span", "tag", "cable"));
+    marks.append(h("span", "tag", "cable"));
   }
-  text.append(nameRow);
-  text.append(h("div", "out-sub", lvl?.detail || d.detail));
-  top.append(text);
+  if (!live && !isSource) {
+    marks.append(h("span", `out-state${on ? " wait" : ""}`, on ? "waiting" : "off"));
+  }
+  if (marks.childElementCount) top.append(marks);
   card.append(top);
 
-  const meter = h("div", "out-meter");
-  const bar = h("div", "bar");
-  const fill = h("span");
-  bar.append(fill);
-  const db = h("span", "db", "—");
-  meter.append(bar, db);
-  card.append(meter);
+  // A meter and its controls only mean anything once audio is actually going
+  // there, so a quiet card is one line tall and the panel packs the quiet ones
+  // together instead of standing three empty rectangles beside the busy one.
+  if (live) {
+    const meter = h("div", "out-meter");
+    const bar = h("div", "bar");
+    const fill = h("span");
+    bar.append(fill);
+    const db = h("span", "db", "—");
+    meter.append(bar, db);
+    card.append(meter);
 
-  if (lvl) {
     meterRefs.set(d.name, { fill, db });
     card.append(deviceControls(d.name, lvl));
-  } else {
-    meter.classList.add("idle");
-    db.textContent = isSource ? "" : on ? "waiting" : "off";
   }
   return card;
 }
@@ -1805,35 +1847,39 @@ function deviceControls(name, lvl) {
   mute.append(icon(lvl.muted ? "speakerOff" : "speaker", 14));
   mute.title = lvl.muted ? "Unmute" : "Mute";
   mute.addEventListener("click", () => setTarget(name, { muted: !lvl.muted }));
-  wrap.append(mute);
+  wrap.append(devField("Mute", mute));
 
-  wrap.append(
-    stepper({
-      value: lvl.gain_pct,
-      min: 0,
-      max: 150,
-      step: 5,
-      format: (v) => `${v}%`,
-      disabled: lvl.muted,
-      title: "Volume",
-      onChange: (v) => setTarget(name, { gain: v / 100 }, true),
-    }),
-  );
+  wrap.append(devField("Volume", stepper({
+    value: lvl.gain_pct,
+    min: 0,
+    max: 150,
+    step: 5,
+    format: (v) => `${v}%`,
+    disabled: lvl.muted,
+    title: "Volume",
+    onChange: (v) => setTarget(name, { gain: v / 100 }, true),
+  })));
 
-  wrap.append(h("span", "dev-sep", "delay"));
-  wrap.append(
-    stepper({
-      value: lvl.delay_ms,
-      min: 0,
-      max: 300,
-      step: 5,
-      format: (v) => `${v} ms`,
-      title: "Hold this device back, to line it up with a slower one",
-      onChange: (v) => setTarget(name, { delay_ms: v }, true),
-    }),
-  );
+  wrap.append(devField("Delay", stepper({
+    value: lvl.delay_ms,
+    min: 0,
+    max: 300,
+    step: 5,
+    format: (v) => `${v} ms`,
+    title: "Hold this device back, to line it up with a slower one",
+    onChange: (v) => setTarget(name, { delay_ms: v }, true),
+  })));
 
   return wrap;
+}
+
+/// One control with its name over it. Both numbers on a card are a value in a
+/// box, and the word that told them apart used to be wedged between the two.
+function devField(label, control) {
+  const f = h("div", "dev-field");
+  f.append(h("span", "dev-field-label", label));
+  f.append(control);
+  return f;
 }
 
 let targetTimer = null;
@@ -2846,27 +2892,419 @@ function viewSettings() {
   return v;
 }
 
+/* ------------------------------------------------------------------ about
+ *
+ * Who made it, what build this is, and whether there is a newer one.
+ *
+ * The page used to be five rows of a spec table, which answered none of those
+ * questions: a version number on its own does not tell you whether it is the
+ * current version, and nothing on it said who to talk to when something broke.
+ */
+
+/// Everything the page says about who made this, in one place rather than
+/// scattered through the markup. The addresses themselves are not here: the
+/// backend owns those, so the page asks for a link by name and never gets to
+/// decide what a name points at.
+const MAKER = {
+  app: "Audio MultiOut",
+  author: "Golden Salman",
+  company: "GS Minds",
+  repo: "github.com/Salman23lol/audio-multiout",
+  year: "2026",
+};
+
+/// What the app does, said once, in the order the sidebar puts the pages in.
+/// Every line here is a claim the README stands behind — this panel is a
+/// summary of the app, not a pitch for it.
+const CAPABILITIES = [
+  ["speaker", "Mirrored outputs", "One device's audio to as many outputs as you like. Devices join and leave while audio is playing, without interrupting the others."],
+  ["sliders", "Equaliser and effects", "Ten ISO bands with a preamp, plus bass boost, clarity, widening, dynamics and ambience. The filters are IIR, so nothing but ambience adds latency."],
+  ["install", "Virtual input", "For a machine with one output, it installs VB-Audio's cable on request and puts the equaliser in front of everything Windows plays."],
+  ["keyboard", "Keyboard remapping", "Any key to any key, text, or nothing — with hold-to-switch layers, double taps, and a different map per application."],
+  ["apps", "Per-app audio", "Every program holding an audio stream, with a live indicator for what is actually making sound."],
+  ["globe", "Network rooms", "One machine hosts; others on the network play what it plays, each through an output of its own. Encrypted, and found without typing an address."],
+];
+
+/// Third-party work this is built on. Naming it is the least that is owed, and
+/// it is also the honest answer to "what is actually running on my machine".
+const CREDITS = [
+  ["Tauri + WebView2", "The desktop shell: a Rust backend and the browser engine Windows already ships."],
+  ["cpal", "Cross-platform audio device access, over WASAPI on Windows."],
+  ["snow + BLAKE2", "The Noise handshake and key derivation behind an encrypted room."],
+  ["VB-Audio CABLE", "The virtual audio driver, fetched from VB-Audio on request. Theirs, not ours — free for personal use."],
+  ["Space Grotesk", "The interface typeface, shipped as local files under the SIL Open Font License."],
+];
+
 function viewAbout() {
   const v = document.createDocumentFragment();
-  v.append(pageHead("About", "audio-multiout"));
+  v.append(pageHead("About", `${MAKER.app} — built by ${MAKER.author} at ${MAKER.company}`));
+
+  // The setup page reads the machine for its paths; this page shows a few of
+  // the same facts, so it asks for the same read rather than duplicating it.
+  if (!S.setup && !S.setupLoading && !S.setupTried) refreshSetup().then(render);
+
+  const page = h("div", "about-page");
+  page.append(aboutHero());
+  page.append(updatePanel());
+
+  const grid = h("div", "about-grid");
+  grid.append(makerPanel());
+  grid.append(buildPanel());
+  page.append(grid);
+
+  page.append(capabilityPanel());
+  page.append(creditsPanel());
+  page.append(h("div", "about-foot", `© ${MAKER.year} ${MAKER.company}. Made by ${MAKER.author}.`));
+  v.append(page);
+  return v;
+}
+
+/// The identity block: what this is, which version of it, and the three links
+/// somebody actually wants from an About page.
+function aboutHero() {
+  const box = h("div", "about-hero");
+
+  const mark = h("div", "about-mark");
+  const img = document.createElement("img");
+  img.src = "assets/multiout-mark.svg";
+  img.alt = "";
+  mark.append(img);
+  box.append(mark);
+
+  const words = h("div", "about-words");
+
+  const title = h("div", "about-title");
+  title.append(h("h2", null, MAKER.app));
+  title.append(h("span", "about-ver", `v${S.stats.version}`));
+  // The one thing an About page can tell you that the title bar cannot.
+  if (S.update?.newer && S.update.latest) {
+    const pill = h("span", "about-ver new", `v${S.update.latest.version} available`);
+    pill.title = "Shown by the update panel below";
+    title.append(pill);
+  }
+  words.append(title);
+
+  words.append(h("div", "about-tagline",
+    "Windows plays to one output device at a time, and remaps nothing. " +
+    "This does both."));
+
+  const by = h("div", "about-by");
+  by.append(h("span", "about-by-k", "Built by"));
+  by.append(h("span", "about-by-v", MAKER.author));
+  by.append(h("span", "about-by-dot", "·"));
+  by.append(h("span", "about-by-v", MAKER.company));
+  words.append(by);
+
+  const links = h("div", "act-row");
+  links.append(btn("btn", "Source on GitHub", () => openLink("github"), "github", 15));
+  links.append(btn("btn", "Releases", () => openLink("releases"), "cloud", 15));
+  links.append(btn("btn", "Report a problem", () => openLink("report"), "alert", 15));
+  words.append(links);
+
+  box.append(words);
+  return box;
+}
+
+/* ----------------------------------------------------------- the updates -- */
+
+/// Whether there is a newer release, and the plainest possible account of what
+/// is known and when it was learned.
+///
+/// Every state this panel can be in says something different: never asked, in
+/// the middle of asking, up to date as of a time, out of date with the release
+/// to hand, or unable to reach GitHub and why. "Check for updates" that
+/// silently does nothing is the failure this is written against.
+function updatePanel() {
   const body = h("div", "panel-body");
+  const u = S.update;
+  const busy = S.updateBusy;
+
+  // Five states, each with its own colour, its own icon and its own sentence.
+  // "No releases published yet" is one of them and is deliberately not an
+  // error: there is genuinely no newer version, which is a different thing
+  // from being unable to find out.
+  const mood = busy
+    ? "busy"
+    : S.updateError
+      ? "bad"
+      : u?.newer
+        ? "new"
+        : u?.latest
+          ? "ok"
+          : "";
+  const state = h("div", `update-state${mood ? ` ${mood}` : ""}`);
+
+  const ico = h("div", "update-ico");
+  ico.append(icon(
+    { busy: "refresh", bad: "alert", new: "cloud", ok: "check" }[mood] || "info",
+    18,
+  ));
+  state.append(ico);
+
+  const words = h("div", "update-words");
+  if (busy) {
+    words.append(h("div", "update-line", "Asking GitHub for the newest release…"));
+    words.append(h("div", "empty", "It gives up after fifteen seconds rather than hanging here."));
+  } else if (S.updateError) {
+    words.append(h("div", "update-line", "Could not check for updates"));
+    words.append(h("div", "empty", S.updateError));
+  } else if (u?.newer && u.latest) {
+    words.append(h("div", "update-line", `Version ${u.latest.version} is out — you are running ${u.current}`));
+    words.append(h("div", "empty", `Published ${u.latest.published || "recently"}. Checked at ${u.at}.`));
+  } else if (u?.latest) {
+    words.append(h("div", "update-line", `You are on the newest release, ${u.current}`));
+    words.append(h("div", "empty", `${u.latest.tag} is the newest published. Checked at ${u.at}.`));
+  } else if (u) {
+    words.append(h("div", "update-line", "No releases have been published yet"));
+    words.append(h("div", "empty",
+      `You are running ${u.current}, built from source. Checked at ${u.at}.`));
+  } else {
+    words.append(h("div", "update-line", "Not checked yet"));
+    words.append(h("div", "empty", `Releases are published at ${MAKER.repo}.`));
+  }
+  state.append(words);
+
+  state.append(h("div", "grow"));
+  const go = btn("btn primary sm", busy ? "Checking…" : "Check now", () => checkUpdates(), "refresh", 14);
+  go.disabled = busy;
+  state.append(go);
+  body.append(state);
+
+  // The release itself, when there is one worth showing. Notes are the release
+  // body verbatim: rewriting somebody's changelog into prose here would be a
+  // second version of it that can disagree with the first.
+  if (u?.newer && u.latest) {
+    const rel = h("div", "release");
+    const head = h("div", "release-head");
+    head.append(h("span", "release-tag", u.latest.tag));
+    head.append(h("span", "release-name", u.latest.name));
+    if (u.latest.prerelease) head.append(h("span", "tag", "pre-release"));
+    rel.append(head);
+
+    if (u.latest.notes) {
+      const notes = h("pre", "release-notes", u.latest.notes + (u.latest.notes_clipped ? "\n…" : ""));
+      rel.append(notes);
+    } else {
+      rel.append(h("div", "empty", "This release was published without notes."));
+    }
+
+    const act = h("div", "act-row");
+    act.append(btn("btn primary", "Open the release page", openRelease, "arrowRight", 15));
+    act.append(btn("btn", "All releases", () => openLink("releases"), "cloud", 15));
+    rel.append(act);
+
+    if (u.latest.download) {
+      rel.append(h("div", "release-asset",
+        `The release page carries ${u.latest.download.name} (${u.latest.download.size_mb.toFixed(1)} MB).`));
+    }
+    rel.append(h("div", "hint",
+      "Installing is a download and a run, not something this app does to " +
+      "itself: replacing a running program is the installer's job."));
+    body.append(rel);
+  }
+
+  // The one preference this panel owns. Phrased as what it does rather than
+  // what it is called, and honest that turning it off means no traffic at all.
+  const pref = h("label", "update-pref");
+  const sw = h("button", `switch${S.settings.check_updates ? " on" : ""}`);
+  sw.addEventListener("click", () => saveSettings("check_updates", !S.settings.check_updates));
+  pref.append(sw);
+  const pw = h("div", "update-pref-words");
+  pw.append(h("div", null, "Look for updates when the app starts"));
+  pw.append(h("div", "empty",
+    S.settings.check_updates
+      ? "One request to GitHub's release list at launch. Nothing is sent about you or this machine."
+      : "Off — nothing here reaches the network unless you press Check now."));
+  pref.append(pw);
+  body.append(pref);
+
+  return panel("UPDATES", "cloud", [
+    h("span", "count",
+      !u ? "not checked" : u.newer ? "update available" : u.latest ? "up to date" : "no releases yet"),
+  ], body);
+}
+
+/* -------------------------------------------------------------- the maker -- */
+
+function makerPanel() {
+  const body = h("div", "panel-body");
+
+  const rows = [
+    ["Developer", MAKER.author, "author", "Golden Salman's GitHub"],
+    ["Company", MAKER.company, null, null],
+    ["Source", MAKER.repo, "github", "The repository"],
+    ["Issues and requests", "GitHub Issues", "issues", "Open the issue tracker"],
+  ];
+
+  const list = h("div", "maker-list");
+  for (const [k, val, link, title] of rows) {
+    const row = h("div", "maker-row");
+    row.append(h("span", "k", k));
+    if (link) {
+      const a = h("button", "linkish", val);
+      a.title = title;
+      a.addEventListener("click", () => openLink(link));
+      row.append(a);
+    } else {
+      row.append(h("span", "v", val));
+    }
+    list.append(row);
+  }
+  body.append(list);
+
+  body.append(h("div", "hint",
+    `${MAKER.app} is a ${MAKER.company} project. It is written in Rust with a ` +
+    "web interface, ships as one executable with no service and no driver of " +
+    "its own, and keeps its settings in a single JSON file you can read."));
+
+  const act = h("div", "act-row");
+  act.append(btn("btn", "Read the manual", () => openLink("readme"), "info", 15));
+  act.append(btn("btn", "Community", () => openLink("discord"), "discord", 15));
+  body.append(act);
+
+  return panel("WHO MADE THIS", "info", [], body);
+}
+
+/* -------------------------------------------------------------- the build -- */
+
+/// The facts about this particular copy, including where it keeps its things.
+/// A path shown without a way to open it is a path somebody has to retype.
+function buildPanel() {
+  const body = h("div", "panel-body");
+  const setup = S.setup;
+
   const spec = h("div", "spec-table");
   for (const [k, val, live] of [
     ["Version", S.stats.version],
+    ["Build", setup ? (setup.install_kind === "installed" ? "Installed" : "Portable — a loose executable") : "…"],
     ["Audio engine", "WASAPI loopback capture, per-device ring buffers"],
-    ["Keyboard engine", "WH_KEYBOARD_LL hook with layers and per-app profiles"],
+    ["Keyboard engine", "WH_KEYBOARD_LL hook, layers and per-app profiles"],
     ["Uptime", LIVE.uptime(), "uptime"],
     ["Memory", LIVE.memory(), "memory"],
+    ["CPU", LIVE.cpu(), "cpu"],
   ]) {
     const r = h("div", "spec-row");
-    const v = h("span", "v", val);
-    if (live) v.dataset.live = live;
-    r.append(h("span", "k", k), v);
+    const cell = h("span", "v", val);
+    if (live) cell.dataset.live = live;
+    r.append(h("span", "k", k), cell);
     spec.append(r);
   }
   body.append(spec);
-  v.append(panel("ABOUT", "info", [], body));
-  return v;
+
+  if (setup) {
+    for (const [label, path] of [["Program", setup.exe], ["Settings", setup.config_dir]]) {
+      if (!path) continue;
+      const row = h("div", "path-row");
+      const words = h("div", "path-words");
+      words.append(h("div", "k", label));
+      const p = h("div", "path", path);
+      p.title = path;
+      words.append(p);
+      row.append(words);
+      row.append(btn("btn sm", "Open", () => reveal(path), "folder", 13));
+      body.append(row);
+    }
+  }
+
+  return panel("THIS BUILD", "chip", [], body);
+}
+
+/* ------------------------------------------------------------ what it does -- */
+
+function capabilityPanel() {
+  const body = h("div", "panel-body");
+  const grid = h("div", "cap-grid");
+  for (const [ico, title, text] of CAPABILITIES) {
+    const card = h("div", "cap");
+    const head = h("div", "cap-head");
+    const box = h("div", "cap-ico");
+    box.append(icon(ico, 15));
+    head.append(box);
+    head.append(h("span", "cap-title", title));
+    card.append(head);
+    card.append(h("div", "cap-text", text));
+    grid.append(card);
+  }
+  body.append(grid);
+  return panel("WHAT IT DOES", "wave", [], body);
+}
+
+function creditsPanel() {
+  const body = h("div", "panel-body");
+  const list = h("div", "credit-list");
+  for (const [name, what] of CREDITS) {
+    const row = h("div", "credit");
+    row.append(h("div", "credit-name", name));
+    row.append(h("div", "credit-what", what));
+    list.append(row);
+  }
+  body.append(list);
+  body.append(h("div", "hint",
+    "Windows itself supplies the rest: WASAPI for audio, the low-level " +
+    "keyboard hook for remapping, and the curl that fetches an update check."));
+  return panel("BUILT ON", "layers", [], body);
+}
+
+/* ---------------------------------------------------------- update checks --
+ *
+ * The check is one call to the backend, which is one request to GitHub's
+ * release list. It is written to be safe to call from anywhere — the chrome
+ * calls it on launch and from the status bar, the About page calls it from a
+ * button — so it holds its own busy flag and never runs twice at once.
+ */
+
+/// Ask what the newest release is.
+///
+/// `quiet` is for the check that runs by itself at launch: a machine with no
+/// network on it must not be told so by a toast nobody asked for. A check
+/// somebody pressed a button for always says how it went.
+async function checkUpdates(quiet = false) {
+  if (S.updateBusy) return S.update;
+  S.updateBusy = true;
+  S.updateError = null;
+  render();
+  try {
+    S.update = await invoke("check_update");
+    S.updateError = null;
+    if (!quiet) {
+      say(
+        S.update.newer
+          ? `Version ${S.update.latest.version} is available — see About.`
+          : S.update.latest
+            ? `You are on the newest release, ${S.update.current}.`
+            : "No releases have been published yet.",
+        !S.update.newer,
+      );
+    }
+  } catch (e) {
+    S.updateError = String(e);
+    if (!quiet) say(`Could not check for updates: ${S.updateError}`);
+  } finally {
+    S.updateBusy = false;
+    render();
+  }
+  return S.update;
+}
+
+/// Open the release page for what the last check found. The address lives in
+/// the backend, so nothing here can point it somewhere else.
+async function openRelease() {
+  try {
+    await invoke("open_release");
+  } catch (e) {
+    say(String(e));
+  }
+}
+
+/// Open one of the app's own links, by name rather than by address.
+async function openLink(what) {
+  try {
+    await invoke("open_link", { what });
+  } catch (e) {
+    // "no community invite has been published yet" is an answer, not a fault,
+    // and the backend is the one place that knows which links exist.
+    say(String(e));
+  }
 }
 
 /* ----------------------------------------------------- setup & uninstall
@@ -3557,6 +3995,7 @@ async function saveSettings(key, value) {
       startWithWindows: next.start_with_windows,
       autoMirror: next.auto_mirror,
       startHidden: next.start_hidden,
+      checkUpdates: next.check_updates,
     });
     S.message = null;
   } catch (e) {
@@ -4789,7 +5228,22 @@ function render() {
   }
 
   document.getElementById("sb-version").textContent =
-    `Audio MultiOut v${S.stats.version || "?"}`;
+    `${MAKER.app} v${S.stats.version || "?"} · ${MAKER.company}`;
+
+  // The status bar carries the news too, because the sidebar dot is only news
+  // to somebody already looking at the sidebar.
+  const upd = document.getElementById("sb-updates");
+  upd.textContent = "";
+  upd.append(icon("cloud", 15));
+  upd.append(h("span", null,
+    S.updateBusy
+      ? "Checking…"
+      : S.update?.newer
+        ? `Update to v${S.update.latest.version}`
+        : "Check for Updates"));
+  upd.classList.toggle("has-news", Boolean(S.update?.newer));
+  paintIcons(upd);
+
   document.getElementById("sw-startup").className =
     `switch${S.settings.start_with_windows ? " on" : ""}`;
   document.getElementById("sw-tray").className =
@@ -4817,8 +5271,12 @@ function wireChrome() {
   // you can read this, the window is already in front.
   document.getElementById("seg-tray").addEventListener("click", () =>
     invoke("win_hide").catch((e) => say(`Could not hide the window: ${e}`)));
-  document.getElementById("sb-updates").addEventListener("click", () =>
-    say("You are running the latest local build.", true));
+  // Both update buttons run the same real check and then show the page that
+  // has the answer on it, rather than each inventing a reply of its own.
+  document.getElementById("sb-updates").addEventListener("click", () => {
+    S.view = "about";
+    checkUpdates();
+  });
   document.getElementById("sw-startup").addEventListener("click", () =>
     saveSettings("start_with_windows", !S.settings.start_with_windows));
   document.getElementById("sw-tray").addEventListener("click", () =>
@@ -4826,12 +5284,12 @@ function wireChrome() {
   for (const b of document.querySelectorAll("[data-link]")) {
     b.addEventListener("click", () => {
       const what = b.dataset.link;
-      say(
-        what === "updates"
-          ? "You are running the latest local build."
-          : `No ${what} link is configured for this build.`,
-        what === "updates",
-      );
+      if (what === "updates") {
+        S.view = "about";
+        checkUpdates();
+        return;
+      }
+      openLink(what);
     });
   }
   paintIcons(document);
@@ -4919,8 +5377,19 @@ async function boot() {
     S.onboard = 0;
     refreshSetup().then(render);
   }
+  // Whatever an earlier check found this session, so opening About does not
+  // mean asking GitHub again — and so the sidebar can carry the news.
+  S.update = await invoke("last_update_check").catch(() => null);
+
   render();
   startTicking();
+
+  // The launch check is deliberately silent and deliberately last: it is one
+  // request, it must not delay the window, and a machine with no network on it
+  // has nothing to be told.
+  if (S.settings.check_updates && !S.update) {
+    checkUpdates(true).catch(() => {});
+  }
 
   const ev = window.__TAURI__ && window.__TAURI__.event;
   if (ev) {

@@ -45,6 +45,13 @@ pub struct Settings {
     /// through.
     #[serde(default)]
     pub rendezvous_server: String,
+    /// Ask GitHub for the newest release when the app starts.
+    ///
+    /// On by default, because an app that also ships as a loose exe has no
+    /// other way of telling you it is out of date. Turning it off means
+    /// nothing here ever touches the network unless a button was pressed.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
     /// Where the floating room panel was last left, in logical pixels. Absent
     /// until somebody moves it, which is what leaves "the corner" as the
     /// answer for everybody who never does.
@@ -88,6 +95,7 @@ impl Default for Settings {
             onboarded: false,
             target_settings: BTreeMap::new(),
             rendezvous_server: String::new(),
+            check_updates: yes(),
             mini_x: None,
             mini_y: None,
         }
@@ -96,6 +104,13 @@ impl Default for Settings {
 
 fn default_theme() -> String {
     "midnight".to_string()
+}
+
+/// The default for a flag that is on unless somebody turned it off. Named for
+/// what it answers rather than what it returns, because that is how it reads
+/// at the `serde(default = ...)` that uses it.
+fn yes() -> bool {
+    true
 }
 
 /// Where this copy of the app keeps its settings.

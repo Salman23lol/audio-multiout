@@ -65,14 +65,14 @@ impl AppInfo {
 
 /// Current local time as HH:MM:SS.
 #[cfg(windows)]
-fn clock_time() -> String {
+pub fn clock_time() -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
 #[cfg(not(windows))]
-fn clock_time() -> String {
+pub fn clock_time() -> String {
     String::from("--:--:--")
 }
 

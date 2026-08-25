@@ -17,6 +17,7 @@ mod mixer;
 mod rooms;
 mod settings;
 mod setup;
+mod update;
 #[cfg(windows)]
 mod vcable;
 
@@ -704,6 +705,7 @@ fn set_settings(
     start_with_windows: bool,
     auto_mirror: bool,
     start_hidden: bool,
+    check_updates: bool,
 ) -> Result<Settings, String> {
     // Register with Windows first: if that fails, don't record a lie on disk.
     // `start_hidden` is passed too, because it changes the command line that
@@ -715,6 +717,7 @@ fn set_settings(
     s.start_with_windows = start_with_windows;
     s.auto_mirror = auto_mirror;
     s.start_hidden = start_hidden;
+    s.check_updates = check_updates;
     settings::save(&app, &s)?;
     Ok(s.clone())
 }
@@ -839,6 +842,7 @@ pub fn run() {
         .manage(AppState::default())
         .manage(keyboard::KeyboardState::default())
         .manage(appinfo::AppInfo::default())
+        .manage(update::Updates::default())
         .invoke_handler(tauri::generate_handler![
             list_devices,
             start,
@@ -891,7 +895,11 @@ pub fn run() {
             install_cable,
             uninstall_cable,
             open_cable_download,
-            open_output_settings
+            open_output_settings,
+            update::check_update,
+            update::last_update_check,
+            update::open_release,
+            update::open_link
         ])
         .on_window_event(|window, event| {
             match event {

@@ -1,0 +1,441 @@
+//! Update checks, against the releases published on GitHub.
+//!
+//! There is no updater here, and that is deliberate. This app ships both as an
+//! installer and as a loose exe, and a program cannot replace the binary it is
+//! currently executing without a helper process, a restart, and a way to undo
+//! a half-finished swap. What this module does instead is answer one question
+//! honestly — is there a newer release than the one running — and hand over the
+//! page that has it. Downloading and installing stays where the user can watch
+//! it happen.
+//!
+//! The request goes through the `curl` that has shipped with Windows since
+//! 10/1803, the same way the cable downloader does. Linking an HTTP stack and
+//! a TLS root store into the app for one JSON document nobody reads more than
+//! once a day is a poor trade, and the address is a fixed constant below —
+//! nothing here takes a URL from the page.
+
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::Manager;
+
+/// Where releases are published.
+const OWNER_REPO: &str = "Salman23lol/audio-multiout";
+pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout";
+/// The author's GitHub, for the About page's byline.
+pub const AUTHOR_URL: &str = "https://github.com/Salman23lol";
+
+/// The community invite, once there is one to publish. Empty is not an
+/// oversight: a button that opens a dead invite is worse than a button that
+/// says there is nothing to open yet, and the empty string is what makes the
+/// page say so.
+pub const DISCORD_INVITE: &str = "";
+
+/// How long to wait before calling GitHub unreachable. Somebody pressed a
+/// button for this, so it has to fail in a length of time they will sit
+/// through rather than hang the panel until TCP gives up on its own.
+const TIMEOUT_SECS: &str = "15";
+
+/// GitHub rejects a request without one, and a name is more useful in their
+/// logs than whatever curl calls itself.
+const USER_AGENT: &str = concat!("audio-multiout/", env!("CARGO_PKG_VERSION"));
+
+/// How much of a release body to keep. A changelog can run for pages; the
+/// panel shows an extract and the release page has the rest.
+const NOTES_MAX: usize = 1400;
+
+/// Windows shows a console window for a spawned command-line program unless
+/// told not to, which on an update check means a black rectangle flashing over
+/// the app every time one starts.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The last answer, so the page can be redrawn — and the release page opened —
+/// without asking GitHub again. A check is a deliberate act; a re-render is
+/// not, and the two must not cost the same.
+#[derive(Default)]
+pub struct Updates {
+    last: Mutex<Option<Check>>,
+}
+
+/// One published release, reduced to what the panel actually shows.
+#[derive(Clone, Serialize)]
+pub struct Release {
+    /// The tag as published, e.g. `v0.2.0`.
+    pub tag: String,
+    /// The same with a leading `v` stripped: the number that gets compared and
+    /// the number that gets shown.
+    pub version: String,
+    pub name: String,
+    /// The release body, trimmed and capped at [`NOTES_MAX`].
+    pub notes: String,
+    /// Whether the body was cut, so the page can say so rather than imply the
+    /// changelog simply ended there.
+    pub notes_clipped: bool,
+    pub url: String,
+    /// `YYYY-MM-DD`, taken from `published_at`.
+    pub published: String,
+    /// The Windows installer attached to the release, if there is one.
+    pub download: Option<Asset>,
+    pub prerelease: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size_mb: f32,
+}
+
+/// The outcome of one check, which is what the page draws from.
+#[derive(Clone, Serialize)]
+pub struct Check {
+    /// The version of the build doing the asking.
+    pub current: String,
+    pub latest: Option<Release>,
+    /// True only when the published version parses as strictly newer than this
+    /// one. A published release that is older or the same is not news.
+    pub newer: bool,
+    /// Local clock time of the check, `HH:MM:SS`. Shown so that "up to date"
+    /// is dated: it is a claim about a moment, not a standing fact.
+    pub at: String,
+}
+
+/* ------------------------------------------------------------- comparing -- */
+
+/// The numeric parts of a version, `v` and any pre-release suffix removed.
+///
+/// Anything after `-` or `+` is dropped. Ranking `1.0.0-rc1` against `1.0.0`
+/// properly is semver's job and this is not semver — treating a pre-release as
+/// the version it precedes is the reading that never offers somebody a "newer"
+/// release which is actually a release candidate for what they already have.
+fn parts(v: &str) -> Vec<u64> {
+    v.trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// Whether `candidate` is a strictly higher version than `current`.
+///
+/// Compared component by component as numbers, because `0.10.0` is newer than
+/// `0.9.0` and no string comparison agrees. A missing component counts as
+/// zero, so `1.2` and `1.2.0` are the same version.
+fn newer_than(candidate: &str, current: &str) -> bool {
+    let (a, b) = (parts(candidate), parts(current));
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/* -------------------------------------------------------------- fetching -- */
+
+fn api_url() -> String {
+    format!("https://api.github.com/repos/{OWNER_REPO}/releases/latest")
+}
+
+/// Ask GitHub for the newest release. Blocking; callers run it off the UI
+/// thread.
+///
+/// `Ok(None)` is a repository that has never published a release. That is an
+/// answer, not a failure — there genuinely is no newer version — and it must
+/// not reach the panel painted red alongside "the network is down".
+fn fetch() -> Result<Option<serde_json::Value>, String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-L",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        TIMEOUT_SECS,
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-A",
+        USER_AGENT,
+    ])
+    .arg(api_url());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().map_err(|e| format!("could not run curl: {e}"))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // A repository with no releases answers 404, which is a fact about the
+        // project rather than a fault on this machine, and reads very
+        // differently to whoever is looking at the panel.
+        if err.contains("404") {
+            return Ok(None);
+        }
+        return Err(if err.is_empty() {
+            "could not reach GitHub".into()
+        } else {
+            err
+        });
+    }
+
+    serde_json::from_slice(&out.stdout)
+        .map(Some)
+        .map_err(|e| format!("GitHub sent something unreadable: {e}"))
+}
+
+/// Pick the file somebody on Windows would actually want out of a release.
+///
+/// Releases carry the source archives GitHub attaches by itself; offering one
+/// of those as "the download" would be actively misleading, so only an
+/// installer counts and a release without one simply has none.
+fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
+    let assets = v.get("assets")?.as_array()?;
+    let pick = assets.iter().find(|a| {
+        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".msi") || lower.ends_with(".exe")
+    })?;
+    Some(Asset {
+        name: pick.get("name")?.as_str()?.to_string(),
+        url: pick.get("browser_download_url")?.as_str()?.to_string(),
+        size_mb: pick.get("size").and_then(|s| s.as_f64()).unwrap_or(0.0) as f32 / (1024.0 * 1024.0),
+    })
+}
+
+fn text(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn to_release(v: &serde_json::Value) -> Result<Release, String> {
+    let tag = text(v, "tag_name");
+    if tag.is_empty() {
+        return Err("the newest release has no tag".into());
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+
+    // GitHub's `published_at` is a full RFC 3339 timestamp; the day is the part
+    // anybody reads off an About page.
+    let published = text(v, "published_at")
+        .split('T')
+        .next()
+        .unwrap_or("")
+        .to_string();
+
+    // Cut on a character boundary, not a byte one: a changelog with an em dash
+    // or an emoji in the wrong place would otherwise panic the check.
+    let body = text(v, "body");
+    let mut notes = String::new();
+    let mut notes_clipped = false;
+    for (i, c) in body.char_indices() {
+        if i >= NOTES_MAX {
+            notes_clipped = true;
+            break;
+        }
+        notes.push(c);
+    }
+
+    let name = {
+        let n = text(v, "name");
+        if n.is_empty() { tag.clone() } else { n }
+    };
+
+    Ok(Release {
+        tag,
+        version,
+        name,
+        notes: notes.trim_end().to_string(),
+        notes_clipped,
+        url: text(v, "html_url"),
+        published,
+        download: windows_asset(v),
+        prerelease: v
+            .get("prerelease")
+            .and_then(|p| p.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+/* -------------------------------------------------------------- commands -- */
+
+/// Ask GitHub what the newest release is.
+///
+/// Async because the fetch shells out and waits on a network round trip, which
+/// on a bad connection is fifteen seconds of a frozen window if it runs where
+/// the interface does.
+#[tauri::command]
+pub async fn check_update(app: tauri::AppHandle) -> Result<Check, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+
+    let fetched = tauri::async_runtime::spawn_blocking(fetch)
+        .await
+        .map_err(|e| format!("the update check did not finish: {e}"))?;
+
+    let log = app.state::<crate::appinfo::AppInfo>();
+
+    let json = match fetched {
+        Err(e) => {
+            log.record("app", format!("Update check failed: {e}"));
+            return Err(e);
+        }
+        Ok(json) => json,
+    };
+
+    let latest = match json {
+        Some(v) => Some(to_release(&v)?),
+        None => None,
+    };
+    let newer = latest
+        .as_ref()
+        .is_some_and(|r| newer_than(&r.version, &current));
+    log.record(
+        "app",
+        match (&latest, newer) {
+            (Some(r), true) => format!("Update available: {} ({current} is running)", r.tag),
+            (Some(_), false) => format!("Up to date: {current} is the newest release"),
+            (None, _) => "Update check: no releases have been published yet".to_string(),
+        },
+    );
+
+    let check = Check {
+        current,
+        newer,
+        latest,
+        at: crate::appinfo::clock_time(),
+    };
+    *app.state::<Updates>().last.lock().unwrap() = Some(check.clone());
+    Ok(check)
+}
+
+/// What the last check found, without asking again.
+///
+/// This is what a page redraw reads. Without it, opening the About page twice
+/// would mean either two network requests or an empty panel that has to be
+/// told to fill itself in again.
+#[tauri::command]
+pub fn last_update_check(info: tauri::State<'_, Updates>) -> Option<Check> {
+    info.last.lock().unwrap().clone()
+}
+
+/// Open the release page for whatever the last check found.
+///
+/// Deliberately takes no URL. The address comes from this app's own record of
+/// its own repository's newest release, so there is no path from the page to
+/// "open this arbitrary link" — and if the record is missing or has been
+/// replaced by something that is not a GitHub address, the releases list is
+/// the answer instead.
+#[tauri::command]
+pub fn open_release(info: tauri::State<'_, Updates>) -> Result<(), String> {
+    let url = info
+        .last
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.latest.as_ref())
+        .map(|r| r.url.clone())
+        .filter(|u| u.starts_with("https://github.com/"))
+        .unwrap_or_else(|| format!("{REPO_URL}/releases/latest"));
+    open(&url)
+}
+
+/// Open one of the app's own links, chosen by name rather than by address.
+///
+/// A fixed table, for the same reason as above: the page names which link it
+/// wants and this decides what that is, so nothing the app can open is ever
+/// something the page made up.
+#[tauri::command]
+pub fn open_link(what: String) -> Result<(), String> {
+    let url = match what.as_str() {
+        "github" => REPO_URL.to_string(),
+        "releases" => format!("{REPO_URL}/releases"),
+        "issues" => format!("{REPO_URL}/issues"),
+        "report" => format!("{REPO_URL}/issues/new"),
+        "readme" => format!("{REPO_URL}#readme"),
+        "author" => AUTHOR_URL.to_string(),
+        "discord" => {
+            if DISCORD_INVITE.is_empty() {
+                return Err("no community invite has been published yet".into());
+            }
+            DISCORD_INVITE.to_string()
+        }
+        other => return Err(format!("no link called {other}")),
+    };
+    open(&url)
+}
+
+/* ------------------------------------------------------------ opening it -- */
+
+#[cfg(windows)]
+fn open(target: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(target),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("could not open {target}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn open(_target: &str) -> Result<(), String> {
+    Err("opening a browser is Windows-only in this build".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer_than;
+
+    #[test]
+    fn compares_numerically_not_as_text() {
+        assert!(newer_than("0.10.0", "0.9.0"));
+        assert!(!newer_than("0.9.0", "0.10.0"));
+    }
+
+    #[test]
+    fn a_v_prefix_and_a_missing_component_change_nothing() {
+        assert!(newer_than("v1.2.1", "1.2"));
+        assert!(!newer_than("v1.2", "1.2.0"));
+        assert!(!newer_than("1.2.0", "1.2.0"));
+    }
+
+    #[test]
+    fn a_pre_release_is_the_version_it_precedes() {
+        // Not newer than the release it is a candidate for, so somebody on
+        // 1.0.0 is never offered 1.0.0-rc2 as an upgrade.
+        assert!(!newer_than("1.0.0-rc2", "1.0.0"));
+        assert!(newer_than("1.1.0-rc1", "1.0.0"));
+    }
+
+    #[test]
+    fn nonsense_does_not_read_as_an_update() {
+        assert!(!newer_than("", "0.1.0"));
+        assert!(!newer_than("not-a-version", "0.1.0"));
+    }
+}
