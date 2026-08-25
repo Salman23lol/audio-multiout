@@ -716,6 +716,11 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
                 &mut sending,
                 &Response::Closed {
                     reason: "the host closed the room".into(),
+                    // Not permanent: this room may well be back, and its key
+                    // outlives it on purpose. A listener that gave up here
+                    // would have to be told to join again by hand after every
+                    // restart.
+                    permanent: false,
                 },
             );
             break;
@@ -733,6 +738,7 @@ fn serve_peer(shared: Arc<Shared>, stream: TcpStream, ip: IpAddr) {
                 &mut sending,
                 &Response::Closed {
                     reason: "removed by the host".into(),
+                    permanent: true,
                 },
             );
             break;
@@ -1407,6 +1413,7 @@ fn drop_the_departed(
             // ask into silence until it timed out, and then ask again.
             let _ = conversation.link.send_control(&Response::Closed {
                 reason: "removed by the host".into(),
+                permanent: true,
             });
             forget(shared, remote, &mut conversation.admitted);
         } else if !present {

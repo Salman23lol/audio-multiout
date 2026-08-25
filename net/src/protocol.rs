@@ -378,7 +378,18 @@ pub enum Response {
     /// liveness signal without a separate ping.
     Ack,
     /// The host is closing, or has removed this receiver.
-    Closed { reason: String },
+    ///
+    /// Which of those it is decides whether coming back is worth trying, so it
+    /// is said rather than guessed at. `permanent` means this receiver in
+    /// particular is not welcome; without it the room is simply not there any
+    /// more, which is a thing that stops being true.
+    Closed {
+        reason: String,
+        /// Absent from an older host, which read as "do not come back" and made
+        /// a restarting room look like a refusal.
+        #[serde(default)]
+        permanent: bool,
+    },
 }
 
 /// How a receiver says it is doing, so the host can show it.

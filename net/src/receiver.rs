@@ -372,6 +372,10 @@ struct Link {
 /// What a successful join yields.
 type Joining = (Link, Session, Joined);
 
+/// What a receiver says while it is trying to get back to a room that is not
+/// answering, when the room did not manage to say anything itself.
+const LOST_THE_HOST: &str = "lost the host";
+
 /// What a host that will not talk to us looks like on a first attempt.
 ///
 /// It is a guess, and phrased as one, because the host is not going to say.
@@ -647,7 +651,11 @@ fn spawn_control(
                     *shared.state.lock().unwrap() = Connection::Stopped(reason);
                     return;
                 }
-                HoldEnd::Dropped => {
+                // Say why while trying again: "the host closed the room" and
+                // "lost the host" look the same on screen otherwise, and one
+                // of them is somebody pressing a button.
+                HoldEnd::Dropped(why) => {
+                    *shared.state.lock().unwrap() = Connection::Reconnecting(why);
                     live = None;
                 }
             }
@@ -657,10 +665,23 @@ fn spawn_control(
 }
 
 enum HoldEnd {
-    /// The host said the room is over. Do not reconnect.
+    /// This receiver was turned away for good. Do not reconnect: it would only
+    /// be turned away again, and the host holds it out for a while precisely so
+    /// that it is.
     Closed(String),
-    /// The connection failed. Try again.
-    Dropped,
+    /// The room is not there. Try again, and say why while trying.
+    ///
+    /// A room that closed and a connection that failed are the same thing here,
+    /// deliberately. A host on its way down cannot guarantee that its goodbye
+    /// arrives — it is one packet, sent while everything is being torn down —
+    /// so treating it differently from silence would make the outcome depend on
+    /// whether that packet landed. It did land sometimes and not others, and
+    /// the same restart would either reconnect or stop for ever accordingly.
+    ///
+    /// Removal can afford to be terminal because it does not rely on the
+    /// message: the host refuses the rejoin as well, so a lost goodbye still
+    /// ends the same way.
+    Dropped(String),
 }
 
 fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
@@ -672,13 +693,13 @@ fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
     let Some(cipher) = shared.cipher.lock().unwrap().clone() else {
         // Only a remote room leaves this empty, and a remote room never
         // calls this.
-        return HoldEnd::Dropped;
+        return HoldEnd::Dropped(LOST_THE_HOST.into());
     };
     let Ok(mut writer) = stream.try_clone() else {
-        return HoldEnd::Dropped;
+        return HoldEnd::Dropped(LOST_THE_HOST.into());
     };
     let Ok(cloned) = stream.try_clone() else {
-        return HoldEnd::Dropped;
+        return HoldEnd::Dropped(LOST_THE_HOST.into());
     };
     let mut reader = BufReader::new(cloned);
     let mut last = Instant::now();
@@ -704,16 +725,22 @@ fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
             if lan::send_sealed(&mut writer, &cipher, &mut sending, &Request::Report(report))
                 .is_err()
             {
-                return HoldEnd::Dropped;
+                return HoldEnd::Dropped(LOST_THE_HOST.into());
             }
             match lan::read_sealed::<Response, _>(&mut reader, &cipher, &mut receiving) {
                 Ok(Some(Response::Ack)) => {
                     *shared.state.lock().unwrap() = Connection::Playing;
                 }
-                Ok(Some(Response::Closed { reason })) => return HoldEnd::Closed(reason),
+                Ok(Some(Response::Closed { reason, permanent })) => {
+                    return if permanent {
+                        HoldEnd::Closed(reason)
+                    } else {
+                        HoldEnd::Dropped(reason)
+                    };
+                }
                 Ok(Some(_)) => {}
-                Ok(None) => return HoldEnd::Dropped,
-                Err(_) => return HoldEnd::Dropped,
+                Ok(None) => return HoldEnd::Dropped(LOST_THE_HOST.into()),
+                Err(_) => return HoldEnd::Dropped(LOST_THE_HOST.into()),
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -966,7 +993,10 @@ fn spawn_remote(
                     *shared.state.lock().unwrap() = Connection::Stopped(reason);
                     return;
                 }
-                HoldEnd::Dropped => live = None,
+                HoldEnd::Dropped(why) => {
+                    *shared.state.lock().unwrap() = Connection::Reconnecting(why);
+                    live = None;
+                }
             }
         }
         *shared.state.lock().unwrap() = Connection::Stopped("left the room".into());
@@ -1017,7 +1047,13 @@ fn hold_remote(
                         Response::Ack => {
                             *shared.state.lock().unwrap() = Connection::Playing;
                         }
-                        Response::Closed { reason } => return HoldEnd::Closed(reason),
+                        Response::Closed { reason, permanent } => {
+                            return if permanent {
+                                HoldEnd::Closed(reason)
+                            } else {
+                                HoldEnd::Dropped(reason)
+                            };
+                        }
                         // A repeated welcome is the host answering a join it
                         // has already answered — a straggler, or the echo of
                         // a caller's earlier join. Nothing in it is news.
@@ -1050,7 +1086,7 @@ fn hold_remote(
         }
 
         if last_heard.elapsed() >= REMOTE_QUIET {
-            return HoldEnd::Dropped;
+            return HoldEnd::Dropped(LOST_THE_HOST.into());
         }
     }
 }
