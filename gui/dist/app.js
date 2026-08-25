@@ -3771,6 +3771,23 @@ function vinChain(cable, outs) {
   return line;
 }
 
+/* ----------------------------------------------------------------- rooms */
+//
+// The page is two halves that are mutually exclusive by design — a machine
+// that hosts is already playing the audio, so joining its own room would play
+// it twice, slightly out of step. The interface says so rather than letting
+// somebody find out.
+//
+// It also says as little as it can get away with. This page used to explain
+// itself in full on every visit to somebody who needed the explanation once:
+// four paragraphs, two competing sets of statistics, and a sixty-character
+// key across the middle. None of it was wrong, so all of it is still here —
+// behind the `?` beside each panel, spent only when it is asked for.
+
+/// Which half is showing. Not on `S`, because it is a preference about this
+/// page rather than anything the backend knows or the poll should overwrite.
+let roomTab = "host";
+
 /// The microphone meter, while one is on screen. Painted by the meter tick
 /// rather than by a render, the way the output meters are: a level that moved
 /// the state object would redraw the whole page several times a second.
@@ -4687,7 +4704,16 @@ function render() {
   if (S.message) {
     view.append(h("div", `msg${S.messageOk ? " ok" : ""}`, S.message));
   }
-  view.append((VIEWS[S.view] || viewDashboard)());
+  // A page that throws leaves an empty panel and no clue, which is how a
+  // blank Network Rooms page cost an evening. Whatever went wrong is said
+  // here, in front of somebody, rather than only in a console nobody opened.
+  try {
+    view.append((VIEWS[S.view] || viewDashboard)());
+  } catch (e) {
+    const what = e && e.stack ? e.stack : String(e);
+    view.append(h("div", "msg", `This page could not be drawn: ${what}`));
+    console.error("view failed", e);
+  }
   paintIcons(view);
   fitBoards();
   renderOverlay();
