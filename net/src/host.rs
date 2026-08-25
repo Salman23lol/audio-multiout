@@ -98,6 +98,14 @@ pub struct RoomStatus {
     /// Times the audio thread found nothing to send. Ordinary when nothing is
     /// playing; persistent while audio plays means the engine is not feeding us.
     pub starved: u64,
+    /// What the room is costing right now, in bits per second, across every
+    /// listener.
+    ///
+    /// A total rather than a per-listener figure, because what matters is
+    /// whether it fits down the upload this machine has. Measured over the last
+    /// second by the thread doing the sending, so it stays right while the
+    /// window is hidden and nothing is polling.
+    pub bits_per_second: u64,
 }
 
 /// How one receiver is reached, and what seals what it is sent.
@@ -205,6 +213,8 @@ struct Shared {
     packets: AtomicU64,
     bytes: AtomicU64,
     starved: AtomicU64,
+    /// The last full second's worth of sending, in bits per second.
+    bitrate: AtomicU64,
     control_port: AtomicU32,
 }
 
@@ -272,6 +282,7 @@ impl Room {
             evicted: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             running: AtomicBool::new(true),
+            bitrate: AtomicU64::new(0),
             packets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             starved: AtomicU64::new(0),
@@ -336,6 +347,7 @@ impl Room {
             packets_sent: self.shared.packets.load(Ordering::Relaxed),
             bytes_sent: self.shared.bytes.load(Ordering::Relaxed),
             starved: self.shared.starved.load(Ordering::Relaxed),
+            bits_per_second: self.shared.bitrate.load(Ordering::Relaxed),
         }
     }
 
@@ -502,14 +514,38 @@ impl Drop for Room {
         // has been taken out from under it.
         self.close_remote();
         self.shared.running.store(false, Ordering::Relaxed);
-        // Unblock the accept loop by connecting to it once.
+
+        // Wake the accept loop by connecting to it, and keep doing so until it
+        // is actually awake.
+        //
+        // It sits in a blocking `accept`, so the flag above means nothing to it
+        // until something arrives. This used to be one best-effort connection
+        // whose result was thrown away — and when that connection did not land,
+        // which under load it sometimes does not, the thread waited for a
+        // receiver that would never come while this waited for the thread.
+        // Neither ever gave up. Closing a room must not depend on a network
+        // operation succeeding *once*.
         let port = self.shared.control_port.load(Ordering::Relaxed) as u16;
-        let _ = TcpStream::connect(("127.0.0.1", port));
+        let door = SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = Instant::now() + SHUTDOWN_PATIENCE;
+        while Instant::now() < deadline && self.threads.iter().any(|t| !t.is_finished()) {
+            let _ = TcpStream::connect_timeout(&door, Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
 }
+
+/// How long a closing room will go on knocking on its own door before it gives
+/// up and simply waits.
+///
+/// Long enough to cover a machine under load, short enough that nobody watches
+/// a window refuse to shut. Reaching the end of it is not fatal — the join
+/// below still happens — it only means the wait may be longer.
+const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Take the asked-for port, or the next free one above it.
 ///
@@ -796,6 +832,11 @@ fn spawn_audio(
         let idle_after = interval * 3;
         let silence = vec![0.0f32; per_packet];
         let mut last_sent = Instant::now();
+        // Measured here rather than by whoever asks, because the page stops
+        // polling the moment the window is hidden — which is exactly when a
+        // room is most likely to be playing to somebody.
+        let mut rate_at = Instant::now();
+        let mut rate_from = 0u64;
         let mut last_audio = Instant::now();
 
         // Start from now, not from whatever the tap has been collecting.
@@ -808,6 +849,28 @@ fn spawn_audio(
         cons.clear();
 
         while shared.running.load(Ordering::Relaxed) {
+            // Once a second, turn the running total into a rate.
+            //
+            // First thing round, because the paths below leave early — nobody
+            // listening, nothing captured yet — and a rate updated only where
+            // sending happens would freeze at its last value the moment a room
+            // went quiet, which is precisely when it should read zero.
+            //
+            // Divided by however long actually elapsed rather than by the
+            // second it was meant to be, so a thread that was not scheduled
+            // reports what it really sent instead of an inflated figure.
+            let since = rate_at.elapsed();
+            if since >= Duration::from_secs(1) {
+                let so_far = shared.bytes.load(Ordering::Relaxed);
+                let sent = so_far.saturating_sub(rate_from);
+                shared.bitrate.store(
+                    (sent.saturating_mul(8) as f64 / since.as_secs_f64()) as u64,
+                    Ordering::Relaxed,
+                );
+                rate_at = Instant::now();
+                rate_from = so_far;
+            }
+
             // A new tap, because the engine was restarted. Take the newest one
             // offered and start from the present: whatever the old source had
             // left is audio from before the interruption, and playing it now
