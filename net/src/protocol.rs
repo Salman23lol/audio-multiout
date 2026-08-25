@@ -53,11 +53,33 @@ pub const MAX_SAMPLE_RATE: u32 = 384_000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     PcmS16Le,
+    /// No samples at all: the header's `frames` worth of silence.
+    ///
+    /// A room sends a packet every five milliseconds whether or not anything
+    /// is playing, because a room that goes dark when the music pauses is
+    /// indistinguishable from one that has broken, and a receiver whose buffer
+    /// has drained has to prime again before the first note is heard. Saying
+    /// that with 960 bytes of zeros costs 1.6 Mbit/s per listener for nothing.
+    /// On a local network nobody notices; on somebody's home upload with three
+    /// people listening it is most of what they have.
+    ///
+    /// This says the same thing in the header alone — 52 bytes rather than
+    /// 996, at the same cadence, with the same sequence numbers. Nothing
+    /// downstream changes: the receiver expands it into exactly the zeros it
+    /// would have been sent.
+    ///
+    /// The header is not covered by the authentication tag, here or anywhere —
+    /// the nonce is the sequence number and there is no room for more — so an
+    /// attacker on the path could turn a real packet into a silent one. They
+    /// could equally have dropped it, which sounds the same, so this adds
+    /// nothing they did not already have.
+    Silence,
 }
 
 impl Format {
     pub fn code(self) -> u8 {
         match self {
+            Format::Silence => 1,
             Format::PcmS16Le => 0,
         }
     }
@@ -65,6 +87,7 @@ impl Format {
     pub fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Format::PcmS16Le),
+            1 => Some(Format::Silence),
             _ => None,
         }
     }
@@ -72,7 +95,17 @@ impl Format {
     pub fn bytes_per_sample(self) -> usize {
         match self {
             Format::PcmS16Le => 2,
+            // Silence carries none, which is the whole idea. Callers must not
+            // then go reading `frames * channels * 0` bytes out of an empty
+            // payload, so both the length check and the expansion branch on
+            // the format rather than multiplying by this.
+            Format::Silence => 0,
         }
+    }
+
+    /// Whether a packet of this format carries any samples at all.
+    pub fn is_silence(self) -> bool {
+        matches!(self, Format::Silence)
     }
 }
 
@@ -224,7 +257,13 @@ pub fn decode_header(buf: &[u8]) -> Result<AudioHeader, PacketError> {
     }
 
     // What the header promises, plus the tag every packet carries.
-    let want = frames as usize * channels as usize * format.bytes_per_sample();
+    // A silent packet claims frames it does not carry, on purpose, so what is
+    // required of it is only the tag that proves it is ours.
+    let want = if format.is_silence() {
+        crate::crypto::TAG_LEN
+    } else {
+        frames as usize * channels as usize * format.bytes_per_sample()
+    };
     let got = buf.len() - HEADER_LEN;
     if got < want {
         return Err(PacketError::Truncated { want, got });
@@ -258,6 +297,17 @@ pub fn decode_sealed(
     let n = session.open_audio(header.seq, sealed, scratch)?;
 
     let count = header.frames as usize * header.channels as usize;
+
+    // Nothing to read: the header said silence, and the sealed part carried
+    // only its tag. Expanded here rather than left to the caller so that
+    // everything downstream — the jitter buffer, the player, the meters — sees
+    // exactly the packet it would have been sent.
+    if header.format.is_silence() {
+        out.clear();
+        out.resize(count, 0.0);
+        return Ok(count);
+    }
+
     if n < count * header.format.bytes_per_sample() {
         return Err("packet carried less audio than its header claimed".into());
     }

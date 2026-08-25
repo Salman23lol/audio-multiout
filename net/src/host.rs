@@ -870,11 +870,28 @@ fn spawn_audio(
             }
 
             let stamp_us = started.elapsed().as_micros() as u64;
-            let sample_bytes = protocol::samples_to_bytes(&samples, &mut plain);
+
+            // A block of pure zeros is sent as zeros — a header saying "this
+            // many frames of nothing" — rather than as nine hundred and sixty
+            // bytes of them. That covers the keepalive below, and also the
+            // ordinary silences inside music: a pause, a gap between tracks, a
+            // muted source. Exactly zero rather than merely quiet, so what the
+            // far end reconstructs is what was captured and not an
+            // approximation of it.
+            let silent = samples.iter().all(|s| *s == 0.0);
+            let sample_bytes = if silent {
+                0
+            } else {
+                protocol::samples_to_bytes(&samples, &mut plain)
+            };
 
             for (route, session) in &targets {
                 let header = AudioHeader {
-                    format: Format::PcmS16Le,
+                    format: if silent {
+                        Format::Silence
+                    } else {
+                        Format::PcmS16Le
+                    },
                     channels: shared.cfg.channels as u8,
                     sample_rate: shared.cfg.sample_rate,
                     session: *session,

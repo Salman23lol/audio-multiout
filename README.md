@@ -146,10 +146,17 @@ look for.
 One machine hosts a room; other machines running Audio MultiOut on the same
 network play what it is playing, each through an output of its own.
 
-**Host** names a room; opening it produces a key. The room is announced on
-the network once a second, so receivers find it without anybody typing an
-address. The host sees each receiver, how much it has buffered, what it has
-lost and whether it has gone quiet, and can remove any of them.
+**Host** names a room; the first one ever opened on a machine mints a key, and
+every room after that keeps it. That matters because an invite is something you
+give people: a key that changed whenever the room was closed — or the app
+restarted — would make every invite ever sent stop working. **New key** on the
+same panel replaces it, which is the answer when one goes further than
+intended; it locks out everybody holding the old one, so it takes two presses.
+
+The room is announced on the network once a second, so receivers find it
+without anybody typing an address. The host sees each receiver, how much it has
+buffered, what it has lost and whether it has gone quiet, and can remove any of
+them.
 
 **Join** is one box. The host copies an **invite** — the room key, and, once
 the room is open to the internet, the rendezvous that introduces the two
@@ -175,6 +182,16 @@ samples — no allocation to send, and 996 bytes per packet, which stays inside 
 1.6 Mbit/s. Control happens a handful of times per room, so it is newline-
 delimited JSON, where being readable and extensible is worth far more than the
 bytes.
+
+**Silence is sent as silence.** A packet still goes out every 5 ms when nothing
+is playing — a room that goes dark when the music pauses is indistinguishable
+from one that has broken, and a receiver whose buffer has drained has to prime
+again before the first note — but a block of pure zeros travels as a header
+saying so rather than as 960 bytes of them. That is 52 bytes instead of 996, at
+the same cadence and with the same sequence numbers, so nothing downstream
+knows the difference. A paused room costs about 130 kbit/s a listener instead
+of 1.6 Mbit/s, which on a local network nobody would notice and on somebody's
+home upload with three people listening is most of what they have.
 
 ### What goes wrong on a network, and what happens then
 

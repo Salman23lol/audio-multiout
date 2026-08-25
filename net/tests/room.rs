@@ -453,7 +453,21 @@ fn a_host_that_hangs_up_without_a_word_is_not_a_wrong_key() {
     // Something is listening on the port and hangs up on everybody, which is
     // exactly what a host on its way down does to a join that arrives a moment
     // too late.
-    let door = TcpListener::bind(("127.0.0.1", port)).expect("the port should be free again");
+    // The receiver will only ever come back to the address it joined, so this
+    // has to be that exact port. Windows can hold a just-closed one for a
+    // moment, so it is worth waiting for rather than asserting about.
+    let door = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(door) => break door,
+                Err(e) if Instant::now() >= deadline => {
+                    panic!("the room's port never came free again: {e}")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    };
     let closing = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(20);
         door.set_nonblocking(true).expect("nonblocking");
@@ -506,4 +520,109 @@ fn a_wrong_key_still_gives_up_at_once() {
         Ok(_) => panic!("a stranger got in"),
     };
     assert!(said.contains("wrong room key"), "unhelpful refusal: {said}");
+}
+
+/// A source that plays nothing at all, at the rate a real capture would.
+///
+/// Silence is not a rare state. It is a paused track, a gap between them, a
+/// muted app, and a laptop sitting on a desk all afternoon with a room open.
+struct Quiet {
+    running: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Quiet {
+    fn start(mut prod: ringbuf::HeapProd<f32>) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        let thread = std::thread::spawn(move || {
+            let block = vec![0.0f32; FRAMES * CH as usize];
+            while flag.load(Ordering::Relaxed) {
+                prod.push_slice(&block);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            running,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A room nobody is playing anything into should cost almost nothing to keep
+/// open, and must still be a room.
+#[test]
+fn a_silent_room_costs_almost_nothing_to_hold_open() {
+    let key = a_key();
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let room = Room::open(config(key.clone()), cons).expect("the room should open");
+    let _quiet = Quiet::start(prod);
+    let client = ok(join(&room, &key, "Idle"));
+
+    wait_for("the receiver to settle", Duration::from_secs(10), || {
+        client.listener.status().state == receiver::Connection::Playing
+    });
+
+    // Measure over a stretch long enough for the average to mean something.
+    let before = room.status();
+    std::thread::sleep(Duration::from_secs(2));
+    let after = room.status();
+
+    let packets = after.packets_sent - before.packets_sent;
+    let bytes = after.bytes_sent - before.bytes_sent;
+    assert!(
+        packets > 100,
+        "a silent room stopped sending altogether ({packets} packets), \
+         which is indistinguishable from a broken one"
+    );
+
+    let each = bytes / packets;
+    assert!(
+        each < 120,
+        "silence still cost {each} bytes a packet, so it is being spelled out"
+    );
+
+    // And it is still a room: the listener is playing, not merely connected.
+    assert_eq!(
+        client.listener.status().state,
+        receiver::Connection::Playing
+    );
+    assert_eq!(room.status().receivers.len(), 1);
+}
+
+/// The saving has to be a saving, not a change of subject: a room with music
+/// in it still sends the music.
+#[test]
+fn audio_still_costs_what_audio_costs() {
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let client = ok(join(&room, &key, "Listening"));
+
+    wait_for("audio to flow", Duration::from_secs(10), || {
+        client.cons.occupied_len() > FRAMES * CH as usize
+    });
+
+    let before = room.status();
+    std::thread::sleep(Duration::from_secs(2));
+    let after = room.status();
+
+    let packets = after.packets_sent - before.packets_sent;
+    assert!(
+        packets > 100,
+        "the room stopped sending ({packets} packets)"
+    );
+    let each = (after.bytes_sent - before.bytes_sent) / packets;
+    assert!(
+        each > 900,
+        "a tone was sent in {each} bytes a packet, so something is being dropped"
+    );
 }
