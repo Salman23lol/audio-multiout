@@ -51,10 +51,15 @@ pub struct Joined {
 ///
 /// Sixty milliseconds is the compromise: enough to ride out ordinary Wi-Fi
 /// jitter, little enough that the room does not feel detached from the host.
-/// The cap is what keeps a struggling receiver from drifting further and
-/// further behind.
 pub const TARGET_BUFFER_MS: u32 = 60;
-pub const MAX_BUFFER_MS: u32 = 400;
+/// A ceiling six times the cushion only postpones the discard: whatever is
+/// filling the buffer keeps filling it, and the arrival that crosses the line
+/// still costs the oldest packet — after a third of a second of latency has
+/// been added, which is bad enough on its own in a room meant to feel live.
+/// Keeping the discard from happening at all is the drift correction's job,
+/// fed by [`Listener::buffered_frames`]; the cap is only the backstop, so it
+/// sits where the delay is still tolerable.
+pub const MAX_BUFFER_MS: u32 = 250;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
@@ -98,6 +103,9 @@ struct Shared {
     cipher: Mutex<Option<Arc<Session>>>,
     /// The session the audio thread will accept. Replaced on every rejoin.
     buffer: Mutex<Option<JitterBuffer>>,
+    /// The room's rate, kept here so the buffer's depth can be reported in
+    /// frames without waiting on whichever buffer is current.
+    sample_rate: u32,
     state: Mutex<Connection>,
     room: Mutex<String>,
     host: String,
@@ -149,6 +157,7 @@ pub fn join(
         running: AtomicBool::new(true),
         cipher: Mutex::new(Some(Arc::new(cipher))),
         buffer: Mutex::new(Some(new_buffer(&joined))),
+        sample_rate: joined.sample_rate,
         state: Mutex::new(Connection::Playing),
         room: Mutex::new(joined.room.clone()),
         host: addr.to_string(),
@@ -207,6 +216,7 @@ pub fn join_remote(
         // The remote worker owns its session; nothing else here decrypts.
         cipher: Mutex::new(None),
         buffer: Mutex::new(Some(new_buffer(&joined))),
+        sample_rate: joined.sample_rate,
         state: Mutex::new(Connection::Playing),
         room: Mutex::new(joined.room.clone()),
         host: server.to_string(),
@@ -253,6 +263,24 @@ impl Listener {
             reconnects: self.shared.reconnects.load(Ordering::Relaxed),
             transport: self.shared.transport.lock().unwrap().clone(),
         }
+    }
+
+    /// Audio waiting in the jitter buffer, in frames of the room's audio.
+    ///
+    /// The output's drift correction steers on how much audio is queued for
+    /// it, and this queue is queued for it every bit as much as the ring
+    /// buffer it drains — left unreported, the surplus that clock drift builds
+    /// up settles here, out of sight, until the cap has to discard it.
+    /// Frames because that is the unit the correction works in; whole
+    /// milliseconds are all the buffer can move in anyway, a packet being
+    /// several of them, so the conversion loses nothing that could be steered
+    /// on.
+    pub fn buffered_frames(&self) -> usize {
+        let ms = match &*self.shared.buffer.lock().unwrap() {
+            Some(b) => b.buffered_ms(),
+            None => 0,
+        };
+        (ms as u64 * self.shared.sample_rate as u64 / 1000) as usize
     }
 
     /// Tell the receiver how the local output is doing, so the host can see it.

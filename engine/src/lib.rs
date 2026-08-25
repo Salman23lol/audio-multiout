@@ -11,6 +11,7 @@
 pub mod devices;
 pub mod dsp;
 pub mod engine;
+pub mod input;
 pub mod playback;
 pub mod resample;
 

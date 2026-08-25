@@ -386,3 +386,119 @@ fn changing_the_delay_does_not_replay_stale_audio() {
         "a fresh delay should start silent, not replay old audio"
     );
 }
+
+// ----------------------------------------------------- audio queued upstream
+
+/// A mono 1:1 player holding `frames`, wired to controls the test can report
+/// an upstream queue through.
+///
+/// Matching rates mean any departure from one source frame per output frame
+/// came from the drift correction and nothing else, so what is consumed reads
+/// directly as what the ratio did.
+fn player_steered_by(
+    controls: std::sync::Arc<Controls>,
+    target_fill: usize,
+    frames: &[Vec<f32>],
+) -> Player {
+    let rb = HeapRb::<f32>::new(frames.len() + 1);
+    let (mut prod, cons) = rb.split();
+    for f in frames {
+        prod.push_slice(f);
+    }
+    std::mem::forget(prod);
+    Player::new(cons, 1, 1, 48_000, 48_000, controls, target_fill)
+}
+
+/// Source frames eaten by rendering `out_frames` output frames.
+fn consumed_rendering(p: &mut Player, out_frames: usize) -> i64 {
+    let before = p.fill_frames();
+    let mut out = vec![0.0f32; out_frames];
+    p.render(&mut out);
+    assert_eq!(p.underruns(), 0, "the ring was meant to outlast the block");
+    (before - p.fill_frames()) as i64
+}
+
+#[test]
+fn audio_queued_upstream_makes_the_player_read_faster() {
+    // The ring is exactly on target, so with nothing reported upstream the
+    // ratio would be nominal. Fifty frames waiting in front of it is the
+    // surplus that clock drift builds up, and it has to be drunk down here:
+    // 50 frames at a trim gain of 0.00002 is 0.1%, or twenty extra frames
+    // across a twenty-thousand-frame block.
+    let frames = ramp(30_000, 1);
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    controls.set_extra_buffered(50);
+    // The ring starts on its target, so nothing but the upstream report can
+    // move the ratio.
+    let mut p = player_steered_by(controls, frames.len(), &frames);
+
+    let consumed = consumed_rendering(&mut p, 20_000);
+    assert!(
+        (consumed - 20_021).abs() <= 3,
+        "expected ~20021 frames consumed for a 0.1% trim, got {consumed}"
+    );
+}
+
+#[test]
+fn a_device_with_nothing_upstream_is_steered_exactly_as_before() {
+    // The regression that matters: a locally mirrored device has no queue in
+    // front of its ring, so reporting zero must be indistinguishable from
+    // never reporting at all, and both must leave the ratio nominal.
+    let frames = ramp(30_000, 1);
+
+    let untouched = std::sync::Arc::new(Controls::new(1.0));
+    let mut a = player_steered_by(untouched, frames.len(), &frames);
+    let silent = consumed_rendering(&mut a, 20_000);
+
+    let zeroed = std::sync::Arc::new(Controls::new(1.0));
+    zeroed.set_extra_buffered(0);
+    let mut b = player_steered_by(zeroed, frames.len(), &frames);
+    let reported = consumed_rendering(&mut b, 20_000);
+
+    assert_eq!(
+        silent, reported,
+        "reporting zero upstream changed the ratio: {silent} vs {reported}"
+    );
+    assert!(
+        (silent - 20_001).abs() <= 5,
+        "on target the ratio should be ~1.0, consumed {silent}"
+    );
+}
+
+#[test]
+fn a_large_upstream_queue_stays_inside_the_drift_clamp() {
+    // A second of audio stuck upstream is an enormous error, and the trim is
+    // still capped at 0.2%: correction has to stay below the pitch shift a
+    // listener would hear, however far behind the receiver has fallen. Getting
+    // back in step is the cap's job, slowly, not the resampler's, audibly.
+    let frames = ramp(30_000, 1);
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    controls.set_extra_buffered(48_000);
+    let mut p = player_steered_by(controls, frames.len(), &frames);
+
+    let consumed = consumed_rendering(&mut p, 20_000);
+    assert!(consumed > 20_001, "a full queue must read faster, got {consumed}");
+    assert!(
+        consumed <= 20_000 + 20_000 / 500 + 5,
+        "the trim exceeded 0.2% and would be heard: consumed {consumed}"
+    );
+}
+
+#[test]
+fn audio_queued_upstream_does_not_end_priming_early() {
+    // Priming waits for the ring, not for the total: frames still upstream
+    // cannot feed the interpolator, and starting on the strength of them would
+    // underrun on the very first block.
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    controls.set_extra_buffered(48_000);
+    let mut p = player_steered_by(controls, 4_800, &[]);
+
+    let mut out = vec![1.0f32; 64];
+    p.render(&mut out);
+
+    assert!(
+        out.iter().all(|s| *s == 0.0),
+        "an empty ring must stay silent whatever is queued upstream"
+    );
+    assert_eq!(p.underruns(), 0);
+}

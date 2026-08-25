@@ -5,6 +5,14 @@
 //! both claim 48 kHz drift apart by a few samples per second, so a fixed
 //! conversion ratio would slowly empty or overflow the buffer. We correct for
 //! that by nudging the ratio based on how full the buffer actually is.
+//!
+//! "The buffer" means every frame still queued for the device, which is not
+//! always the ring below. A network room parks arrivals in a jitter buffer
+//! first, and steering on the ring alone holds the ring at its target while
+//! the drift piles up upstream, unseen, until whatever owns that queue has to
+//! throw the oldest audio away — a crackle, once per discard. Callers with
+//! something queued in front of the ring report its depth through
+//! [`Controls::set_extra_buffered`] so the correction can act on the lot.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -27,6 +35,11 @@ pub struct Controls {
     muted: AtomicBool,
     /// Extra delay in output frames.
     delay_frames: AtomicUsize,
+    /// Audio queued ahead of the ring buffer, in source frames.
+    ///
+    /// A locally mirrored device has nothing in front of its ring, leaves this
+    /// at zero, and is steered on exactly the figure it always was.
+    extra_buffered: AtomicUsize,
 }
 
 impl Controls {
@@ -35,6 +48,7 @@ impl Controls {
             gain: AtomicU32::new(gain.to_bits()),
             muted: AtomicBool::new(false),
             delay_frames: AtomicUsize::new(0),
+            extra_buffered: AtomicUsize::new(0),
         }
     }
 
@@ -64,6 +78,19 @@ impl Controls {
         let ms = ms.min(MAX_DELAY_MS);
         let frames = (out_rate as u64 * ms as u64 / 1000) as usize;
         self.delay_frames.store(frames, Ordering::Relaxed);
+    }
+
+    /// Audio queued upstream of the ring buffer, in source frames.
+    pub fn extra_buffered(&self) -> usize {
+        self.extra_buffered.load(Ordering::Relaxed)
+    }
+
+    /// Report audio queued upstream of the ring buffer, in source frames.
+    ///
+    /// A plain store because the audio callback reads this on every block and
+    /// must never wait on whoever is counting what has arrived.
+    pub fn set_extra_buffered(&self, frames: usize) {
+        self.extra_buffered.store(frames, Ordering::Relaxed);
     }
 
     pub fn delay_ms(&self, out_rate: u32) -> u32 {
@@ -101,7 +128,8 @@ pub struct Player {
     delay_pos: usize,
     /// Delay in force last block, to notice a change.
     delay_applied: usize,
-    /// Buffer fill (in source frames) we steer towards.
+    /// Fill (in source frames) we steer towards, counting everything queued
+    /// for this device rather than the ring alone.
     target_fill: usize,
     /// While priming we emit silence and wait for the buffer to reach
     /// `target_fill`, so a single underrun doesn't turn into a crackle storm.
@@ -172,7 +200,7 @@ impl Player {
 
     /// Fill one output callback's worth of interleaved samples.
     pub fn render(&mut self, out: &mut [f32]) {
-        let frames_avail = self.fill_frames();
+        let ring_frames = self.fill_frames();
 
         // Read once per block: the values cannot change mid-block, and this
         // keeps the per-sample path free of atomics.
@@ -190,7 +218,10 @@ impl Player {
         }
 
         if self.priming {
-            if frames_avail < self.target_fill {
+            // Priming watches the ring on its own: the interpolator can only
+            // read what has actually arrived here, and starting on the promise
+            // of frames still held upstream is how the first block underruns.
+            if ring_frames < self.target_fill {
                 out.fill(0.0);
                 return;
             }
@@ -203,9 +234,16 @@ impl Player {
             self.advance();
         }
 
-        // Steer the buffer towards `target_fill`: too full -> read slightly
-        // faster, too empty -> slightly slower.
-        let error = frames_avail as f64 - self.target_fill as f64;
+        // Steer towards `target_fill`: too full -> read slightly faster, too
+        // empty -> slightly slower. What counts as "full" is every frame still
+        // waiting to be played, including any queued before the ring: drift
+        // accumulates across the whole chain, so a controller that watches
+        // only the last link pins that link to its target and lets the surplus
+        // grow where it cannot see it. A local device has nothing in front of
+        // its ring, reports zero, and takes precisely the ratio it took before
+        // any of this existed — the behaviour that must not change.
+        let error = (ring_frames + self.controls.extra_buffered()) as f64
+            - self.target_fill as f64;
         let trim = (error * TRIM_GAIN).clamp(-MAX_TRIM, MAX_TRIM);
         let step = self.base_ratio * (1.0 + trim);
 

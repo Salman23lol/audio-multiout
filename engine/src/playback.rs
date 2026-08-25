@@ -52,9 +52,10 @@ impl Playback {
     /// Open `device` and play whatever is written to the returned producer.
     ///
     /// `src_rate` and `src_channels` describe the incoming stream. `target_ms`
-    /// is how much audio to keep buffered ahead of the device, which for a
-    /// network stream is the jitter buffer's job — this one only needs enough
-    /// to cover the gap between callbacks.
+    /// is how much audio to keep buffered ahead of the device: enough to cover
+    /// the gap between callbacks, and once a caller reports what it is holding
+    /// through [`Playback::set_extra_buffered`] it is the depth of that whole
+    /// queue, not of the ring buffer alone.
     pub fn open(
         device: &str,
         src_rate: u32,
@@ -186,6 +187,22 @@ impl Playback {
 
     pub fn muted(&self) -> bool {
         self.controls.muted()
+    }
+
+    /// Report audio queued ahead of this device, in source frames.
+    ///
+    /// A network room holds arrivals in a jitter buffer before they reach the
+    /// ring buffer here, and drift correction that cannot see that queue holds
+    /// the ring at its target while the surplus accumulates upstream, until
+    /// the jitter buffer hits its ceiling and starts discarding the oldest
+    /// audio — which is heard. Reporting the depth lets the same
+    /// fraction-of-a-percent change of ratio absorb the drift instead, and the
+    /// queue settles at its target rather than grinding against the cap.
+    ///
+    /// Cheap enough to call from a timer: it is one atomic store, and the
+    /// audio callback never waits on it.
+    pub fn set_extra_buffered(&self, frames: usize) {
+        self.controls.set_extra_buffered(frames);
     }
 
     /// Times the device asked for audio and there was none — the number that

@@ -21,6 +21,13 @@ const S = {
   // Network rooms, read only while their page is open.
   rooms: { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: null },
   roomForm: { name: "", address: "", invite: "", device: "", myName: "", server: "" },
+  // Which of the rooms page's explanations have been asked for. Nothing there
+  // explains itself unprompted; the words are behind a `?` per panel.
+  roomHints: new Set(),
+  // Whether the room key is spelled out rather than elided, and whether the
+  // internet-access block has been opened for setting up.
+  roomKeyShown: false,
+  roomSetup: false,
   // One line for where a remote join has got to. It lives here rather than in
   // the backend because the join call blocks until it lands or fails — until
   // it returns there is nothing over there to poll.
@@ -414,7 +421,8 @@ function stateSignature() {
     a.running, a.source_name, a.latency_ms,
     a.levels.map((l) => [l.name, l.rate_converted, l.muted, l.gain, l.delay_ms]),
     k.running, k.foreground, k.profile, k.layers,
-    S.appSessions, S.rooms, S.vin, S.cableStage,
+    S.appSessions, roomsSignature(), S.vin, S.cableStage,
+    [...S.roomHints], S.roomKeyShown, S.roomSetup, roomTab,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
   ]);
 }
@@ -631,11 +639,13 @@ function statCard(tone, title, value, unit, iconName) {
 
 /* ====================================================== keyboard drawing */
 
-// A tenkeyless board, laid out in keyboard units so rows line up the way a
-// real keyboard does: the main block is 15u wide, the nav column 3u.
+// A full-size board, laid out in keyboard units so rows line up the way a
+// real keyboard does: the main block is 15u wide, the nav column 3u, and the
+// numpad 4u. Tall numpad keys reserve their matching cell in the next row.
 //
-// Each key is [label, keyName, width, shiftedLegend]. keyName === null means
-// the key exists physically but cannot be mapped (Fn never reaches Windows).
+// Each key is [label, keyName, width, shiftedLegend, rowSpan]. A null entry is
+// a reserved physical cell beneath a two-row key or an intentionally empty
+// part of the board.
 const U = {
   // Row 0 is split into the four groups a real board has.
   fnRow: [
@@ -682,6 +692,28 @@ const U = {
     ["Left Alt", "LeftAlt", 1.25], ["Space", "Space", 6.25],
     ["Right Alt", "RightAlt", 1.25], ["Fn", null, 1.25],
     ["▤", "Menu", 1.25], ["Right Ctrl", "RightCtrl", 1.25],
+  ],
+
+  // The numpad, read the way a grid fills: left to right, top to bottom. The
+  // fourth entry is how many rows a key covers — Add and Enter are two tall,
+  // which is why this is a grid rather than another row of flex boxes.
+  // Columns at index 2 and rows at index 4, because index 3 is the shifted
+  // legend every other key prints above its label.
+  pad: [
+    ["Num", "NumLock", 1, null, 1], ["/", "NumpadDivide", 1, null, 1],
+    ["*", "NumpadMultiply", 1, null, 1], ["−", "NumpadSubtract", 1, null, 1],
+    ["7", "Numpad7", 1, null, 1], ["8", "Numpad8", 1, null, 1],
+    ["9", "Numpad9", 1, null, 1], ["+", "NumpadAdd", 1, null, 2],
+    ["4", "Numpad4", 1, null, 1], ["5", "Numpad5", 1, null, 1],
+    ["6", "Numpad6", 1, null, 1],
+    ["1", "Numpad1", 1, null, 1], ["2", "Numpad2", 1, null, 1],
+    ["3", "Numpad3", 1, null, 1],
+    // Windows reports this as ordinary Return with an extended flag rather
+    // than a key of its own, so there is nothing here to map separately. It
+    // is drawn because the board would look wrong without it, and left
+    // unmappable rather than quietly standing in for the main Enter.
+    ["Enter", null, 1, null, 2],
+    ["0", "Numpad0", 2, null, 1], [".", "NumpadDecimal", 1, null, 1],
   ],
 };
 
@@ -818,16 +850,63 @@ function kbRow(mainGroups, navKeys, mapped) {
 /// key readable and correctly proportioned at any width.
 const KB_DESIGN_WIDTH = 820;
 
-function keyboardBoard() {
-  const mapped = mappedKeys();
-  const kb = h("div", "kb");
+/// The same board with the numpad beside it: eighteen units become twenty-two,
+/// plus the gap between them.
+const KB_DESIGN_WIDTH_PAD = 1020;
 
-  kb.append(kbRow(U.fnRow, U.fnNav, mapped));
-  kb.append(kbRow([U.numbers], U.numbersNav, mapped));
-  kb.append(kbRow([U.top], U.topNav, mapped));
-  kb.append(kbRow([U.home], [null, null, null], mapped));
-  kb.append(kbRow([U.bottom], [null, ["↑", "Up", 1], null], mapped));
-  kb.append(kbRow([U.mods], [["←", "Left", 1], ["↓", "Down", 1], ["→", "Right", 1]], mapped));
+/// The numpad, as a grid rather than four more keys on the end of each row.
+///
+/// Add and Enter are two rows tall, and a row of flex boxes has no way to say
+/// so — the alternative is a fixed pixel height on those two keys, which stops
+/// matching the moment anything else about the board changes. A grid spans
+/// rows by asking, and the empty first row is what keeps the pad aligned with
+/// the number row rather than the function keys, as on a real keyboard.
+function numpadGrid(mapped) {
+  const pad = h("div", "kb-pad");
+  for (const spec of U.pad) {
+    const key = keyCap(spec, mapped);
+    // Grid sizes its own children; the flex growth a key carries for a row
+    // would only fight it.
+    key.style.flex = "none";
+    if (spec[2] > 1) key.style.gridColumn = `span ${spec[2]}`;
+    if (spec[4] > 1) key.style.gridRow = `span ${spec[4]}`;
+    // The unmappable one here is numpad Enter, not Fn, and being told about
+    // the wrong key is worse than being told nothing.
+    if (!spec[1]) {
+      key.title = "Windows reports this as ordinary Enter, so it cannot be mapped on its own";
+    }
+    pad.append(key);
+  }
+  return pad;
+}
+
+/// `numpad` is for the page that exists to edit the whole keyboard. The
+/// dashboard shows the same board without it: there it is a summary sitting
+/// beside four other panels, and the narrower it is the more of it survives
+/// being scaled down to fit.
+function keyboardBoard(numpad = false) {
+  const mapped = mappedKeys();
+  const kb = h("div", `kb${numpad ? " wide" : ""}`);
+  // Read back when scaling: the two boards are laid out at different widths
+  // and each has to be measured against its own.
+  kb.dataset.design = numpad ? String(KB_DESIGN_WIDTH_PAD) : String(KB_DESIGN_WIDTH);
+
+  const rows = h("div", "kb-rows");
+  rows.append(kbRow(U.fnRow, U.fnNav, mapped));
+  rows.append(kbRow([U.numbers], U.numbersNav, mapped));
+  rows.append(kbRow([U.top], U.topNav, mapped));
+  rows.append(kbRow([U.home], [null, null, null], mapped));
+  rows.append(kbRow([U.bottom], [null, ["↑", "Up", 1], null], mapped));
+  rows.append(kbRow([U.mods], [["←", "Left", 1], ["↓", "Down", 1], ["→", "Right", 1]], mapped));
+
+  if (numpad) {
+    const board = h("div", "kb-board");
+    board.append(rows);
+    board.append(numpadGrid(mapped));
+    kb.append(board);
+  } else {
+    kb.append(rows);
+  }
 
   const fit = h("div", "kb-fit");
   fit.append(kb);
@@ -847,7 +926,8 @@ function fitBoards() {
       requestAnimationFrame(fitBoards);
       return;
     }
-    const scale = Math.min(1, avail / KB_DESIGN_WIDTH);
+    const design = Number(kb.dataset.design) || KB_DESIGN_WIDTH;
+    const scale = Math.min(1, avail / design);
     kb.style.transform = `scale(${scale})`;
     // The scaled board no longer contributes its real height to layout, so
     // the wrapper has to carry it or the panel collapses around it.
@@ -1922,6 +2002,10 @@ function healthPanel() {
 /// Update just the level bars. Runs far more often than a full render, and
 /// touches nothing the user might be interacting with.
 async function tickMeters() {
+  // The rooms page borrows this tick for its microphone: a level meter that
+  // only moved once a second would look broken, and it is not worth a timer
+  // of its own. Nothing is read at all until a microphone is chosen.
+  if (S.view === "rooms") return tickRoomMic();
   if (S.view !== "audio") return;
 
   let st;
@@ -1959,6 +2043,29 @@ async function tickMeters() {
     ref.fill.className = lvl.db > -1 ? "clip" : lvl.db > -8 ? "hot" : "";
     ref.db.textContent = `${lvl.db.toFixed(1)} dB`;
   }
+}
+
+/// Counts meter ticks so the microphone can take every other one.
+let micTick = 0;
+
+/// The room microphone's level, asked for directly rather than taken from the
+/// state object: a number that changes every frame would put the whole page
+/// into a permanent redraw if it lived in `S`.
+///
+/// Every other tick, because reading the room state also walks the machine's
+/// capture endpoints — far too much work to do six times a second for one
+/// bar. Three times a second is enough to watch your own voice move it.
+async function tickRoomMic() {
+  if (!roomMicMeter) return;
+  if (micTick++ % 2) return;
+  let st;
+  try {
+    st = await invoke("rooms_state");
+  } catch {
+    return;
+  }
+  const mic = st.hosting && st.hosting.mic;
+  if (mic && mic.device) paintMicLevel(mic.level);
 }
 
 
@@ -2088,7 +2195,7 @@ function boardPanel(p) {
       `Keys left alone here keep doing whatever the base map says.`));
   }
 
-  body.append(keyboardBoard());
+  body.append(keyboardBoard(true));
   body.append(legend());
   return panel("KEYBOARD", "keyboard", [], body);
 }
@@ -3748,11 +3855,92 @@ function vinPanel() {
 // that hosts is already playing the audio, so joining its own room would play
 // it twice, slightly out of step. The interface says so rather than letting
 // somebody find out.
+//
+// It also says as little as it can get away with. This page used to explain
+// itself in full on every visit to somebody who needed the explanation once:
+// four paragraphs, two competing sets of statistics, and a sixty-character
+// key across the middle. None of it was wrong, so all of it is still here —
+// behind the `?` beside each panel, spent only when it is asked for.
 
 let roomTab = "host";
 
+/// The microphone meter, while one is on screen. Painted by the meter tick
+/// rather than by a render, the way the output meters are: a level that moved
+/// the state object would redraw the whole page several times a second.
+let roomMicMeter = null;
+
+/// Everything the panels used to say unprompted, kept and shown on request.
+const ROOM_HINTS = {
+  host:
+    "Other computers running Audio MultiOut on this network can play what " +
+    "this one is playing. They find the room on their own; the key is what " +
+    "decides who gets in. Opening a room makes one, and whoever has it can " +
+    "join while nobody else can — there is no account and no server in the " +
+    "middle, so the key is the whole of it. It is never broadcast: the " +
+    "announcement says a room exists, not how to get in.",
+  keyLan:
+    "Send this to whoever is joining on this network. Copy puts the whole " +
+    "thing on the clipboard; Show spells it out for reading aloud. Anyone " +
+    "who has it can hear this room.",
+  keyRemote:
+    "Send this to whoever is joining, wherever they are. They paste it into " +
+    "one box and press Join — it carries both the key and where to be " +
+    "introduced, so there is only ever one thing to pass on. Anyone who has " +
+    "it can hear this room.",
+  live:
+    "Each listener says how it is getting on. Playing is what you want. " +
+    "Sound is breaking up means packets are arriving late or not at all, " +
+    "usually a busy network. Catching up means that machine ran out of audio " +
+    "and is refilling. Gone quiet means it has not been heard from at all. " +
+    "Hover a listener for its address and the figures underneath.",
+  mic:
+    "A microphone mixed into what the room is already playing, so you can " +
+    "say something over it without stopping anything. The meter moves as " +
+    "soon as a microphone is chosen, which is the only way to know it is the " +
+    "right one before you speak.",
+  remote:
+    "A rendezvous server lets machines beyond this network find the room. " +
+    "Audio still goes machine to machine whenever it can; the server makes " +
+    "the introduction, and carries the stream only when no direct path " +
+    "opens.",
+  server:
+    "There is no public server for this yet — it is a small program you run " +
+    "somewhere with a fixed address, one UDP port, nothing stored. The " +
+    "repository has it under rendezvous/, with a Dockerfile and a systemd " +
+    "unit. Until one is running, a room stays on this network.",
+  join:
+    "A room on this network appears in the list within a second or two of " +
+    "being opened, and pressing it fills in everything but the key. A room " +
+    "somewhere else never appears — paste the invite its host sent you. " +
+    "Whatever is pasted is read by the backend, which decides what it is.",
+  listen:
+    "Volume and mute here affect this computer only — the host and every " +
+    "other listener are untouched. The figures are how far ahead of the " +
+    "speaker the audio is buffered, and what has been lost, arrived late or " +
+    "run dry on the way.",
+};
+
+/// The `?` that opens one panel's explanation.
+function hintBtn(id) {
+  const on = S.roomHints.has(id);
+  const b = h("button", `hint-btn${on ? " on" : ""}`, "?");
+  b.title = on ? "Hide the explanation" : "What is this?";
+  b.addEventListener("click", () => {
+    if (on) S.roomHints.delete(id);
+    else S.roomHints.add(id);
+    render();
+  });
+  return b;
+}
+
+/// The paragraph behind a `?`, added only while it is open.
+function hintBody(box, id, text) {
+  if (S.roomHints.has(id)) box.append(h("div", "hint", text));
+}
+
 function viewRooms() {
   const v = document.createDocumentFragment();
+  roomMicMeter = null;
   v.append(pageHead("Network Rooms", "Play this machine's audio on other computers"));
 
   const r = S.rooms;
@@ -3777,6 +3965,12 @@ function roomTabs(active) {
     const b = h("button", `map-tab${active === id ? " active" : ""}${busy ? " off" : ""}`);
     b.append(icon(icon_, 13), h("span", null, label));
     b.disabled = !!busy;
+    // Why the tab is dead, for the one person who tries it.
+    if (busy) {
+      b.title = id === "host"
+        ? "This machine is listening to somebody else's room"
+        : "This machine is hosting; joining its own room would play everything twice";
+    }
     b.addEventListener("click", () => {
       roomTab = id;
       render();
@@ -3792,21 +3986,24 @@ function hostPanel(r) {
   const body = h("div", "panel-body");
 
   if (r.hosting) {
+    const rx = r.hosting.receivers;
+    const mood = roomMood(rx);
     body.append(liveRoom(r.hosting));
     body.append(remoteAccess(r.hosting.remote));
-    const sub = h("div", "sub-head");
-    sub.append(h("span", null, "Room statistics"));
-    body.append(sub);
-    const p = panel("HOSTING", "speaker", [
-      h("span", "health good", "room active"),
+    // The room's whole summary is a count and a word, and both fit in the
+    // header — which is where somebody looks first and where a strip of tiles
+    // at the foot was competing with the per-listener list for the same job.
+    return panel("HOSTING", "speaker", [
+      el("span", "room-pill", h("span", "dot green"), h("span", null, "room active")),
+      h("span", "count", `${rx.length} listening`),
+      h("span", `health ${mood.cls}`, mood.word),
+      hintBtn("live"),
       btn("btn danger", "Close room", async () => {
         await invoke("stop_hosting");
         await refreshRooms();
         render();
       }, "power", 14),
     ], body);
-    p.append(roomStats(r.hosting));
-    return p;
   }
 
   if (!r.can_host) {
@@ -3821,11 +4018,10 @@ function hostPanel(r) {
   }
 
   body.append(h("div", "empty",
-    "Other computers running Audio MultiOut on this network can play what " +
-    "this one is playing. They will find the room on their own; the code is " +
-    "what decides who gets in."));
+    "Other computers on this network can play what this one is playing."));
+  hintBody(body, "host", ROOM_HINTS.host);
 
-  const row = h("div", "row-wrap");
+  const row = h("div", "row-wrap room-form");
   const nameF = h("div", "field");
   nameF.append(h("label", null, "Room name"));
   const ni = document.createElement("input");
@@ -3836,17 +4032,7 @@ function hostPanel(r) {
   nameF.append(ni);
   row.append(nameF);
 
-  body.append(row);
-
-  body.append(h("div", "empty",
-    "Opening a room makes a key. Whoever has the key can join and nobody else " +
-    "can — there is no account and no server in the middle, so the key is the " +
-    "whole of it. It is never broadcast: the announcement says a room exists, " +
-    "not how to get in."));
-
-  const actions = h("div", "row-wrap");
-  actions.style.marginTop = "12px";
-  actions.append(btn("btn primary", "Open the room", async () => {
+  row.append(btn("btn primary", "Open the room", async () => {
     try {
       await invoke("host_room", {
         room: S.roomForm.name,
@@ -3860,57 +4046,40 @@ function hostPanel(r) {
     await refreshRooms();
     render();
   }, "power", 15));
-  body.append(actions);
+  body.append(row);
 
-  return panel("HOST A ROOM", "speaker", [], body);
+  return panel("HOST A ROOM", "speaker", [hintBtn("host")], body);
 }
 
 function liveRoom(hosting) {
   const wrap = h("div");
+  const remote = hosting.remote && hosting.remote.enabled;
 
   const head = h("div", "room-head");
   const what = h("div");
   what.append(h("div", "room-name", hosting.room));
-  what.append(h("div", "empty",
+  const where = h("div", "empty",
+    remote ? "Open to the internet" : "Open on this network");
+  // The engineering is not hidden, only moved out of the way of somebody who
+  // only wants to know the room is up.
+  where.title =
     `${hosting.sample_rate} Hz · ${hosting.channels} ch · port ${hosting.port}` +
-    (hosting.kbps ? ` · ${hosting.kbps} kbit/s` : "")));
+    (hosting.kbps ? ` · ${hosting.kbps} kbit/s` : "");
+  what.append(where);
   head.append(what);
   head.append(h("div", "grow"));
   wrap.append(head);
 
-  // One thing to send, readable across a room and copyable in one press.
-  //
-  // While the room is only on this network the invite is the key alone, and
-  // the person joining picks the room off their own screen. Once it is open to
-  // the internet the invite carries the rendezvous too, because otherwise they
-  // would need two things from two places and no way to tell which of them
-  // they had got wrong.
-  const remote = hosting.remote && hosting.remote.enabled;
-  const keyBox = h("div", "room-key");
-  const kl = h("div", "k");
-  kl.append(h("span", null, remote ? "INVITE" : "ROOM KEY"));
-  kl.append(h("div", "grow"));
-  kl.append(btn("btn sm", "Copy", async () => {
-    try {
-      await navigator.clipboard.writeText(hosting.invite || hosting.key);
-      say(remote ? "Invite copied — send it to whoever is joining." : "Key copied.", true);
-    } catch {
-      say("Could not reach the clipboard; select it and copy it.", false);
-    }
-  }, "copy", 13));
-  keyBox.append(kl);
-  keyBox.append(h("div", "v", hosting.invite || hosting.key));
-  keyBox.append(h("div", "empty",
-    remote
-      ? "Send this to whoever is joining, wherever they are. They paste it into " +
-        "one box and press Join. Anyone with it can hear this room."
-      : "Send this to whoever is joining on this network. Anyone with it can hear " +
-        "this room."));
-  wrap.append(keyBox);
+  wrap.append(keyBox(hosting, remote));
+
+  const mic = micPanel(hosting);
+  if (mic) wrap.append(mic);
 
   const sub = h("div", "sub-head");
-  sub.append(h("span", null, `Connected devices (${hosting.receivers.length})`));
+  sub.append(h("span", null, "Listening"));
   wrap.append(sub);
+  // The explanation sits above the list it explains, not under it.
+  hintBody(wrap, "live", ROOM_HINTS.live);
 
   if (!hosting.receivers.length) {
     wrap.append(h("div", "empty",
@@ -3920,19 +4089,22 @@ function liveRoom(hosting) {
   }
 
   for (const rx of hosting.receivers) {
-    const row = h("div", "app-row");
+    const row = h("div", "app-row room-rx");
+    // Everything the row used to print sits here instead: available to
+    // anybody who wants it, in the way of nobody who does not.
+    row.title =
+      `${rx.address} · ${rx.buffered_ms} ms buffered · ${rx.lost} lost · ` +
+      `${rx.late} late · ${rx.underruns} dropouts`;
     const dot = h("div", `app-ico ${rx.health === "good" ? "live" : ""}`);
     dot.append(icon(rx.health === "silent" ? "drop" : "monitor", 16));
     row.append(dot);
 
     const who = h("div", "app-who");
     who.append(h("div", "app-name", rx.name));
-    who.append(h("div", "empty",
-      `${rx.address} · ${describeHealth(rx)}`));
+    who.append(h("div", `rx-state ${rx.health}`, rxState(rx.health)));
     row.append(who);
 
     row.append(h("div", "grow"));
-    row.append(h("span", `health ${rx.health}`, rx.health));
     row.append(btn("btn sm", "Remove", async () => {
       try {
         await invoke("remove_receiver", { id: rx.id });
@@ -3947,58 +4119,174 @@ function liveRoom(hosting) {
   return wrap;
 }
 
-/// What the numbers mean, in words. A buffer depth on its own tells nobody
-/// anything; "22 ms buffered, nothing lost" does.
-function describeHealth(rx) {
-  if (rx.silent_secs > 5) return `not heard from for ${rx.silent_secs}s`;
-  const bits = [`${rx.buffered_ms} ms buffered`];
-  if (rx.lost) bits.push(`${rx.lost} lost`);
-  if (rx.late) bits.push(`${rx.late} late`);
-  if (rx.underruns) bits.push(`${rx.underruns} dropouts`);
-  if (bits.length === 1) bits.push("nothing lost");
-  return bits.join(" · ");
+/// The one thing to send, out of the way until it is wanted.
+///
+/// While the room is only on this network the invite is the key alone, and
+/// the person joining picks the room off their own screen. Once it is open to
+/// the internet the invite carries the rendezvous too, because otherwise they
+/// would need two things from two places and no way to tell which of them
+/// they had got wrong.
+///
+/// Either way it is sixty characters nobody reads, so it shows elided: Copy
+/// does the real work, and Show is for reading it out loud.
+function keyBox(hosting, remote) {
+  const full = hosting.invite || hosting.key;
+  const box = h("div", "room-key");
+
+  const kl = h("div", "k");
+  kl.append(h("span", null, remote ? "INVITE" : "ROOM KEY"));
+  kl.append(h("div", "grow"));
+  kl.append(hintBtn("key"));
+  kl.append(btn("btn sm", S.roomKeyShown ? "Hide" : "Show", () => {
+    S.roomKeyShown = !S.roomKeyShown;
+    render();
+  }));
+  kl.append(btn("btn sm", "Copy", async () => {
+    try {
+      await navigator.clipboard.writeText(full);
+      say(remote ? "Invite copied — send it to whoever is joining." : "Key copied.", true);
+    } catch {
+      say("Could not reach the clipboard; press Show, then select it and copy it.", false);
+    }
+  }, "copy", 13));
+  box.append(kl);
+
+  const v = h("div", `v${S.roomKeyShown ? "" : " short"}`,
+    S.roomKeyShown ? full : elideKey(full));
+  if (!S.roomKeyShown) v.title = "Press Show to read the whole of it";
+  box.append(v);
+
+  hintBody(box, "key", remote ? ROOM_HINTS.keyRemote : ROOM_HINTS.keyLan);
+  return box;
 }
 
-/// The strip of numbers that describes the whole room rather than any one
-/// receiver, sat at the foot of the panel the way the dashboard's tiles are.
-function roomStats(hosting) {
-  const rx = hosting.receivers;
-  const avg = rx.length
-    ? Math.round(rx.reduce((a, r) => a + r.buffered_ms, 0) / rx.length)
-    : 0;
-  const lost = rx.reduce((a, r) => a + r.lost, 0);
-  // Loss against everything sent. Two decimals, because on a healthy network
-  // the honest answer is a very small number, not a rounded-away zero.
-  const loss = hosting.packets_sent
-    ? ((lost * 100) / hosting.packets_sent).toFixed(lost ? 2 : 0)
-    : "0";
-  // The room is only as well as its worst listener.
-  const worst =
-    ["silent", "struggling", "lossy", "starting"].find((w) =>
-      rx.some((r) => r.health === w),
-    ) || (rx.length ? "good" : "—");
+/// A key short enough to check at a glance against the one in somebody's
+/// hand: the first two groups and the last two. An invite keeps its server,
+/// which is the half of it a person can actually recognise.
+function elideKey(text) {
+  const at = (text || "").lastIndexOf("@");
+  const key = at > 0 ? text.slice(0, at) : text || "";
+  const tail = at > 0 ? text.slice(at) : "";
+  const groups = key.split("-");
+  if (groups.length < 6) return text || "";
+  return `${groups.slice(0, 2).join("-")}…${groups.slice(-2).join("-")}${tail}`;
+}
 
-  const tiles = h("div", "mini-tiles");
-  for (const [tone, ic, k, v] of [
-    ["blue", "monitor", "Connected", String(rx.length)],
-    ["green", "gauge", "Avg buffered", `${avg} ms`],
-    ["amber", "drop", "Loss", `${loss}%`],
-    ["purple", "health", "Health", worst],
-  ]) {
-    const t = h("div", `mini ${tone}`);
-    const box = h("div", "ico");
-    box.append(icon(ic, 15));
-    t.append(box);
-    const txt = h("div");
-    txt.append(h("div", "k", k));
-    txt.append(h("div", "v", v));
-    t.append(txt);
-    tiles.append(t);
+/// Talking into the room.
+///
+/// The dropdown is offered before anybody speaks, and the meter answers the
+/// only question worth asking of a list of microphones: which of these is the
+/// one in front of me.
+function micPanel(hosting) {
+  const mics = S.rooms.microphones;
+  // The backend sends this once it has looked for capture devices. Until it
+  // does there is nothing truthful to draw, so nothing is drawn.
+  if (!Array.isArray(mics)) return null;
+
+  const mic = hosting.mic || { device: null, level: 0 };
+  const box = h("div", "room-mic");
+
+  const head = h("div", "k");
+  head.append(icon("activity", 13));
+  head.append(h("span", null, "TALK INTO THE ROOM"));
+  head.append(h("div", "grow"));
+  if (mic.device) head.append(h("span", "health good", "live"));
+  head.append(hintBtn("mic"));
+  box.append(head);
+
+  const options = [{ value: "", label: "Off", detail: "the room hears no microphone" }];
+  for (const m of mics) {
+    options.push({
+      value: m.name,
+      label: m.name,
+      detail: m.is_default ? "system default" : "",
+    });
   }
-  return tiles;
+  const row = h("div", "row-wrap");
+  row.append(dropdown(
+    mics.length ? options : [{ value: "", label: "No microphones found" }],
+    mic.device || "",
+    (v) => setRoomMic(v),
+    { wide: true, disabled: !mics.length },
+  ));
+  box.append(row);
+
+  if (mic.device) {
+    const meter = h("div", "out-meter");
+    const bar = h("div", "bar");
+    const fill = h("span");
+    bar.append(fill);
+    const word = h("span", "db", "…");
+    meter.append(bar, word);
+    box.append(meter);
+    // Handed to the meter tick, which is the only thing that paints it.
+    roomMicMeter = { fill, word };
+    paintMicLevel(mic.level);
+  }
+
+  hintBody(box, "mic", ROOM_HINTS.mic);
+  return box;
+}
+
+/// Choose the microphone the room hears, or none of them.
+async function setRoomMic(device) {
+  try {
+    await invoke("set_room_mic", { device: device || null });
+  } catch (e) {
+    say(String(e), false);
+  }
+  await refreshRooms();
+  render();
+}
+
+/// The level as a bar and a word. A word, because somebody about to speak
+/// wants to know they can be heard, not by how many decibels.
+function paintMicLevel(level) {
+  if (!roomMicMeter) return;
+  const v = Math.max(0, Math.min(1, level || 0));
+  // Square-rooted: speech spends most of its life near the bottom of a linear
+  // scale, and a bar that never leaves the left looks broken.
+  roomMicMeter.fill.style.width = `${Math.round(Math.sqrt(v) * 100)}%`;
+  roomMicMeter.fill.className = v > 0.9 ? "clip" : v > 0.6 ? "hot" : "";
+  roomMicMeter.word.textContent =
+    v < 0.02 ? "silent" : v > 0.9 ? "too loud" : "hearing you";
+}
+
+/// What the backend's word for a receiver means to the person reading it.
+///
+/// The judgement is the backend's: it has the four numbers and already turns
+/// them into a word. Forming a second opinion here is how two halves of one
+/// interface end up disagreeing about the same machine.
+const RX_STATE = {
+  good: "Playing",
+  lossy: "Sound is breaking up",
+  struggling: "Catching up",
+  silent: "Gone quiet",
+  starting: "Starting up",
+};
+
+const rxState = (word) => RX_STATE[word] || word;
+
+/// One word for the room, which is the worst word among its listeners: a room
+/// is only as well as the machine having the worst time of it.
+function roomMood(receivers) {
+  if (!receivers.length) return { word: "nobody yet", cls: "starting" };
+  for (const [health, word] of [
+    ["silent", "one gone quiet"],
+    ["struggling", "one catching up"],
+    ["lossy", "breaking up"],
+    ["starting", "starting up"],
+  ]) {
+    if (receivers.some((r) => r.health === health)) return { word, cls: health };
+  }
+  return { word: "all well", cls: "good" };
 }
 
 /// The room's reach beyond this network.
+///
+/// One line until it is either working or being set up: until a rendezvous
+/// server exists this is a third of the page spent describing something
+/// nobody can use yet.
 ///
 /// State words arrive from the backend untranslated — registering, waiting,
 /// punching, connected — so the page can never disagree with it about what a
@@ -4017,19 +4305,10 @@ function remoteAccess(remote = { enabled: false, state: "off", relaying: false }
   const refused = remote.enabled && !known.includes(remote.state);
   head.append(h("span", `health ${refused ? "stopped" : remote.state}`,
     refused ? "refused" : remote.state));
-  box.append(head);
+  head.append(hintBtn("remote"));
 
   if (remote.enabled) {
-    const bits = [];
-    if (refused) bits.push(remote.state);
-    if (remote.public) bits.push(`public address ${remote.public}`);
-    if (remote.peer) bits.push(`peer ${remote.peer}`);
-    box.append(h("div", "empty",
-      bits.length
-        ? bits.join(" · ")
-        : "Registered; waiting to hear what this machine looks like from outside."));
-    const row = h("div", "row-wrap");
-    row.append(btn("btn danger sm", "Close internet access", async () => {
+    head.append(btn("btn danger sm", "Close", async () => {
       try {
         await invoke("close_room_remote");
       } catch (e) {
@@ -4038,15 +4317,29 @@ function remoteAccess(remote = { enabled: false, state: "off", relaying: false }
       await refreshRooms();
       render();
     }, "power", 13));
-    box.append(row);
+    box.append(head);
+
+    const bits = [];
+    if (refused) bits.push(remote.state);
+    if (remote.public) bits.push(`reachable at ${remote.public}`);
+    if (remote.peer) bits.push(`connected to ${remote.peer}`);
+    box.append(h("div", "empty",
+      bits.length
+        ? bits.join(" · ")
+        : "Registered; waiting to hear what this machine looks like from outside."));
+    hintBody(box, "remote", ROOM_HINTS.remote);
     return box;
   }
 
-  box.append(h("div", "empty",
-    "A rendezvous server lets machines beyond this network find the room. " +
-    "Audio still goes machine to machine whenever it can; the server makes " +
-    "the introduction, and carries the stream only when no direct path " +
-    "opens."));
+  head.append(btn("btn sm", S.roomSetup ? "Hide" : "Set up", () => {
+    S.roomSetup = !S.roomSetup;
+    render();
+  }));
+  box.append(head);
+  hintBody(box, "remote", ROOM_HINTS.remote);
+
+  if (!S.roomSetup) return box;
+
   const row = h("div", "row-wrap");
   row.append(serverField());
   // Disabled while the box is empty rather than refusing after the press:
@@ -4070,13 +4363,7 @@ function remoteAccess(remote = { enabled: false, state: "off", relaying: false }
   box.append(row);
 
   // What the box wants, said where it can be read before anything is pressed.
-  if (!ready) {
-    box.append(h("div", "hint",
-      "There is no public server for this yet — it is a small program you run " +
-      "somewhere with a fixed address, one UDP port, nothing stored. The " +
-      "repository has it under rendezvous/, with a Dockerfile and a systemd " +
-      "unit. Until one is running, a room stays on this network."));
-  }
+  if (!ready) box.append(h("div", "hint", ROOM_HINTS.server));
   return box;
 }
 
@@ -4121,13 +4408,18 @@ function orDivider(text) {
 
 function joinPanel(r) {
   if (r.listening) {
+    const l = r.listening;
     return panel("LISTENING", "monitor", [
+      h("span", "count", l.remote ? "over the internet" : "on this network"),
+      h("span", `health ${l.state === "playing" ? "good" : l.state}`,
+        listenState(l.state)),
+      hintBtn("listen"),
       btn("btn danger", "Leave", async () => {
         await invoke("leave_room");
         await refreshRooms();
         render();
       }, "power", 14),
-    ], listeningBody(r.listening));
+    ], listeningBody(l));
   }
 
   const body = h("div", "panel-body");
@@ -4135,34 +4427,33 @@ function joinPanel(r) {
   if (r.discovery_error) {
     body.append(h("div", "empty", `Cannot listen for rooms: ${r.discovery_error}`));
   }
+  hintBody(body, "join", ROOM_HINTS.join);
 
   const sub = h("div", "sub-head");
-  sub.append(h("span", null, "Discovered rooms"));
+  sub.append(h("span", null, "Rooms on this network"));
   sub.append(btn("btn sm", "Rescan", async () => {
     await refreshRooms();
     render();
   }, "refresh", 13));
   body.append(sub);
 
-  if (!r.discovered.length) {
-    body.append(h("div", "empty",
-      "None found yet. A room on this network appears within a second or two of " +
-      "being opened. A room somewhere else never will — paste its invite below."));
-  }
+  if (!r.discovered.length) body.append(h("div", "empty", "None found yet."));
 
   for (const room of r.discovered) {
     // The whole row is the control: press it and the form below is filled
     // in, leaving only the key to paste.
     const row = h("button", "app-row room-found");
+    row.title = `${room.address} · ${room.sample_rate} Hz · ${room.channels} ch`;
     const ico = h("div", "app-ico live");
     ico.append(icon("speaker", 16));
     row.append(ico);
 
     const who = h("div", "app-who");
     who.append(h("div", "app-name", room.room));
-    who.append(h("div", "empty",
-      `${room.address} · ${room.sample_rate} Hz · ${room.channels} ch` +
-      (room.receivers ? ` · ${room.receivers} listening` : "")));
+    who.append(h("div", "rx-state good",
+      room.receivers
+        ? `${room.receivers} already listening`
+        : "nobody listening yet"));
     row.append(who);
     row.append(h("div", "grow"));
     row.append(h("span", "tag", "needs key"));
@@ -4174,9 +4465,9 @@ function joinPanel(r) {
     body.append(row);
   }
 
-  body.append(orDivider("or join manually"));
+  body.append(orDivider("or paste an invite"));
   body.append(joinForm());
-  return panel("JOIN A ROOM", "monitor", [], body);
+  return panel("JOIN A ROOM", "monitor", [hintBtn("join")], body);
 }
 
 function joinForm() {
@@ -4324,48 +4615,43 @@ async function joinFromInvite() {
   render();
 }
 
+/// The states a listener can be in, which the backend already names.
+const LISTEN_STATE = {
+  playing: "Playing",
+  connecting: "Connecting",
+  reconnecting: "Sound dropped — reconnecting",
+  stopped: "Stopped",
+};
+
+const listenState = (word) => LISTEN_STATE[word] || word;
+
 function listeningBody(l) {
   const body = h("div", "panel-body");
 
   const head = h("div", "room-head");
   const what = h("div");
   what.append(h("div", "room-name", l.room || "Room"));
-  what.append(h("div", "empty",
-    `${l.host} · playing on ${l.device}` +
-    (l.remote ? " · over the internet" : "") +
-    (l.rate_converted ? " · rate converted" : "")));
+  const where = h("div", "empty", `Playing on ${l.device}`);
+  where.title =
+    `from ${l.host} · ${l.sample_rate} Hz · ${l.buffered_ms} ms buffered · ` +
+    `${l.lost} lost · ${l.late} late · ${l.underruns} dropouts · ` +
+    `${l.reconnects} reconnects` +
+    (l.rate_converted ? " · rate converted" : "");
+  what.append(where);
   head.append(what);
   head.append(h("div", "grow"));
-  head.append(h("span", `health ${l.state === "playing" ? "good" : l.state}`, l.state));
   body.append(head);
 
+  // The backend fills this in only when something has gone wrong, so it is
+  // never noise.
   if (l.detail) body.append(h("div", "empty", l.detail));
-
-  const m = h("div", "metrics");
-  for (const [ic, k, val, tone] of [
-    ["gauge", "Buffered", `${l.buffered_ms} ms`, "blue"],
-    ["drop", "Lost", String(l.lost), "amber"],
-    ["activity", "Late", String(l.late), "purple"],
-    ["health", "Dropouts", String(l.underruns), "green"],
-    ["refresh", "Reconnects", String(l.reconnects), "blue"],
-  ]) {
-    const cell = h("div", "metric");
-    const i = icon(ic, 17, "ico");
-    i.style.color = `var(--${tone}-bright)`;
-    cell.append(i);
-    const t = h("div");
-    t.append(h("div", "k", k));
-    t.append(h("div", "v", val));
-    cell.append(t);
-    m.append(cell);
-  }
-  body.append(m);
 
   // Volume here is local: it changes what this machine plays, not what the
   // host sends, so it cannot disturb anybody else in the room.
   const vol = h("div", "row-wrap");
   vol.style.marginTop = "14px";
   const sw = h("button", `switch${l.muted ? "" : " on"}`);
+  sw.title = l.muted ? "Play this room here" : "Silence this room here";
   sw.addEventListener("click", async () => {
     await invoke("set_room_volume", { gain: null, muted: !l.muted });
     await refreshRooms();
@@ -4386,9 +4672,31 @@ function listeningBody(l) {
     },
   }));
   body.append(vol);
-  body.append(h("div", "empty",
-    "Volume and mute here affect this computer only — the host and every " +
-    "other listener are untouched."));
+
+  // The figures live behind the same `?` as the explanation, and are polled
+  // live only while it is open.
+  if (S.roomHints.has("listen")) {
+    body.append(h("div", "hint", ROOM_HINTS.listen));
+    const m = h("div", "metrics");
+    for (const [ic, k, val, tone] of [
+      ["gauge", "Buffered", `${l.buffered_ms} ms`, "blue"],
+      ["drop", "Lost", String(l.lost), "amber"],
+      ["activity", "Late", String(l.late), "purple"],
+      ["health", "Dropouts", String(l.underruns), "green"],
+      ["refresh", "Reconnects", String(l.reconnects), "blue"],
+    ]) {
+      const cell = h("div", "metric");
+      const i = icon(ic, 17, "ico");
+      i.style.color = `var(--${tone}-bright)`;
+      cell.append(i);
+      const t = h("div");
+      t.append(h("div", "k", k));
+      t.append(h("div", "v", val));
+      cell.append(t);
+      m.append(cell);
+    }
+    body.append(m);
+  }
   return body;
 }
 
@@ -4401,6 +4709,36 @@ async function refreshRooms(force) {
   } catch (e) {
     S.rooms = { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: String(e) };
   }
+}
+
+/// What the rooms page actually shows, which is much less than the backend
+/// sends.
+///
+/// Buffer depths, packet counts and a microphone level move every poll, and
+/// putting them in the render signature redrew the page — restarting every
+/// animation on it — once a second for figures nobody had asked to see. They
+/// are live again the moment somebody opens a `?`, which is the only place
+/// they are printed.
+function roomsSignature() {
+  const r = S.rooms;
+  if (S.roomHints.size) return r;
+  const host = r.hosting;
+  const listen = r.listening;
+  return [
+    r.can_host,
+    r.discovery_error,
+    r.discovered.map((d) => [d.room, d.address, d.receivers]),
+    (r.microphones || []).map((m) => [m.name, m.is_default]),
+    host && [
+      host.room, host.invite, host.key, host.remote,
+      host.mic && host.mic.device,
+      host.receivers.map((x) => [x.id, x.name, x.health]),
+    ],
+    listen && [
+      listen.room, listen.state, listen.detail, listen.device,
+      listen.muted, listen.gain, listen.remote,
+    ],
+  ];
 }
 
 /* ---------------------------------------------------------------- render */

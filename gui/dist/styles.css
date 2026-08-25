@@ -547,6 +547,29 @@ button.seg:hover { background: var(--panel-2); color: var(--text); }
     inset 0 14px 28px rgba(0, 0, 0, 0.45);
 }
 
+/* With a numpad the board is wider; the scale in `fitBoards` reads whichever
+   design width the board was built at. */
+.kb.wide { width: 1020px; }
+
+/* Rows on the left, numpad on the right, one gap between them. */
+.kb-board { display: flex; gap: 14px; align-items: flex-start; }
+.kb-rows { display: flex; flex-direction: column; gap: 7px; flex: 18 1 0; min-width: 0; }
+
+/* Rows of 38px keys with a 7px gap, so the pad's rows land exactly on the
+   board's own. The first row is left empty: a real numpad starts level with
+   the number row, not the function keys. */
+.kb-pad {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  grid-auto-rows: 38px;
+  gap: 7px 5px;
+  flex: 4 1 0;
+  min-width: 0;
+  padding-top: 45px;
+}
+/* A key spanning two rows is sized by the grid, not by its own height. */
+.kb-pad .key { height: auto; }
+
 .kb-row { display: flex; gap: 14px; align-items: stretch; }
 .kb-main { display: flex; gap: 5px; flex: 15 1 0; min-width: 0; }
 .kb-nav { display: flex; gap: 5px; flex: 3 1 0; min-width: 0; }
@@ -2081,6 +2104,104 @@ input[type="range"] { accent-color: var(--blue); }
   color: var(--text-faint);
   line-height: 1.5;
 }
+
+/* ================================================= rooms: saying less ====
+ *
+ * The page was documentation with controls in it. Every panel says one line
+ * now, and the paragraphs it used to print unprompted sit behind the `?` by
+ * the panel's title: the same words, spent only when they are asked for.
+ */
+
+.hint-btn {
+  width: 19px;
+  height: 19px;
+  flex: none;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  /* The labels it sits beside are letter-spaced; a lone question mark must
+     not inherit the trailing gap. */
+  letter-spacing: normal;
+}
+.hint-btn:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--line));
+}
+.hint-btn.on {
+  color: var(--blue-bright);
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--line));
+  background: color-mix(in srgb, var(--blue) 16%, var(--panel));
+}
+
+/* A room that is up says so where the eye lands first, with the same live dot
+   the title bar uses. */
+.room-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--green-bright);
+}
+.room-pill .dot { animation: roomBeat 2.4s ease-in-out infinite; }
+@keyframes roomBeat { 50% { opacity: 0.35; } }
+
+/* These rows put a control at their right edge and a spacer before it, and
+   the spacer needs telling to take the room. */
+.room-head .grow,
+.room-rx .grow,
+.room-found .grow { flex: 1; }
+
+/* How a listener is getting on, in the words somebody would use out loud.
+   The colour says the same thing as the word, so a list of them can be read
+   without being read. */
+.rx-state { font-size: 11px; color: var(--text-faint); margin-top: 1px; }
+.rx-state.good { color: var(--green-bright); }
+.rx-state.lossy { color: var(--amber-bright); }
+.rx-state.struggling,
+.rx-state.silent { color: var(--red); }
+
+/* Elided, the key is one short line, and must not be broken across two. */
+.room-key .v.short { word-break: normal; margin-bottom: 0; }
+/* The label these sit beside is letter-spaced; button text must not be. */
+.room-key .k .btn { padding: 4px 9px; font-size: 11px; letter-spacing: normal; }
+
+/* The name field and the button that acts on it belong on one line, with the
+   button on the input's baseline rather than the label's. */
+.room-form { align-items: flex-end; }
+
+/* Talking into the room: one dropdown, and the proof that it is working. */
+.room-mic {
+  margin: 14px 0 4px;
+  padding: 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--green) 34%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--green) 9%, var(--panel-2));
+}
+.room-mic .k {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: var(--text-faint);
+  margin-bottom: 9px;
+}
+.room-mic .k svg { color: var(--green-bright); }
+.room-mic .k .grow { flex: 1; }
+/* "hearing you" is wider than "-12.4 dB" ever was. */
+.room-mic .out-meter .db { width: 74px; }
+
+/* Internet access is a single line until it is either working or being set
+   up, so its head carries the controls and there is nothing underneath. */
+.room-remote .k { margin-bottom: 0; }
+.room-remote .k .btn { padding: 4px 9px; font-size: 11px; letter-spacing: normal; }
+.room-remote .row-wrap { margin-top: 11px; }
+.room-remote .empty { padding-bottom: 0; }
 
 /* ============================================ the floating room panel ====
  *

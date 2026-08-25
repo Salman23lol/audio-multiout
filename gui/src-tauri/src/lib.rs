@@ -13,6 +13,7 @@ mod appinfo;
 mod apps;
 mod keyboard;
 mod mini;
+mod mixer;
 mod rooms;
 mod settings;
 mod setup;
@@ -880,6 +881,7 @@ pub fn run() {
             rooms::close_room_remote,
             rooms::join_room_remote,
             rooms::join_room_invite,
+            rooms::set_room_mic,
             rooms::set_rendezvous_server,
             mini::open_main_window,
             mini::set_mini_position,
@@ -921,6 +923,23 @@ pub fn run() {
             let handle = app.handle().clone();
             let saved = settings::load(&handle);
             *app.state::<AppState>().settings.lock().unwrap() = saved.clone();
+
+            // A room's jitter buffer is upstream of the speaker's own, and the
+            // drift correction can only steer on what it can see. This is what
+            // shows it the rest — for as long as the app runs, because the
+            // page it used to depend on stops polling the moment the window is
+            // hidden, which is exactly when a room is most likely to be live.
+            std::thread::Builder::new()
+                .name("room-depth".into())
+                .spawn({
+                    let handle = handle.clone();
+                    move || {
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            handle.state::<AppState>().rooms.report_depth();
+                        }
+                    }
+                })?;
 
             build_tray(&handle)?;
 

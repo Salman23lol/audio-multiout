@@ -19,6 +19,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use multiout_engine::input::Microphone;
 use multiout_engine::{Engine, Playback, Tap};
 use multiout_net::crypto::RoomKey;
 use multiout_net::host::{Room, RoomConfig};
@@ -40,6 +41,13 @@ const TAP_BUFFER_MS: u32 = 500;
 /// stacking a second cushion on top of it would only add delay.
 const PLAYBACK_BUFFER_MS: u32 = 40;
 
+/// How much microphone audio to hold before the mixer takes it.
+///
+/// Enough to ride out the gap between capture callbacks, and no more: a voice
+/// held longer is a voice heard later, and the mixer drops anything older
+/// rather than letting a delay build up.
+const MIC_BUFFER_MS: u32 = 60;
+
 /// How long a remote join keeps at it before giving up.
 ///
 /// Reaching a room across the internet means registering with the rendezvous
@@ -58,6 +66,9 @@ pub struct RoomsState {
     pub hosting: Option<HostView>,
     pub listening: Option<ListenView>,
     pub discovered: Vec<FoundView>,
+    /// Capture devices on this machine, so the page can offer them without a
+    /// command of its own.
+    pub microphones: Vec<MicView>,
     /// Set when discovery could not start, so the page can say why the list is
     /// empty rather than looking broken.
     pub discovery_error: Option<String>,
@@ -83,6 +94,8 @@ pub struct HostView {
     /// Where the room stands with the wider internet, so the page can show
     /// the punching-through story rather than a button that just sits there.
     pub remote: RemoteView,
+    /// The microphone going out with the audio, if one was chosen.
+    pub mic: MicState,
 }
 
 /// The room's reach beyond the LAN, in terms the page can print.
@@ -156,6 +169,24 @@ pub struct ListenView {
     pub remote: bool,
 }
 
+/// A capture device, as the page lists it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MicView {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// The microphone mixed into a hosted room, if any.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MicState {
+    /// `None` when nothing is being mixed in — the room carries only what the
+    /// machine is playing.
+    pub device: Option<String>,
+    /// Loudest sample of the last block, 0.0..=1.0, so somebody can see the
+    /// microphone is live before they speak into it.
+    pub level: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FoundView {
     pub room: String,
@@ -177,6 +208,12 @@ struct Hosting {
     /// Kept so the page can show it: somebody has to be able to read the key
     /// out to the person joining.
     key: RoomKey,
+    /// Sums the capture and the microphone into the one stream a room can be
+    /// fed from.
+    mixer: crate::mixer::Mixer,
+    /// The open microphone, kept alive for exactly as long as it is being
+    /// mixed in. Dropping it releases the device.
+    mic: Option<Microphone>,
     /// The rendezvous this room was opened to, as it was typed. Kept so the
     /// invite can name it — the room itself only knows the address it
     /// resolved to, which is not what anybody should be asked to pass on.
@@ -235,9 +272,19 @@ impl Rooms {
         let mut tap = engine
             .add_tap(TAP_BUFFER_MS)
             .map_err(|e| format!("{e:#}"))?;
-        let audio = tap
+        let captured = tap
             .take_audio()
             .ok_or("the engine handed back a tap with no audio")?;
+
+        // Everything the room sends goes through the mixer, whether or not a
+        // microphone is ever switched on: a room that had to be reopened to
+        // start talking would be a room nobody talks in.
+        let (mixer, audio) = crate::mixer::Mixer::start(
+            captured,
+            tap.sample_rate,
+            tap.channels,
+            TAP_BUFFER_MS,
+        );
 
         // An empty box means "make me one", which is what almost everybody
         // wants: a key nobody chose is a key nobody can guess.
@@ -261,6 +308,8 @@ impl Rooms {
         *slot = Some(Hosting {
             room: opened,
             tap,
+            mixer,
+            mic: None,
             key,
             server: None,
             opened: Instant::now(),
@@ -285,10 +334,44 @@ impl Rooms {
         let audio = tap
             .take_audio()
             .ok_or("the engine handed back a tap with no audio")?;
-        hosting.room.replace_source(audio).map_err(|e| format!("{e:#}"))?;
+        // The mixer sits between the engine and the room, so it is the mixer
+        // that has to follow the restart; the room's own source never changes.
+        hosting.mixer.replace_system(audio);
         // The old tap is dropped only now: holding it until the new one is
         // accepted means a failure leaves the room exactly as it was.
         hosting.tap = tap;
+        Ok(())
+    }
+
+    /// Mix a microphone into the room, or stop mixing one.
+    ///
+    /// Opened at the room's own rate and channel count, so what arrives at the
+    /// far end needs no second conversion — and so a mono headset is heard in
+    /// both ears rather than only the left.
+    pub fn set_microphone(&self, device: Option<&str>) -> Result<(), String> {
+        let mut slot = self.hosting.lock().unwrap();
+        let Some(hosting) = slot.as_mut() else {
+            return Err("open a room first".into());
+        };
+
+        let Some(name) = device else {
+            hosting.mixer.set_microphone(None);
+            hosting.mic = None;
+            return Ok(());
+        };
+
+        let status = hosting.room.status();
+        let (mic, audio) = Microphone::open(
+            Some(name),
+            status.sample_rate,
+            status.channels,
+            MIC_BUFFER_MS,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        hosting.mixer.set_microphone(Some(audio));
+        // Held only now: the old microphone is released once the new one is
+        // being mixed, so switching devices never leaves the room silent.
+        hosting.mic = Some(mic);
         Ok(())
     }
 
@@ -471,6 +554,29 @@ impl Rooms {
         Ok(())
     }
 
+    /// Tell the speaker how much audio is still queued behind it.
+    ///
+    /// The drift correction steers the playback ring towards a target fill,
+    /// which is the whole queue for a local device. A room has a jitter buffer
+    /// in front of it, and audio waiting *there* is invisible to the
+    /// correction — so a clock difference of a fraction of a percent piles up
+    /// in the jitter buffer instead of being corrected away, until it reaches
+    /// the cap and packets start being discarded. That discard is what a
+    /// listener hears as crackle, and it was the fault behind a real report of
+    /// "distorted" audio sitting at 385 ms of a 400 ms buffer.
+    ///
+    /// Reporting the depth closes the loop: the correction then steers on the
+    /// whole queue, and the difference is absorbed by resampling nobody can
+    /// hear. Cheap enough to call twenty times a second, which is far faster
+    /// than any clock can drift.
+    pub fn report_depth(&self) {
+        if let Some(listening) = self.listening.lock().unwrap().as_ref() {
+            listening
+                .playback
+                .set_extra_buffered(listening.listener.buffered_frames());
+        }
+    }
+
     pub fn stop_listening(&self) {
         *self.listening.lock().unwrap() = None;
     }
@@ -530,6 +636,10 @@ impl Rooms {
                         None
                     },
                 ),
+                mic: MicState {
+                    device: h.mic.as_ref().map(|m| m.info().device),
+                    level: h.mixer.mic_level(),
+                },
                 remote: if remote.enabled {
                     RemoteView {
                         enabled: true,
@@ -595,11 +705,26 @@ impl Rooms {
             })
             .unwrap_or_default();
 
+        // Enumerating capture devices is a WASAPI walk, so it is done here
+        // with the rest of the page's state rather than on its own timer: the
+        // list changes when somebody plugs a headset in, not between frames.
+        let microphones = multiout_engine::input::input_devices()
+            .map(|list| {
+                list.into_iter()
+                    .map(|d| MicView {
+                        name: d.name,
+                        is_default: d.is_default,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         RoomsState {
             can_host: engine_running,
             hosting,
             listening,
             discovered,
+            microphones,
             discovery_error: self.discovery_error.lock().unwrap().clone(),
         }
     }
@@ -713,6 +838,24 @@ pub fn join_room_remote(
     state.rooms.join_remote(&server, &key, &name, &device)?;
     app.state::<crate::appinfo::AppInfo>()
         .record("audio", format!("joined a room via {server}"));
+    Ok(())
+}
+
+/// Choose which microphone goes out with the room, or `null` for none.
+#[tauri::command]
+pub fn set_room_mic(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    device: Option<String>,
+) -> Result<(), String> {
+    state.rooms.set_microphone(device.as_deref())?;
+    app.state::<crate::appinfo::AppInfo>().record(
+        "audio",
+        match device {
+            Some(name) => format!("talking into the room through {name}"),
+            None => "microphone off".to_string(),
+        },
+    );
     Ok(())
 }
 
