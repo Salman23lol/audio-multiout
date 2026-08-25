@@ -232,9 +232,11 @@ fn a_receiver_from_outside_hears_the_room() {
     assert_eq!(joined.sample_rate, RATE, "the room's rate");
     assert_eq!(joined.channels, CH, "the room's channels");
 
-    wait_for("audio to arrive from across the rendezvous", PATIENCE, || {
-        cons.occupied_len() > FRAMES * CH as usize * 4
-    });
+    wait_for(
+        "audio to arrive from across the rendezvous",
+        PATIENCE,
+        || cons.occupied_len() > FRAMES * CH as usize * 4,
+    );
 
     // And the host knows who it is serving, which is what the page shows.
     wait_for("the host to list its remote receiver", PATIENCE, || {
@@ -242,7 +244,10 @@ fn a_receiver_from_outside_hears_the_room() {
     });
 
     let remote = room.remote();
-    assert!(remote.enabled, "the room should still be open to the internet");
+    assert!(
+        remote.enabled,
+        "the room should still be open to the internet"
+    );
     assert_eq!(remote.state, "connected", "state was {}", remote.state);
     assert!(
         remote.public.is_some(),

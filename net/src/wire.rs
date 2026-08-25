@@ -61,7 +61,10 @@ pub enum Incoming {
     /// A sealed control message and the counter it was sealed with. The
     /// counter travels because UDP reorders, and a nonce that counted
     /// arrivals would disagree with the sender the first time it did.
-    Control { counter: u64, body: Vec<u8> },
+    Control {
+        counter: u64,
+        body: Vec<u8>,
+    },
     Audio(Vec<u8>),
 }
 

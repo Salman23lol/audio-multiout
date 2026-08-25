@@ -448,7 +448,13 @@ fn spawn_audio(
                         // room never starts this thread.
                         continue;
                     };
-                    feed(&shared, &cipher, &datagram[..len], &mut scratch, &mut samples);
+                    feed(
+                        &shared,
+                        &cipher,
+                        &datagram[..len],
+                        &mut scratch,
+                        &mut samples,
+                    );
                 }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock

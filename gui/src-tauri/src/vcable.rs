@@ -122,7 +122,11 @@ fn err(e: windows::core::Error) -> String {
 }
 
 /// Which cable product a name belongs to, if any.
-fn family_of(name: &str) -> Option<String> {
+///
+/// Public because a cable is not somewhere anybody wants audio *played*: the
+/// device list is marked with this so a room, or anything else choosing an
+/// output on somebody's behalf, never picks one by accident.
+pub fn family_of(name: &str) -> Option<String> {
     let lower = name.to_ascii_lowercase();
     FAMILIES
         .iter()

@@ -20,7 +20,7 @@ const S = {
   appSessions: [],
   // Network rooms, read only while their page is open.
   rooms: { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: null },
-  roomForm: { name: "", address: "", joinKey: "", device: "", myName: "", server: "", remote: false },
+  roomForm: { name: "", address: "", invite: "", device: "", myName: "", server: "" },
   // One line for where a remote join has got to. It lives here rather than in
   // the backend because the join call blocks until it lands or fails — until
   // it returns there is nothing over there to poll.
@@ -3878,25 +3878,34 @@ function liveRoom(hosting) {
   head.append(h("div", "grow"));
   wrap.append(head);
 
-  // The key has to be readable across a room and copyable in one press: it is
-  // the only thing somebody joining actually needs, and the only thing they
-  // must not get wrong.
+  // One thing to send, readable across a room and copyable in one press.
+  //
+  // While the room is only on this network the invite is the key alone, and
+  // the person joining picks the room off their own screen. Once it is open to
+  // the internet the invite carries the rendezvous too, because otherwise they
+  // would need two things from two places and no way to tell which of them
+  // they had got wrong.
+  const remote = hosting.remote && hosting.remote.enabled;
   const keyBox = h("div", "room-key");
   const kl = h("div", "k");
-  kl.append(h("span", null, "ROOM KEY"));
+  kl.append(h("span", null, remote ? "INVITE" : "ROOM KEY"));
   kl.append(h("div", "grow"));
   kl.append(btn("btn sm", "Copy", async () => {
     try {
-      await navigator.clipboard.writeText(hosting.key);
-      say("Key copied.", true);
+      await navigator.clipboard.writeText(hosting.invite || hosting.key);
+      say(remote ? "Invite copied — send it to whoever is joining." : "Key copied.", true);
     } catch {
-      say("Could not reach the clipboard; select the key and copy it.", false);
+      say("Could not reach the clipboard; select it and copy it.", false);
     }
   }, "copy", 13));
   keyBox.append(kl);
-  keyBox.append(h("div", "v", hosting.key));
+  keyBox.append(h("div", "v", hosting.invite || hosting.key));
   keyBox.append(h("div", "empty",
-    "Send this to whoever is joining. Anyone with it can hear this room."));
+    remote
+      ? "Send this to whoever is joining, wherever they are. They paste it into " +
+        "one box and press Join. Anyone with it can hear this room."
+      : "Send this to whoever is joining on this network. Anyone with it can hear " +
+        "this room."));
   wrap.append(keyBox);
 
   const sub = h("div", "sub-head");
@@ -4116,8 +4125,8 @@ function joinPanel(r) {
 
   if (!r.discovered.length) {
     body.append(h("div", "empty",
-      "None found yet. A room appears within a second or two of being opened; " +
-      "if the other machine is on a different network, type its address below."));
+      "None found yet. A room on this network appears within a second or two of " +
+      "being opened. A room somewhere else never will — paste its invite below."));
   }
 
   for (const room of r.discovered) {
@@ -4138,9 +4147,8 @@ function joinPanel(r) {
     row.append(h("span", "tag", "needs key"));
     row.addEventListener("click", () => {
       S.roomForm.address = room.address;
-      S.roomForm.remote = false;
       render();
-      say("Paste the room's key below, then Join.", true);
+      say(`Paste ${room.room}'s key below, then Join.`, true);
     });
     body.append(row);
   }
@@ -4152,66 +4160,55 @@ function joinPanel(r) {
 
 function joinForm() {
   const wrap = h("div");
-  const remote = !!S.roomForm.remote;
 
-  // One switch swaps what the first box means: the address of a host on this
-  // network, or the rendezvous server both sides agreed on. Everything else
-  // about joining is the same, so it stays one form rather than two pages.
-  const mode = h("div", "row-wrap");
-  const sw = h("button", `switch${remote ? " on" : ""}`);
-  sw.addEventListener("click", () => {
-    S.roomForm.remote = !remote;
-    render();
-  });
-  mode.append(sw);
-  mode.append(h("span", null, "Join over the internet"));
-  wrap.append(mode);
-
+  // One box, one button.
+  //
+  // Joining used to ask three questions: which kind of room, the address or
+  // the rendezvous server, and the key. Two of those are things the person
+  // joining cannot know and should never have been asked — so the host hands
+  // over a single invite that carries both, and whatever is pasted here is
+  // read by the backend, which alone decides what it means.
   const row = h("div", "row-wrap");
-  row.style.marginTop = "12px";
 
-  if (remote) {
-    row.append(serverField());
-  } else {
-    const addrF = h("div", "field");
-    addrF.append(h("label", null, "Host address"));
-    const ai = document.createElement("input");
-    ai.type = "text";
-    ai.value = S.roomForm.address;
-    ai.placeholder = "192.168.1.20";
-    ai.style.minWidth = "200px";
-    ai.addEventListener("input", () => (S.roomForm.address = ai.value));
-    addrF.append(ai);
-    row.append(addrF);
-  }
-
-  const keyF = h("div", "field");
-  keyF.append(h("label", null, "Room key"));
-  const ci = document.createElement("input");
-  ci.type = "text";
-  ci.value = S.roomForm.joinKey;
-  ci.placeholder = "7K3QM-9XF2P-...";
-  ci.style.minWidth = "260px";
-  ci.addEventListener("input", () => (S.roomForm.joinKey = ci.value));
-  keyF.append(ci);
-  row.append(keyF);
+  const inviteF = h("div", "field");
+  inviteF.append(h("label", null, "Invite"));
+  const ii = document.createElement("input");
+  ii.type = "text";
+  ii.value = S.roomForm.invite || "";
+  ii.placeholder = "7K3QM-9XF2P-…@rooms.example.org";
+  ii.style.minWidth = "420px";
+  ii.addEventListener("input", () => {
+    S.roomForm.invite = ii.value;
+    // The hint under the box changes as it is typed, and the poll leaves a
+    // focused input alone, so it is redrawn here by hand.
+    const hint = wrap.querySelector(".invite-hint");
+    if (hint) hint.textContent = inviteHint(ii.value);
+  });
+  inviteF.append(ii);
+  row.append(inviteF);
 
   const devF = h("div", "field");
   devF.append(h("label", null, "Play on"));
   const options = S.devices.map((d) => ({
     value: d.name,
     label: d.name,
-    detail: d.is_default ? "system default" : d.detail,
+    detail: d.is_cable
+      ? "a cable — nobody hears this one"
+      : d.is_default
+        ? "system default"
+        : d.detail,
   }));
   devF.append(dropdown(
     options.length ? options : [{ value: "", label: "no outputs found" }],
-    S.roomForm.device || (S.devices.find((d) => d.is_default) || S.devices[0] || {}).name || "",
+    joinDevice(),
     (v) => {
       S.roomForm.device = v;
     },
   ));
   row.append(devF);
   wrap.append(row);
+
+  wrap.append(h("div", "invite-hint", inviteHint(S.roomForm.invite || "")));
 
   if (S.roomBusy) {
     const line = h("div", "room-progress");
@@ -4222,45 +4219,88 @@ function joinForm() {
 
   const actions = h("div", "row-wrap");
   actions.style.marginTop = "12px";
-  actions.append(btn("btn primary", "Join", async () => {
-    if (S.roomBusy) return;
-    const device =
-      S.roomForm.device ||
-      (S.devices.find((d) => d.is_default) || S.devices[0] || {}).name ||
-      "";
+  const go = btn("btn primary", "Join", joinFromInvite, "power", 15);
+  go.disabled = !!S.roomBusy;
+  actions.append(go);
+
+  // Reading the clipboard is one gesture instead of a paste that misses the
+  // box; it is offered rather than done automatically, because silently
+  // filling a field from whatever somebody copied last would be worse.
+  actions.append(btn("btn", "Paste invite", async () => {
     try {
-      if (S.roomForm.remote) {
-        // The call blocks through registering, punching and the relay
-        // fallback, so this side narrates: until it returns there is no
-        // state on the backend to poll.
-        S.roomBusy = "Reaching the room — registering, punching through, " +
-          "falling back to the relay if it must…";
-        render();
-        await invoke("join_room_remote", {
-          server: serverValue(),
-          key: S.roomForm.joinKey,
-          name: S.roomForm.myName,
-          device,
-        });
-      } else {
-        await invoke("join_room", {
-          address: S.roomForm.address.trim(),
-          key: S.roomForm.joinKey,
-          name: S.roomForm.myName,
-          device,
-        });
-      }
-      S.roomBusy = null;
-      say("Joined.", true);
-    } catch (e) {
-      S.roomBusy = null;
-      say(String(e), false);
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) return say("There is nothing on the clipboard.");
+      S.roomForm.invite = text.trim();
+      render();
+    } catch {
+      say("This machine will not let the app read the clipboard — paste into the box instead.");
     }
-    await refreshRooms();
-    render();
-  }, "power", 15));
+  }, "copy", 15));
   wrap.append(actions);
   return wrap;
+}
+
+/// The device to play a room on: whatever was chosen, else the system default
+/// — but never a virtual cable, which is an input to something else and would
+/// send the room somewhere nobody can hear it. That the default output *is* a
+/// cable is the normal state of a machine using one, so this cannot simply
+/// take what Windows says.
+function joinDevice() {
+  if (S.roomForm.device) return S.roomForm.device;
+  const real = S.devices.filter((d) => !d.is_cable);
+  const pick = real.find((d) => d.is_default) || real[0] || S.devices[0];
+  return pick ? pick.name : "";
+}
+
+/// What the box currently looks like it contains. Said in words, because the
+/// difference between a room down the hall and one across the internet is the
+/// difference between working instantly and waiting fifteen seconds.
+function inviteHint(text) {
+  const t = (text || "").trim();
+  if (!t) {
+    return S.roomForm.address
+      ? `Paste the key for the room at ${S.roomForm.address}, or a whole invite.`
+      : "Paste the invite the host sent you, or pick a room from the list above.";
+  }
+  const at = t.lastIndexOf("@");
+  if (at > 0) {
+    const where = t.slice(at + 1).trim();
+    return where
+      ? `A room reached through ${where}.`
+      : "That invite ends with an @ and nothing after it.";
+  }
+  if (S.roomForm.address) return `The key for the room at ${S.roomForm.address}.`;
+  return "A room key on its own. It says who may join, not where the room is — " +
+    "pick a room above, or paste the whole invite.";
+}
+
+async function joinFromInvite() {
+  if (S.roomBusy) return;
+  const invite = (S.roomForm.invite || "").trim();
+  if (!invite) return say("Paste the invite the host sent you.");
+
+  // A room reached through a rendezvous can take fifteen seconds, and the call
+  // blocks the whole way: there is nothing on the backend to poll until it
+  // returns, so this side narrates.
+  if (invite.includes("@")) {
+    S.roomBusy = "Reaching the room — registering, punching through, falling " +
+      "back to the relay if it must…";
+    render();
+  }
+  try {
+    await invoke("join_room_invite", {
+      invite,
+      picked: S.roomForm.address || "",
+      name: S.roomForm.myName,
+      device: joinDevice(),
+    });
+    say("Joined.", true);
+  } catch (e) {
+    say(String(e), false);
+  }
+  S.roomBusy = null;
+  await refreshRooms();
+  render();
 }
 
 function listeningBody(l) {

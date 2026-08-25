@@ -77,6 +77,9 @@ pub struct HostView {
     pub bytes_sent: u64,
     /// Kilobits per second on the wire, for the whole room.
     pub kbps: u64,
+    /// The one string to pass to somebody joining: the key, and — once the
+    /// room is open to the internet — where to be introduced.
+    pub invite: String,
     /// Where the room stands with the wider internet, so the page can show
     /// the punching-through story rather than a button that just sits there.
     pub remote: RemoteView,
@@ -173,6 +176,10 @@ struct Hosting {
     /// Kept so the page can show it: somebody has to be able to read the key
     /// out to the person joining.
     key: RoomKey,
+    /// The rendezvous this room was opened to, as it was typed. Kept so the
+    /// invite can name it — the room itself only knows the address it
+    /// resolved to, which is not what anybody should be asked to pass on.
+    server: Option<String>,
     opened: Instant,
 }
 
@@ -254,6 +261,7 @@ impl Rooms {
             room: opened,
             tap,
             key,
+            server: None,
             opened: Instant::now(),
         });
         Ok(())
@@ -277,16 +285,21 @@ impl Rooms {
     /// this network can find and join it.
     pub fn open_remote(&self, server: &str) -> Result<(), String> {
         let addr = rendezvous_addr(server)?;
-        match self.hosting.lock().unwrap().as_ref() {
-            Some(h) => h.room.open_remote(addr).map_err(|e| format!("{e:#}")),
+        match self.hosting.lock().unwrap().as_mut() {
+            Some(h) => {
+                h.room.open_remote(addr).map_err(|e| format!("{e:#}"))?;
+                h.server = Some(server.trim().to_string());
+                Ok(())
+            }
             None => Err("host a room first".into()),
         }
     }
 
     pub fn close_remote(&self) -> Result<(), String> {
-        match self.hosting.lock().unwrap().as_ref() {
+        match self.hosting.lock().unwrap().as_mut() {
             Some(h) => {
                 h.room.close_remote();
+                h.server = None;
                 Ok(())
             }
             None => Err("no room is open".into()),
@@ -296,6 +309,49 @@ impl Rooms {
     /* ------------------------------------------------------------ join -- */
 
     /// Join a room and play it on `device`.
+    /// Join whatever an invite turns out to describe.
+    ///
+    /// One box on the page, because a server address and a room key are two
+    /// things nobody should have to keep together — and the person joining
+    /// has no way to tell which of them they are missing when it goes wrong.
+    /// `picked` is the address of a room chosen from the discovered list, used
+    /// only when the invite is a bare key; `saved` is the rendezvous server
+    /// this machine already knows, used when there is nothing else to go on.
+    pub fn join_invite(
+        &self,
+        invite: &str,
+        picked: &str,
+        saved: &str,
+        name: &str,
+        device: &str,
+    ) -> Result<(), String> {
+        let parsed = multiout_net::invite::parse(invite)?;
+        let key = parsed.key.to_text();
+        match parsed.target {
+            multiout_net::invite::Target::Server(server) => {
+                self.join_remote(&server, &key, name, device)
+            }
+            multiout_net::invite::Target::Address(address) => {
+                self.join(&address, &key, name, device)
+            }
+            // A key on its own says who may join, never where. The room the
+            // user clicked is the likeliest answer, then the server they have
+            // used before; failing both, say plainly what is missing rather
+            // than guessing at an address and timing out against it.
+            multiout_net::invite::Target::Unspecified => {
+                if !picked.trim().is_empty() {
+                    self.join(picked.trim(), &key, name, device)
+                } else if !saved.trim().is_empty() {
+                    self.join_remote(saved.trim(), &key, name, device)
+                } else {
+                    Err("that is the room key on its own. Paste the whole invite — \
+                         the part after the @ is what says where the room is."
+                        .into())
+                }
+            }
+        }
+    }
+
     pub fn join(&self, address: &str, key: &str, name: &str, device: &str) -> Result<(), String> {
         let mut slot = self.listening.lock().unwrap();
         if slot.is_some() {
@@ -423,6 +479,18 @@ impl Rooms {
                 packets_sent: status.packets_sent,
                 bytes_sent: status.bytes_sent,
                 kbps: status.bytes_sent * 8 / 1000 / secs,
+                // The one string to hand somebody. It carries the server only
+                // once there is a path through it: an invite naming a
+                // rendezvous nobody has opened yet would be an invitation to
+                // wait for nothing.
+                invite: multiout_net::invite::to_text(
+                    &h.key,
+                    if remote.enabled {
+                        h.server.as_deref()
+                    } else {
+                        None
+                    },
+                ),
                 remote: if remote.enabled {
                     RemoteView {
                         enabled: true,
@@ -603,6 +671,28 @@ pub fn join_room_remote(
     state.rooms.join_remote(&server, &key, &name, &device)?;
     app.state::<crate::appinfo::AppInfo>()
         .record("audio", format!("joined a room via {server}"));
+    Ok(())
+}
+
+/// Join from one pasted string, whatever it turns out to be.
+///
+/// The page has one box and one button; everything about where the room is
+/// and how to reach it comes out of what was pasted into it.
+#[tauri::command]
+pub fn join_room_invite(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+    invite: String,
+    picked: String,
+    name: String,
+    device: String,
+) -> Result<(), String> {
+    let saved = state.settings.lock().unwrap().rendezvous_server.clone();
+    state
+        .rooms
+        .join_invite(&invite, &picked, &saved, &name, &device)?;
+    app.state::<crate::appinfo::AppInfo>()
+        .record("audio", "joined a room from an invite");
     Ok(())
 }
 

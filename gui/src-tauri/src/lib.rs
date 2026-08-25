@@ -43,6 +43,10 @@ struct DeviceDto {
     name: String,
     is_default: bool,
     detail: String,
+    /// True for a virtual cable. It is an output to Windows and an input to
+    /// something else, so playing into one is how audio goes somewhere nobody
+    /// can hear it — the page defaults away from them.
+    is_cable: bool,
 }
 
 #[derive(Serialize)]
@@ -144,8 +148,19 @@ fn list_devices() -> Result<Vec<DeviceDto>, String> {
                 .default_config()
                 .map(|c| format!("{} Hz · {} ch", c.sample_rate(), c.channels()))
                 .unwrap_or_else(|_| "unavailable".into()),
+            is_cable: is_cable(&e.name),
         })
         .collect())
+}
+
+#[cfg(windows)]
+fn is_cable(name: &str) -> bool {
+    vcable::family_of(name).is_some()
+}
+
+#[cfg(not(windows))]
+fn is_cable(_name: &str) -> bool {
+    false
 }
 
 /// Start mirroring. Replaces any run already in progress.
@@ -845,6 +860,7 @@ pub fn run() {
             rooms::open_room_remote,
             rooms::close_room_remote,
             rooms::join_room_remote,
+            rooms::join_room_invite,
             rooms::set_rendezvous_server,
             open_sound_settings,
             virtual_input,

@@ -149,9 +149,13 @@ the network once a second, so receivers find it without anybody typing an
 address. The host sees each receiver, how much it has buffered, what it has
 lost and whether it has gone quiet, and can remove any of them.
 
-**Join** picks a room from the list — or takes a host address directly — pastes
-the key, and chooses an output to play it on. Volume and mute there are local: they change what that
-machine plays and nothing else in the room.
+**Join** is one box. The host copies an **invite** — the room key, and, once
+the room is open to the internet, the rendezvous that introduces the two
+machines, as `7K3QM-9XF2P-…@rooms.example.org` — and whoever is joining pastes
+that one string and presses Join. A room on the same network needs no address
+typed at all: it is already in the list, so clicking it and pasting the key is
+enough. Volume and mute are local to the machine playing: they change what it
+plays and nothing else in the room.
 
 ### How it is put together
 

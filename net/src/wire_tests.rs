@@ -44,10 +44,19 @@ fn the_counter_survives_its_whole_range() {
 /// Nothing it receives may panic, and nothing unrecognised may be accepted.
 #[test]
 fn rubbish_is_dropped_rather_than_believed() {
-    assert!(classify(&[]).is_none(), "an empty datagram is not a message");
-    assert!(classify(&[TAG_HANDSHAKE]).is_none(), "a tag alone is not a message");
+    assert!(
+        classify(&[]).is_none(),
+        "an empty datagram is not a message"
+    );
+    assert!(
+        classify(&[TAG_HANDSHAKE]).is_none(),
+        "a tag alone is not a message"
+    );
     assert!(classify(&[TAG_AUDIO]).is_none());
-    assert!(classify(&[TAG_CONTROL, 0, 0, 0, 0, 0, 0, 0, 0]).is_none(), "a counter with no body");
+    assert!(
+        classify(&[TAG_CONTROL, 0, 0, 0, 0, 0, 0, 0, 0]).is_none(),
+        "a counter with no body"
+    );
     assert!(classify(&[99, 1, 2, 3]).is_none(), "an unknown tag");
 
     // A sweep that must never panic, whatever it contains.

@@ -14,6 +14,7 @@
 pub mod crypto;
 pub mod discovery;
 pub mod host;
+pub mod invite;
 pub mod jitter;
 pub mod lan;
 pub mod nat;
