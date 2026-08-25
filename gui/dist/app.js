@@ -4410,9 +4410,11 @@ function hostPanel(r) {
     // The room's whole summary is a count and a word, and both fit in the
     // header — which is where somebody looks first and where a strip of tiles
     // at the foot was competing with the per-listener list for the same job.
+    const cost = bitrate(r.hosting.kbps);
     return panel("HOSTING", "speaker", [
       el("span", "room-pill", h("span", "dot green"), h("span", null, "room active")),
       h("span", "count", `${rx.length} listening`),
+      ...(cost ? [h("span", "count", cost)] : []),
       h("span", `health ${mood.cls}`, mood.word),
       hintBtn("live"),
       btn("btn danger", "Close room", async () => {
@@ -4465,6 +4467,18 @@ function hostPanel(r) {
   body.append(row);
 
   return panel("HOST A ROOM", "speaker", [hintBtn("host")], body);
+}
+
+/// What the room is costing right now, in the units a person thinks in.
+///
+/// Nothing at all when it is nothing at all: a room with nobody in it sends no
+/// audio, and "0 kbit/s" is a figure where no figure is the honest answer. The
+/// number moves on its own now that a paused room costs about a twentieth of a
+/// playing one, which is most of why it is worth showing.
+function bitrate(kbps) {
+  if (!kbps) return "";
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)} Mbit/s`;
+  return `${kbps} kbit/s`;
 }
 
 function liveRoom(hosting) {

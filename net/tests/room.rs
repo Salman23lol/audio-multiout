@@ -329,9 +329,18 @@ fn a_receiver_reconnects_when_the_host_comes_back() {
     let room = Room::open(cfg, cons).expect("the room should reopen");
     let _src = Source::start(prod);
 
-    wait_for("the receiver to come back", Duration::from_secs(30), || {
-        client.listener.status().state == receiver::Connection::Playing
-    });
+    // The state goes in the message because "it did not come back" is not a
+    // finding: reconnecting is a receiver still trying, stopped is one that
+    // gave up, and those want opposite investigations.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while client.listener.status().state != receiver::Connection::Playing {
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never came back; it got as far as {:?}",
+            client.listener.status().state
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         client.listener.status().reconnects >= 1,
         "it never counted a reconnection"
@@ -624,5 +633,69 @@ fn audio_still_costs_what_audio_costs() {
     assert!(
         each > 900,
         "a tone was sent in {each} bytes a packet, so something is being dropped"
+    );
+}
+
+/// The figure a host is shown has to be what the room costs now, not what it
+/// has averaged since it opened — those are wildly different for a room that
+/// played for an hour and has been paused for ten minutes, and the one worth
+/// showing is the one that answers "does this fit down my upload".
+#[test]
+fn the_rate_reported_is_the_rate_now() {
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let client = ok(join(&room, &key, "Listening"));
+
+    wait_for("audio to flow", Duration::from_secs(10), || {
+        client.cons.occupied_len() > FRAMES * CH as usize
+    });
+    // The rate is measured over the last second, so there has to have been one.
+    wait_for("a rate to be measured", Duration::from_secs(10), || {
+        room.status().bits_per_second > 0
+    });
+
+    let playing = room.status().bits_per_second;
+    // Stereo 48 kHz in 16-bit is about 1.6 Mbit/s, and this is one listener.
+    assert!(
+        (1_000_000..3_000_000).contains(&playing),
+        "a playing room reported {playing} bit/s, which is not what stereo \
+         48 kHz costs"
+    );
+}
+
+/// And it has to come back down. A rate that only moved while sending would
+/// freeze at its last value the moment a room went quiet, which is exactly
+/// when somebody looking at it wants the truth.
+#[test]
+fn the_rate_falls_when_the_room_goes_quiet() {
+    let key = a_key();
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let room = Room::open(config(key.clone()), cons).expect("the room should open");
+    let src = Source::start(prod);
+    let client = ok(join(&room, &key, "Listening"));
+
+    wait_for("audio to flow", Duration::from_secs(10), || {
+        client.cons.occupied_len() > FRAMES * CH as usize
+    });
+    wait_for("a playing rate", Duration::from_secs(10), || {
+        room.status().bits_per_second > 1_000_000
+    });
+
+    // The music stops. What is left is the keepalive, which is now a header
+    // and a tag rather than a thousand bytes of zeros.
+    drop(src);
+    wait_for("the rate to fall", Duration::from_secs(10), || {
+        let now = room.status().bits_per_second;
+        now > 0 && now < 400_000
+    });
+
+    // Still a room, though: it went quiet, it did not go away.
+    assert_eq!(
+        client.listener.status().state,
+        receiver::Connection::Playing
+    );
+    assert!(
+        room.status().bits_per_second > 0,
+        "the room stopped sending"
     );
 }

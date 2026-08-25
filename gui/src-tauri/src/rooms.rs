@@ -17,7 +17,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use multiout_engine::input::Microphone;
 use multiout_engine::{Engine, Playback, Tap};
@@ -86,7 +86,13 @@ pub struct HostView {
     pub receivers: Vec<ReceiverView>,
     pub packets_sent: u64,
     pub bytes_sent: u64,
-    /// Kilobits per second on the wire, for the whole room.
+    /// Kilobits per second on the wire right now, for the whole room.
+    ///
+    /// What it is costing at this moment rather than what it has averaged
+    /// since it opened. A room that played for an hour and has been paused for
+    /// the last ten minutes is not costing an hour's average, and the figure
+    /// somebody wants when they are wondering whether this fits down their
+    /// upload is the one for now.
     pub kbps: u64,
     /// The one string to pass to somebody joining: the key, and — once the
     /// room is open to the internet — where to be introduced.
@@ -218,7 +224,6 @@ struct Hosting {
     /// invite can name it — the room itself only knows the address it
     /// resolved to, which is not what anybody should be asked to pass on.
     server: Option<String>,
-    opened: Instant,
 }
 
 /// The receiving half: the room being listened to, and the speaker playing it.
@@ -291,12 +296,8 @@ impl Rooms {
         // Everything the room sends goes through the mixer, whether or not a
         // microphone is ever switched on: a room that had to be reopened to
         // start talking would be a room nobody talks in.
-        let (mixer, audio) = crate::mixer::Mixer::start(
-            captured,
-            tap.sample_rate,
-            tap.channels,
-            TAP_BUFFER_MS,
-        );
+        let (mixer, audio) =
+            crate::mixer::Mixer::start(captured, tap.sample_rate, tap.channels, TAP_BUFFER_MS);
 
         // Nothing remembered means make one, which is what happens exactly
         // once per machine: a key nobody chose is a key nobody can guess, and
@@ -326,7 +327,6 @@ impl Rooms {
             mic: None,
             key,
             server: None,
-            opened: Instant::now(),
         });
         Ok(text)
     }
@@ -627,7 +627,6 @@ impl Rooms {
     pub fn state(&self, engine_running: bool) -> RoomsState {
         let hosting = self.hosting.lock().unwrap().as_ref().map(|h| {
             let status = h.room.status();
-            let secs = h.opened.elapsed().as_secs().max(1);
             let remote = h.room.remote();
             HostView {
                 room: status.room,
@@ -638,7 +637,7 @@ impl Rooms {
                 receivers: status.receivers.iter().map(receiver_view).collect(),
                 packets_sent: status.packets_sent,
                 bytes_sent: status.bytes_sent,
-                kbps: status.bytes_sent * 8 / 1000 / secs,
+                kbps: status.bits_per_second / 1000,
                 // The one string to hand somebody. It carries the server only
                 // once there is a path through it: an invite naming a
                 // rendezvous nobody has opened yet would be an invitation to
