@@ -1370,6 +1370,10 @@ function controlsPanel() {
 /// Meter elements by device name, so the fast tick can update levels without
 /// re-rendering the page and stealing focus from the controls.
 let meterRefs = new Map();
+/// The same, for the small bars in the signal strip at the top of the page.
+/// Kept apart from `meterRefs` because a device appears in both and each has
+/// its own element to paint.
+let heroMeters = new Map();
 /// Live source level, refreshed by the same tick.
 let sourceMeter = null;
 
@@ -1408,10 +1412,20 @@ function currentSourceName() {
 /// The signal path as three stages. Answers "where is this coming from and
 /// where is it going" at a glance — the question the outputs list alone never
 /// answered, because the source keeps playing to its own device regardless.
+/// The signal path, as three stages with the audio visibly moving between
+/// them.
+///
+/// The point of the strip is to answer "is this working" without reading a
+/// word, so everything that moves here is driven by something real: the dashes
+/// march only while audio is flowing, the bars are live levels, and the
+/// equaliser motif animates only when the equaliser is actually doing
+/// something. Nothing on it is decoration that would keep moving if the audio
+/// stopped.
 function flowHero() {
   const running = S.audio.running;
   const names = S.audio.levels.map((l) => l.name);
   const eq = ensureEq();
+  heroMeters = new Map();
 
   const wrap = h("div", "flow-hero");
 
@@ -1444,6 +1458,12 @@ function flowHero() {
   const proc = h("div", `flow-card${active.length ? " live accent" : ""}`);
   proc.append(flowHead("sliders", "Processing"));
   proc.append(h("div", "flow-title", active.length ? "Enhanced" : "Bypassed"));
+  // Five bars that only move while something is being done to the audio: the
+  // difference between "enhanced" and "bypassed" said without reading.
+  const motif = h("div", `flow-eq${active.length && running ? " on" : ""}`);
+  for (let i = 0; i < 5; i++) motif.append(h("i"));
+  proc.append(motif);
+
   const chips = h("div", "flow-chips");
   if (active.length) {
     for (const a of active.slice(0, 5)) chips.append(h("span", "flow-chip", a));
@@ -1465,7 +1485,14 @@ function flowHero() {
   if (names.length) {
     for (const n of names) {
       const row = h("div", "flow-out");
-      row.append(h("span", "dot green"), h("span", null, n));
+      row.append(h("span", "dot green"), h("span", "flow-out-name", n));
+      // A bar rather than a second number: the outputs panel below carries the
+      // decibels, and this only has to show that something is arriving.
+      const mini = h("div", "flow-mini");
+      const fill = h("span");
+      mini.append(fill);
+      row.append(mini);
+      heroMeters.set(n, fill);
       list.append(row);
     }
   } else {
@@ -1476,12 +1503,18 @@ function flowHero() {
 
   const box = h("div", "flow-wrap");
   box.append(wrap);
-  box.append(
-    h("div", "flow-note",
-      "The captured device keeps playing to its own speakers or headphones as " +
-      "well. Outputs are extra copies, not a replacement — to silence the " +
-      "original, send Windows to a device you do not listen to."),
-  );
+  // The one caveat worth knowing, and only worth reading once.
+  const note = h("div", "flow-note");
+  note.append(hintBtn("flow"));
+  note.append(h("span", null, running
+    ? "The captured device still plays to its own speakers as well."
+    : "Nothing is being captured yet."));
+  box.append(note);
+  hintBody(box, "flow",
+    "Outputs are extra copies, not a replacement: loopback capture reads what " +
+    "a device is playing and cannot take it away. To silence the original, " +
+    "send Windows to a device you do not listen to — or turn on Everything " +
+    "through this app below, which does exactly that with a virtual cable.");
   return box;
 }
 
@@ -1493,12 +1526,18 @@ function flowHead(iconName, label) {
 }
 
 /// The animated dashes between stages; they stop when nothing is flowing.
+/// The line between two stages.
+///
+/// Its dashes march while audio is moving and stop dead when it is not, which
+/// is the whole of what somebody wants to know at a glance. The animation is
+/// CSS on a dash offset — no timer, no repaint of the page, and it costs
+/// nothing while it is standing still.
 function flowLink(active) {
   const link = h("div", `flow-link${active ? " active" : ""}`);
   link.innerHTML =
     '<svg viewBox="0 0 60 8" preserveAspectRatio="none" aria-hidden="true">' +
     '<path d="M0 4 H60" stroke="currentColor" stroke-width="1.5" ' +
-    'stroke-dasharray="4 4" fill="none" vector-effect="non-scaling-stroke"/>' +
+    'stroke-dasharray="5 5" fill="none" vector-effect="non-scaling-stroke"/>' +
     "</svg>";
   return link;
 }
@@ -2127,6 +2166,18 @@ async function tickMeters() {
       sourceMeter.fill.style.width = `${pct}%`;
       sourceMeter.fill.className = st.source_db > -1 ? "clip" : st.source_db > -8 ? "hot" : "";
       sourceMeter.db.textContent = `${st.source_db.toFixed(1)} dB`;
+    }
+  }
+
+  // The strip at the top shows the same levels in miniature: no numbers, just
+  // whether each device is actually receiving anything.
+  for (const lvl of st.levels) {
+    const mini = heroMeters.get(lvl.name);
+    if (mini) {
+      const pct = lvl.db === null
+        ? 0
+        : Math.max(0, Math.min(100, ((lvl.db + 60) / 60) * 100));
+      mini.style.width = `${pct}%`;
     }
   }
 
