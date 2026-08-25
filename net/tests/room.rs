@@ -9,6 +9,8 @@
 //! rather than a fixed sleep: a slow machine should make these tests slower,
 //! never flaky.
 
+use std::io::Read;
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -410,7 +412,8 @@ fn a_room_follows_the_engine_being_restarted() {
 
     // A new source, as a restarted engine would hand over.
     let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
-    room.replace_source(cons).expect("the room should take a new source");
+    room.replace_source(cons)
+        .expect("the room should take a new source");
     let _second = Source::start(prod);
 
     wait_for("audio after the restart", Duration::from_secs(10), || {
@@ -423,4 +426,84 @@ fn a_room_follows_the_engine_being_restarted() {
         1,
         "the receiver should have stayed through the interruption"
     );
+}
+
+/// A host that goes away mid-sentence must not look like a wrong key.
+///
+/// Both end the same way — the connection is taken and then dropped without a
+/// word, because a host given the wrong key deliberately says nothing at all —
+/// and one of them is terminal while the other must be retried. Telling them
+/// apart by whether the key has ever worked is the whole of the fix; getting it
+/// wrong stops a receiver for ever because its host restarted at an awkward
+/// moment.
+#[test]
+fn a_host_that_hangs_up_without_a_word_is_not_a_wrong_key() {
+    let key = a_key();
+    let port;
+    let client;
+    {
+        let (room, _src) = open_room(&key);
+        port = room.control_port();
+        client = ok(join(&room, &key, "Persistent"));
+        wait_for("the first connection", Duration::from_secs(10), || {
+            client.listener.status().state == receiver::Connection::Playing
+        });
+    }
+
+    // Something is listening on the port and hangs up on everybody, which is
+    // exactly what a host on its way down does to a join that arrives a moment
+    // too late.
+    let door = TcpListener::bind(("127.0.0.1", port)).expect("the port should be free again");
+    let closing = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        door.set_nonblocking(true).expect("nonblocking");
+        while Instant::now() < deadline {
+            match door.accept() {
+                // Read what was said, then hang up without answering — which
+                // is precisely what a host does when the key is wrong, and
+                // what one on its way down does to a join that arrived a
+                // moment too late. Reading first matters: closing on unread
+                // data resets the connection instead, and a reset is an error
+                // rather than the silence this is about.
+                Ok((mut stream, _)) => {
+                    let mut swallow = [0u8; 1024];
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let _ = stream.read(&mut swallow);
+                    drop(stream);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    });
+
+    // It must keep trying rather than deciding the key went wrong.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let receiver::Connection::Stopped(reason) = client.listener.status().state {
+            panic!("it gave up on a host that merely hung up: {reason}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        matches!(
+            client.listener.status().state,
+            receiver::Connection::Reconnecting(_)
+        ),
+        "it should still be trying"
+    );
+
+    closing.join().expect("the door should close");
+}
+
+/// The first time, though, silence is the only answer a wrong key ever gets.
+#[test]
+fn a_wrong_key_still_gives_up_at_once() {
+    let (room, _src) = open_room(&a_key());
+    // `expect_err` needs `Debug` on the success type, and a `Client` owns
+    // threads that have no business printing themselves.
+    let said = match join(&room, &RoomKey::generate().unwrap(), "Chancer") {
+        Err(said) => said,
+        Ok(_) => panic!("a stranger got in"),
+    };
+    assert!(said.contains("wrong room key"), "unhelpful refusal: {said}");
 }

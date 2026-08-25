@@ -336,6 +336,19 @@ pub enum JoinFailure {
     Unreachable(anyhow::Error),
     /// The host answered and turned us away.
     Refused(String),
+    /// The host took the connection and then said nothing at all.
+    ///
+    /// Deliberately its own thing, because it means two different situations
+    /// that want opposite answers. A host given the wrong key drops the
+    /// connection without a word — saying anything would confirm to a guesser
+    /// that they had found a room — and there is no point asking again. A host
+    /// that is shutting down does exactly the same thing, and asking again is
+    /// the only sensible response.
+    ///
+    /// What separates them is whether the key has ever worked. Before it has,
+    /// this is a wrong key; afterwards it cannot be, because a key does not go
+    /// stale, so it is a host that went away mid-sentence.
+    Vanished,
 }
 
 impl std::fmt::Display for JoinFailure {
@@ -343,6 +356,7 @@ impl std::fmt::Display for JoinFailure {
         match self {
             Self::Unreachable(e) => write!(f, "{e:#}"),
             Self::Refused(reason) => write!(f, "{reason}"),
+            Self::Vanished => write!(f, "{WRONG_KEY}"),
         }
     }
 }
@@ -357,6 +371,11 @@ struct Link {
 
 /// What a successful join yields.
 type Joining = (Link, Session, Joined);
+
+/// What a host that will not talk to us looks like on a first attempt.
+///
+/// It is a guess, and phrased as one, because the host is not going to say.
+const WRONG_KEY: &str = "wrong room key, or that is not a room";
 
 /// Prove we know the room key, then say hello.
 ///
@@ -389,12 +408,12 @@ fn handshake(
 
     let answer = lan::read_frame(&mut reader)
         .map_err(|e| unreachable(e.into()))?
-        .ok_or_else(|| {
-            // A host that drops the connection without answering is what a
-            // wrong key looks like from here: there is nothing to send back
-            // that would not tell an attacker something.
-            JoinFailure::Refused("wrong room key, or that is not a room".into())
-        })?;
+        // A host that drops the connection without answering is what a wrong key
+        // looks like from here — there is nothing it could send back that would
+        // not tell an attacker something — and also what a host shutting down
+        // looks like. The caller decides which, because only the caller knows
+        // whether this key has worked before.
+        .ok_or(JoinFailure::Vanished)?;
     shake.read(&answer).map_err(JoinFailure::Refused)?;
     let cipher = shake
         .into_session()
@@ -591,6 +610,15 @@ fn spawn_control(
                         // rude and pointless.
                         *shared.state.lock().unwrap() = Connection::Stopped(reason);
                         return;
+                    }
+                    // Silence, from a host whose key we have already used. That
+                    // is a host on its way down, not a key that has gone wrong,
+                    // and giving up on it here is how a receiver used to stay
+                    // stopped for ever because its host restarted at an awkward
+                    // moment.
+                    Err(JoinFailure::Vanished) => {
+                        *shared.state.lock().unwrap() =
+                            Connection::Reconnecting("the host went quiet".into());
                     }
                     Ok((relinked, cipher, j)) => {
                         // A fresh connection means a fresh handshake and fresh
