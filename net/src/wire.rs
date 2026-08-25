@@ -26,8 +26,8 @@
 //! because that reader owns the socket and there can only be one.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -53,6 +53,18 @@ pub const MAX_DATAGRAM: usize = protocol::MAX_PACKET + CONTROL_PREFIX;
 
 /// How often an unanswered question is asked again.
 pub const RETRY_EVERY: Duration = Duration::from_millis(300);
+
+/// How many datagrams may wait to be read before the rest are dropped.
+///
+/// Once a path is punched this socket is reachable from the internet, so what
+/// arrives is not bounded by what a peer chooses to send. An unbounded queue
+/// would turn a flood — or a reader that fell behind for a second — into memory
+/// growth, and would do it *in front of* the jitter buffer whose whole job is
+/// to bound exactly this. The limit is deliberately larger than a healthy
+/// backlog and far smaller than a problem: at one packet every five
+/// milliseconds, this is about a second and a quarter of audio, against a
+/// jitter buffer that discards anything past a quarter of a second.
+pub const INBOX_LIMIT: usize = 256;
 
 /// What a datagram from the peer turned out to be.
 #[derive(Debug)]
@@ -120,6 +132,7 @@ pub fn classify(datagram: &[u8]) -> Option<Incoming> {
 /// socket and separating them earlier would mean a second thread doing it.
 pub struct Inbox {
     rx: Receiver<Vec<u8>>,
+    dropped: Arc<AtomicUsize>,
 }
 
 impl Inbox {
@@ -145,6 +158,15 @@ impl Inbox {
         }
     }
 
+    /// How many datagrams were thrown away for want of room.
+    ///
+    /// Non-zero means arrivals outran the reader. A handful during a stall is
+    /// survivable — audio has a jitter buffer behind this and control repeats
+    /// itself — but a number that climbs steadily is the real complaint.
+    pub fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// Whatever is already waiting, without blocking.
     pub fn try_recv(&self) -> Option<Incoming> {
         loop {
@@ -161,14 +183,31 @@ impl Inbox {
 }
 
 /// The callback to hand [`Rendezvous::start`], and the queue it feeds.
+///
+/// Bounded, and it drops rather than waits. The thread calling this callback is
+/// the rendezvous reader, which owes the server a keepalive every few seconds —
+/// and a keepalive that arrives late is a router mapping that closes, which
+/// ends the room. Blocking it to preserve one datagram would trade the packet
+/// for the path.
 pub fn inbox() -> (impl FnMut(&[u8]) + Send + 'static, Inbox) {
-    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+    let (tx, rx): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) = sync_channel(INBOX_LIMIT);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&dropped);
     let sink = move |datagram: &[u8]| {
-        // A send that fails means the room is gone and nobody is reading; the
-        // reader thread must not die of it.
-        let _ = tx.send(datagram.to_vec());
+        match tx.try_send(datagram.to_vec()) {
+            Ok(()) => {}
+            // Nobody is keeping up. The newest packet is the one discarded
+            // because it is the one not yet depended on: everything already
+            // queued is older audio somebody is closer to needing.
+            Err(TrySendError::Full(_)) => {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            // The room is gone and nobody is reading. The reader thread must
+            // not die of it.
+            Err(TrySendError::Disconnected(_)) => {}
+        }
     };
-    (sink, Inbox { rx })
+    (sink, Inbox { rx, dropped })
 }
 
 /* ------------------------------------------------------------------- link */

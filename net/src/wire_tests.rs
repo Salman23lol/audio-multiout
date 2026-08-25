@@ -91,3 +91,77 @@ fn the_inbox_keeps_order_and_skips_junk() {
     }
     assert!(inbox.recv(patience).is_none(), "nothing else was sent");
 }
+
+/* ------------------------------------------------------------ the bound -- */
+
+#[test]
+fn a_flood_is_dropped_rather_than_remembered() {
+    // Once a path is punched this socket is reachable from the internet, so
+    // what arrives is not bounded by what the peer chooses to send. Growing to
+    // hold it would be growing in front of the jitter buffer that exists to
+    // bound exactly this.
+    let (mut sink, inbox) = inbox();
+    for i in 0..INBOX_LIMIT * 4 {
+        sink(&encode_audio(&[i as u8]));
+    }
+
+    let mut held = 0;
+    while inbox.try_recv().is_some() {
+        held += 1;
+    }
+    assert_eq!(held, INBOX_LIMIT, "the queue did not hold its limit");
+    assert_eq!(inbox.dropped(), INBOX_LIMIT * 3);
+}
+
+#[test]
+fn nothing_is_dropped_while_the_reader_keeps_up() {
+    // The bound must be invisible in the case that actually happens.
+    let (mut sink, inbox) = inbox();
+    for i in 0..INBOX_LIMIT * 4 {
+        sink(&encode_audio(&[i as u8]));
+        assert!(inbox.try_recv().is_some());
+    }
+    assert_eq!(inbox.dropped(), 0);
+}
+
+#[test]
+fn a_flood_never_blocks_the_thread_that_owes_a_keepalive() {
+    // The sink runs on the rendezvous reader, which owes the server a keepalive
+    // every few seconds. A keepalive that arrives late is a router mapping that
+    // closes, which ends the room: blocking to preserve one datagram would
+    // trade the packet for the path.
+    let (mut sink, _inbox) = inbox();
+    let started = Instant::now();
+    for _ in 0..INBOX_LIMIT * 10 {
+        sink(&encode_audio(b"flood"));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the sink waited on a reader instead of dropping"
+    );
+}
+
+#[test]
+fn the_oldest_audio_is_the_audio_that_is_kept() {
+    // What is queued is older than what is arriving, and older audio is what
+    // the far end is closer to needing. Discarding the newest keeps the run
+    // contiguous rather than punching a hole in the middle of it.
+    let (mut sink, inbox) = inbox();
+    for i in 0..INBOX_LIMIT + 10 {
+        sink(&encode_audio(&[i as u8]));
+    }
+    match inbox.try_recv() {
+        Some(Incoming::Audio(first)) => assert_eq!(first, vec![0]),
+        other => panic!("expected the first packet, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_dropped_datagram_is_counted_where_somebody_can_see_it() {
+    let (mut sink, inbox) = inbox();
+    assert_eq!(inbox.dropped(), 0);
+    for _ in 0..INBOX_LIMIT + 5 {
+        sink(&encode_audio(b"x"));
+    }
+    assert_eq!(inbox.dropped(), 5);
+}
