@@ -7,7 +7,6 @@ use std::sync::Mutex;
 
 use multiout_keys::{KeyConfig, KeyEngine, NAMED};
 use serde::Serialize;
-use tauri::Manager;
 
 #[derive(Default)]
 pub struct KeyboardState {
@@ -37,7 +36,7 @@ pub struct KeysStatus {
 }
 
 fn path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
-    Some(app.path().app_config_dir().ok()?.join("keys.json"))
+    Some(crate::settings::config_dir(app)?.join("keys.json"))
 }
 
 /// Read the saved mapping, falling back to a starter configuration the first
@@ -99,7 +98,7 @@ pub fn apply(state: &KeyboardState, cfg: &KeyConfig) -> Result<(), String> {
 /// to install is completely invisible to the user.
 pub fn log(app: &tauri::AppHandle, line: &str) {
     use std::io::Write;
-    let Some(dir) = app.path().app_config_dir().ok() else {
+    let Some(dir) = crate::settings::config_dir(app) else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);

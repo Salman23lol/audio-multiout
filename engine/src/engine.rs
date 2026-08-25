@@ -16,8 +16,8 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, Sample, SampleFormat, Stream, StreamConfig};
-use ringbuf::HeapRb;
-use ringbuf::traits::{Producer, Split};
+use ringbuf::traits::{Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapRb};
 
 use crate::devices::{self, Entry};
 use crate::dsp::{EqSettings, Equalizer};
@@ -72,12 +72,34 @@ pub struct TargetSnapshot {
 }
 
 /// Counters an output callback writes and the control side reads.
-struct TargetShared {
-    name: String,
+///
+/// Shared with [`crate::playback`], which drives a device from a network
+/// stream rather than from a capture but wants exactly the same readings.
+pub(crate) struct TargetShared {
+    pub(crate) name: String,
     /// Loudest sample since last read, as f32 bits. Non-negative floats order
     /// identically to their bit patterns, so `fetch_max` on u32 is correct.
-    peak: AtomicU32,
-    underruns: AtomicU64,
+    pub(crate) peak: AtomicU32,
+    pub(crate) underruns: AtomicU64,
+}
+
+impl TargetShared {
+    pub(crate) fn new(name: String) -> Self {
+        Self {
+            name,
+            peak: AtomicU32::new(0),
+            underruns: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    /// Read and reset, so each caller sees the peak since it last looked.
+    pub(crate) fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+    }
 }
 
 struct TargetEntry {
@@ -118,6 +140,23 @@ enum Cmd {
         name: String,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Take a share of the captured audio for something that is not a device.
+    AddTap {
+        /// Milliseconds of audio the tap's buffer can hold before the oldest
+        /// is overwritten.
+        buffer_ms: u32,
+        reply: mpsc::Sender<Result<OpenedTap, String>>,
+    },
+    RemoveTap {
+        id: u64,
+    },
+    /// Stop, now, whoever else still holds a sender.
+    ///
+    /// Closing down cannot rely on every sender being dropped: a `Tap` holds
+    /// one for its whole life, so waiting for the channel to close would mean
+    /// `stop()` blocking until the last room was closed — and blocking
+    /// *inside* the call that was supposed to shut things down.
+    Shutdown,
     /// Volume, mute and delay for one device.
     Configure {
         name: String,
@@ -128,10 +167,63 @@ enum Cmd {
     },
 }
 
+/// What opening a tap yields: its id, the stream, and the format it is in.
+type OpenedTap = (u64, HeapCons<f32>, u32, u16);
+
 /// Handed to the capture callback, which drains it without blocking.
 enum CaptureCmd {
     Add(u64, ringbuf::HeapProd<f32>),
     Remove(u64),
+}
+
+/// A share of the captured audio, for something that is not a speaker.
+///
+/// The engine equalises once and fans the result out to every target. A tap is
+/// one of those targets, except that instead of a device callback draining it,
+/// the caller does — which is what lets a network room be fed the same audio a
+/// headset gets, through the same path, rather than a second copy of the
+/// pipeline.
+///
+/// Dropping it removes the tap from the fan-out.
+pub struct Tap {
+    /// Taken out once, by whoever is going to read it. The tap itself stays
+    /// behind as the handle whose lifetime keeps the stream flowing, which is
+    /// why this cannot simply be a public field: moving the consumer out of a
+    /// type with a `Drop` is not allowed, and the `Drop` is the whole point.
+    audio: Option<HeapCons<f32>>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    id: u64,
+    cmd: mpsc::Sender<Cmd>,
+}
+
+impl Tap {
+    /// The captured, equalised stream: interleaved, `channels` wide.
+    ///
+    /// Available once. Keep the `Tap` for as long as the stream is wanted.
+    pub fn take_audio(&mut self) -> Option<HeapCons<f32>> {
+        self.audio.take()
+    }
+
+    /// Samples waiting to be read. Zero for a tap whose stream has been taken.
+    pub fn buffered(&self) -> usize {
+        self.audio.as_ref().map_or(0, |a| a.occupied_len())
+    }
+
+    /// Frames the ring buffer holds when full, so a caller can size its reads.
+    pub fn capacity_frames(&self) -> usize {
+        self.audio
+            .as_ref()
+            .map_or(0, |a| a.capacity().get() / self.channels.max(1) as usize)
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        // The capture callback drains its command queue without blocking, so a
+        // tap that goes away stops being fed within one block.
+        let _ = self.cmd.send(Cmd::RemoveTap { id: self.id });
+    }
 }
 
 /// A running mirror. Dropping it stops playback and releases every device.
@@ -289,6 +381,34 @@ impl Engine {
     }
 
     /// Stop sending to one device, leaving the rest playing.
+    /// Take a share of the captured audio.
+    ///
+    /// The stream is what every speaker hears: captured, equalised once, and
+    /// fanned out. `buffer_ms` bounds how far behind the caller may fall
+    /// before audio is dropped — a network room that stalls must never be able
+    /// to push back into the capture callback and disturb the speakers.
+    pub fn add_tap(&self, buffer_ms: u32) -> Result<Tap> {
+        let cmd = self
+            .cmd
+            .as_ref()
+            .ok_or_else(|| anyhow!("engine is stopped"))?
+            .clone();
+        let (reply, rx) = mpsc::channel();
+        cmd.send(Cmd::AddTap { buffer_ms, reply })
+            .map_err(|_| anyhow!("audio thread is gone"))?;
+        let (id, audio, sample_rate, channels) = rx
+            .recv()
+            .map_err(|_| anyhow!("audio thread did not answer"))?
+            .map_err(|e| anyhow!(e))?;
+        Ok(Tap {
+            audio: Some(audio),
+            sample_rate,
+            channels,
+            id,
+            cmd,
+        })
+    }
+
     pub fn remove_target(&self, name: &str) -> Result<()> {
         let (reply, rx) = mpsc::channel();
         self.cmd
@@ -344,7 +464,12 @@ impl Engine {
     }
 
     fn shutdown(&mut self) {
-        drop(self.cmd.take());
+        if let Some(cmd) = self.cmd.take() {
+            // Ask rather than wait. A tap outliving the engine is ordinary —
+            // a room being closed a moment later — and must not be able to
+            // hold the shutdown open.
+            let _ = cmd.send(Cmd::Shutdown);
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -439,7 +564,10 @@ impl Worker {
             if failures.is_empty() {
                 bail!("no usable target devices (every selection was the source device)");
             }
-            bail!("could not open any target device\n  {}", failures.join("\n  "));
+            bail!(
+                "could not open any target device\n  {}",
+                failures.join("\n  ")
+            );
         }
         if !failures.is_empty() {
             *worker.shared.fault.lock().unwrap() =
@@ -477,11 +605,39 @@ impl Worker {
                 Cmd::Remove { name, reply } => {
                     let _ = reply.send(self.remove(&name).map_err(|e| format!("{e:#}")));
                 }
+                Cmd::AddTap { buffer_ms, reply } => {
+                    let _ = reply.send(self.add_tap(buffer_ms).map_err(|e| format!("{e:#}")));
+                }
+                Cmd::RemoveTap { id } => {
+                    let _ = self.cap_tx.send(CaptureCmd::Remove(id));
+                }
+                Cmd::Shutdown => break,
             }
         }
-        // Sender dropped: tear everything down here, where it was created.
+        // Asked to stop, or every sender dropped: tear everything down here,
+        // where it was created.
         self.outputs.clear();
         self.capture = None;
+    }
+
+    /// Splice a non-device consumer into the running capture.
+    ///
+    /// No output stream and no `Player`: whatever holds the other end decides
+    /// its own timing. It is otherwise exactly a target, and is fed from the
+    /// same fan-out, which is the whole point — the audio a room sends is the
+    /// audio the speakers get, not a second rendering of it.
+    fn add_tap(&mut self, buffer_ms: u32) -> Result<OpenedTap> {
+        let ms = buffer_ms.clamp(20, 2_000) as u64;
+        let frames = (self.src_rate as u64 * ms / 1000) as usize;
+        let rb = HeapRb::<f32>::new(frames.max(self.target_fill) * self.src_ch);
+        let (prod, cons) = rb.split();
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.cap_tx
+            .send(CaptureCmd::Add(id, prod))
+            .map_err(|_| anyhow!("the capture stream has stopped"))?;
+        Ok((id, cons, self.src_rate, self.src_channels))
     }
 
     /// Open one device and splice it into the running capture.
@@ -517,11 +673,7 @@ impl Worker {
             self.target_fill,
         );
 
-        let shared = Arc::new(TargetShared {
-            name: name.to_string(),
-            peak: AtomicU32::new(0),
-            underruns: AtomicU64::new(0),
-        });
+        let shared = Arc::new(TargetShared::new(name.to_string()));
 
         let stream = build_output(&entry.device, &out_cfg, player, shared.clone())
             .with_context(|| format!("opening output device \"{name}\""))?;
@@ -726,7 +878,7 @@ fn fanout(prods: &mut [(u64, ringbuf::HeapProd<f32>)], data: &[f32], shared: &Sh
     }
 }
 
-fn build_output(
+pub(crate) fn build_output(
     device: &cpal::Device,
     supported: &cpal::SupportedStreamConfig,
     player: Player,

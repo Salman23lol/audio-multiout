@@ -82,9 +82,25 @@ fn default_theme() -> String {
     "midnight".to_string()
 }
 
+/// Where this copy of the app keeps its settings.
+///
+/// Normally the roaming profile. `MULTIOUT_CONFIG_DIR` overrides it, which is
+/// how a second copy can be run against its own configuration — for testing,
+/// or from a stick — without touching the settings of the copy somebody is
+/// actually using. Without this a test build silently adopts the real one's
+/// devices, hooks and startup entries.
+pub fn config_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MULTIOUT_CONFIG_DIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return Some(dir);
+        }
+    }
+    app.path().app_config_dir().ok()
+}
 
 fn path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let dir = app.path().app_config_dir().ok()?;
+    let dir = config_dir(app)?;
     Some(dir.join("settings.json"))
 }
 

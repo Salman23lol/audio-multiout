@@ -1910,3 +1910,73 @@ input[type="range"] { accent-color: var(--blue); }
 .eq-bands { align-items: center; }
 /* A stepper in a form field takes the width it needs, not the field's. */
 .field > .stepper { align-self: flex-start; }
+
+/* -------------------------------------------------------- network rooms --- */
+
+.room-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 13px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.room-name { font-size: 15px; margin-bottom: 3px; }
+
+/* The key is the only thing somebody joining actually needs, and the only
+   thing they must not get wrong. Set large, monospaced and selectable, and
+   allowed to wrap — fifty-two characters do not fit on one line at a size
+   anybody can read across a room. */
+.room-key {
+  margin: 14px 0 4px;
+  padding: 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--blue) 45%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--blue) 12%, var(--panel-2));
+}
+.room-key .k {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: var(--text-faint);
+  margin-bottom: 7px;
+}
+.room-key .v {
+  font-family: Consolas, ui-monospace, monospace;
+  font-size: 17px;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
+  color: var(--blue-bright);
+  word-break: break-all;
+  user-select: text;
+  margin-bottom: 7px;
+}
+
+/* One word for how a receiver is doing, coloured so a list of them reads at
+   a glance rather than needing to be parsed. */
+.health {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  padding: 3px 9px;
+  border-radius: 999px;
+  flex: none;
+}
+.health.good, .health.playing {
+  color: var(--green-bright);
+  background: color-mix(in srgb, var(--green) 20%, var(--panel));
+}
+.health.starting, .health.connecting {
+  color: var(--text-dim);
+  background: var(--raised);
+}
+.health.lossy, .health.reconnecting {
+  color: var(--amber-bright);
+  background: color-mix(in srgb, var(--amber) 22%, var(--panel));
+}
+.health.struggling, .health.silent, .health.stopped {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 18%, var(--panel));
+}

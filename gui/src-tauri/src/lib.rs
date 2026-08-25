@@ -12,6 +12,7 @@ mod appinfo;
 #[cfg(windows)]
 mod apps;
 mod keyboard;
+mod rooms;
 mod settings;
 mod setup;
 #[cfg(windows)]
@@ -32,6 +33,8 @@ use tauri::{Emitter, Manager, WindowEvent};
 struct AppState {
     engine: Mutex<Option<Engine>>,
     settings: Mutex<Settings>,
+    /// Network rooms: hosting, listening, and what is on the network.
+    rooms: rooms::Rooms,
 }
 
 #[derive(Serialize)]
@@ -406,24 +409,27 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
             .map(|t| {
                 let info = targets.iter().find(|i| i.name == t.name);
                 LevelDto {
-                name: t.name.clone(),
-                gain_pct: info.map(|i| (i.gain * 100.0).round() as u32).unwrap_or(100),
-                muted: info.is_some_and(|i| i.muted),
-                delay_ms: info.map(|i| i.delay_ms).unwrap_or(0),
-                detail: info
-                    .map(|i| {
-                        format!("{} Hz · {} ch · {}", i.sample_rate, i.channels, i.sample_format)
-                    })
-                    .unwrap_or_default(),
-                gain: info.map(|i| i.gain).unwrap_or(1.0),
-                peak: t.peak,
-                db: if t.peak > 0.0 {
-                    Some(20.0 * t.peak.log10())
-                } else {
-                    None
-                },
-                underruns: t.underruns,
-                rate_converted: t.rate_converted,
+                    name: t.name.clone(),
+                    gain_pct: info.map(|i| (i.gain * 100.0).round() as u32).unwrap_or(100),
+                    muted: info.is_some_and(|i| i.muted),
+                    delay_ms: info.map(|i| i.delay_ms).unwrap_or(0),
+                    detail: info
+                        .map(|i| {
+                            format!(
+                                "{} Hz · {} ch · {}",
+                                i.sample_rate, i.channels, i.sample_format
+                            )
+                        })
+                        .unwrap_or_default(),
+                    gain: info.map(|i| i.gain).unwrap_or(1.0),
+                    peak: t.peak,
+                    db: if t.peak > 0.0 {
+                        Some(20.0 * t.peak.log10())
+                    } else {
+                        None
+                    },
+                    underruns: t.underruns,
+                    rate_converted: t.rate_converted,
                 }
             })
             .collect(),
@@ -486,6 +492,84 @@ fn set_theme(
     let mut s = state.settings.lock().unwrap();
     s.theme = theme;
     settings::save(&app, &s)
+}
+
+/* -------------------------------------------------- network rooms --- */
+
+/// Everything the Network Rooms page shows, in one call.
+///
+/// Discovery is started here rather than at launch: listening for rooms opens
+/// a socket and puts the app on a broadcast port, which is not something to do
+/// to somebody who never opens the page.
+#[tauri::command]
+fn rooms_state(state: tauri::State<'_, AppState>) -> rooms::RoomsState {
+    state.rooms.watch();
+    let running = state.engine.lock().unwrap().is_some();
+    state.rooms.state(running)
+}
+
+/// Open a room carrying what the engine is currently mirroring.
+#[tauri::command]
+fn host_room(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    room: String,
+    key: String,
+    port: u16,
+) -> Result<(), String> {
+    let slot = state.engine.lock().unwrap();
+    let engine = slot
+        .as_ref()
+        .ok_or("start mirroring first — a room sends what the engine is capturing")?;
+    state.rooms.host(engine, &room, &key, port)?;
+    app.state::<appinfo::AppInfo>()
+        .record("audio", format!("hosting the room \"{room}\""));
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_hosting(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
+    state.rooms.stop_hosting();
+    app.state::<appinfo::AppInfo>()
+        .record("audio", "closed the room");
+}
+
+#[tauri::command]
+fn remove_receiver(state: tauri::State<'_, AppState>, id: u64) -> Result<(), String> {
+    state.rooms.remove_receiver(id)
+}
+
+/// Join a room and play it on one of this machine's outputs.
+#[tauri::command]
+fn join_room(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    address: String,
+    key: String,
+    name: String,
+    device: String,
+) -> Result<(), String> {
+    state.rooms.join(&address, &key, &name, &device)?;
+    app.state::<appinfo::AppInfo>()
+        .record("audio", format!("joined the room at {address}"));
+    Ok(())
+}
+
+#[tauri::command]
+fn leave_room(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
+    state.rooms.stop_listening();
+    app.state::<appinfo::AppInfo>()
+        .record("audio", "left the room");
+}
+
+/// Volume and mute for the room being listened to, local to this machine.
+#[tauri::command]
+fn set_room_volume(
+    state: tauri::State<'_, AppState>,
+    gain: Option<f32>,
+    muted: Option<bool>,
+) -> Result<(), String> {
+    state.rooms.set_listen_volume(gain, muted)
 }
 
 /* --------------------------------------------------- per-app routing --- */
@@ -751,6 +835,13 @@ pub fn run() {
             appinfo::win_hide,
             appinfo::win_visible,
             app_sessions,
+            rooms_state,
+            host_room,
+            stop_hosting,
+            remove_receiver,
+            join_room,
+            leave_room,
+            set_room_volume,
             open_sound_settings,
             virtual_input,
             set_default_output,
@@ -812,7 +903,10 @@ pub fn run() {
             if keys_cfg.enabled {
                 info.record(
                     "keys",
-                    format!("Keyboard mapper enabled ({} profiles)", keys_cfg.profiles.len()),
+                    format!(
+                        "Keyboard mapper enabled ({} profiles)",
+                        keys_cfg.profiles.len()
+                    ),
                 );
             }
             match keyboard::apply(&keys_state, &keys_cfg) {

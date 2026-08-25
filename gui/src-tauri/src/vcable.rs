@@ -65,9 +65,21 @@ pub const DOWNLOAD_URL: &str = "https://vb-audio.com/Cable/";
 /// `CABLE In 16ch`, and both carry the vendor name. Missing the second one
 /// would offer it as somewhere to send audio, which is a cable feeding a cable.
 const FAMILIES: &[(&str, &[&str])] = &[
-    ("VB-Audio", &["vb-audio", "cable input", "cable in ", "cable-a in", "cable-b in"]),
+    (
+        "VB-Audio",
+        &[
+            "vb-audio",
+            "cable input",
+            "cable in ",
+            "cable-a in",
+            "cable-b in",
+        ],
+    ),
     ("VoiceMeeter", &["voicemeeter"]),
-    ("Virtual Audio Cable", &["virtual audio cable", "line 1 (virtual", "line 2 (virtual"]),
+    (
+        "Virtual Audio Cable",
+        &["virtual audio cable", "line 1 (virtual", "line 2 (virtual"],
+    ),
 ];
 
 /// One output endpoint, as Windows sees it.
@@ -205,7 +217,10 @@ pub fn status() -> Result<VirtualInput, String> {
         .filter(|e| e.family.is_none())
         .map(|e| e.name.clone())
         .collect();
-    let default_output = endpoints.iter().find(|e| e.is_default).map(|e| e.name.clone());
+    let default_output = endpoints
+        .iter()
+        .find(|e| e.is_default)
+        .map(|e| e.name.clone());
     let cable_is_default = endpoints.iter().any(|e| e.is_default && e.family.is_some());
 
     Ok(VirtualInput {
@@ -235,7 +250,11 @@ const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f29
 /// as silent nonsense.
 #[repr(C)]
 struct PolicyConfigVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut core::ffi::c_void, *const GUID, *mut *mut core::ffi::c_void) -> windows::core::HRESULT,
+    QueryInterface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> windows::core::HRESULT,
     AddRef: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
     Release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
     GetMixFormat: usize,
@@ -248,7 +267,8 @@ struct PolicyConfigVtbl {
     SetShareMode: usize,
     GetPropertyValue: usize,
     SetPropertyValue: usize,
-    SetDefaultEndpoint: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, ERole) -> windows::core::HRESULT,
+    SetDefaultEndpoint:
+        unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, ERole) -> windows::core::HRESULT,
     SetEndpointVisibility: usize,
 }
 
@@ -273,7 +293,9 @@ fn policy_config() -> Result<PolicyConfig, String> {
     ensure_com();
     unsafe {
         let unknown: IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
-            .map_err(|e| format!("this Windows build does not offer the audio policy service: {e}"))?;
+            .map_err(|e| {
+                format!("this Windows build does not offer the audio policy service: {e}")
+            })?;
         let mut raw = std::ptr::null_mut();
         unknown
             .query(&IID_POLICY_CONFIG, &mut raw)
@@ -387,11 +409,8 @@ fn stage(app: &tauri::AppHandle, what: &str) {
 }
 
 fn cable_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    use tauri::Manager;
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("no configuration folder: {e}"))?
+    let dir = crate::settings::config_dir(app)
+        .ok_or("no configuration folder")?
         .join("cable");
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     Ok(dir)
@@ -509,13 +528,12 @@ fn wait_for_cable(app: &tauri::AppHandle, present_before: &[String]) -> Option<S
     stage(app, "waiting");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(APPEAR_TIMEOUT_SECS);
     while std::time::Instant::now() < deadline {
-        if let Ok(list) = endpoints() {
-            if let Some(found) = list
+        if let Ok(list) = endpoints()
+            && let Some(found) = list
                 .iter()
                 .find(|e| e.family.is_some() && !present_before.contains(&e.name))
-            {
-                return Some(found.name.clone());
-            }
+        {
+            return Some(found.name.clone());
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

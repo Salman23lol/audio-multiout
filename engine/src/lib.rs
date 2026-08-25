@@ -11,11 +11,13 @@
 pub mod devices;
 pub mod dsp;
 pub mod engine;
+pub mod playback;
 pub mod resample;
 
 pub use devices::{Entry, output_devices};
 pub use dsp::{BANDS_HZ, EqSettings, Equalizer};
-pub use engine::{Engine, EngineConfig, Snapshot, TargetInfo, TargetSnapshot};
+pub use engine::{Engine, EngineConfig, Snapshot, Tap, TargetInfo, TargetSnapshot};
+pub use playback::{Playback, PlaybackInfo};
 
 /// Buffer depth used when a caller doesn't specify one.
 pub const DEFAULT_LATENCY_MS: u32 = 80;

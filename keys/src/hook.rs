@@ -382,7 +382,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let mut held = st.shared.stats.pressed.lock().unwrap();
                 let name = key.name();
                 if down {
-                    if !held.iter().any(|k| *k == name) {
+                    if !held.contains(&name) {
                         held.push(name);
                     }
                 } else {

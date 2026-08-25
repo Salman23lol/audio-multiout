@@ -42,7 +42,11 @@ impl Check {
             id: id.into(),
             label: label.into(),
             detail: detail.into(),
-            state: if done { "done".into() } else { "missing".into() },
+            state: if done {
+                "done".into()
+            } else {
+                "missing".into()
+            },
             actionable: true,
             recommended: true,
         }
@@ -105,7 +109,7 @@ fn exe_path() -> Result<PathBuf, String> {
 }
 
 fn config_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok()
+    crate::settings::config_dir(app)
 }
 
 /// `%APPDATA%\Microsoft\Windows\Start Menu\Programs`. Per user, so writing
@@ -355,7 +359,8 @@ pub fn setup_apply(
                 return Err("the settings folder is removed from the Uninstall page".into());
             }
             let dir = config_dir(&app).ok_or("no configuration folder is available")?;
-            std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("creating {}: {e}", dir.display()))?;
             // Write the current settings, so the folder holds something
             // readable rather than being an empty directory.
             let s = state.settings.lock().unwrap().clone();
@@ -377,7 +382,11 @@ pub fn setup_apply(
                 shortcut_in(desktop_dir(&app)).ok_or("no desktop folder found")?
             };
             if enable {
-                write_shortcut(&link, &exe, "Mirror Windows audio to several outputs at once")?;
+                write_shortcut(
+                    &link,
+                    &exe,
+                    "Mirror Windows audio to several outputs at once",
+                )?;
             } else {
                 remove_file_if_present(&link)?;
             }
