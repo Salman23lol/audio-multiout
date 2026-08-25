@@ -12,7 +12,7 @@
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use ringbuf::HeapRb;
@@ -26,11 +26,29 @@ const RATE: u32 = 48_000;
 const CH: u16 = 2;
 const FRAMES: usize = 240;
 
+/// Ports for test rooms, handed out so that no two of them can collide.
+///
+/// `control_port: 0` does not mean "any free port" — it means "start at the
+/// well-known one and walk up twenty", which is right for an app where a
+/// receiver has to be able to guess where a host is listening, and wrong for a
+/// suite that opens twenty rooms at once. Sharing those twenty slots, one
+/// test's receiver reaches another test's room, is correctly turned away for
+/// not knowing its key, and reports "wrong room key" about a room it was never
+/// looking for.
+///
+/// Spaced by more than the twenty a room may walk through, so the ranges cannot
+/// overlap either.
+static NEXT_ROOM_PORT: AtomicU16 = AtomicU16::new(46_000);
+
+fn a_port() -> u16 {
+    NEXT_ROOM_PORT.fetch_add(32, Ordering::Relaxed)
+}
+
 fn config(key: RoomKey) -> RoomConfig {
     RoomConfig {
         room: "Test Room".into(),
         key,
-        control_port: 0,
+        control_port: a_port(),
         sample_rate: RATE,
         channels: CH,
         frames_per_packet: FRAMES,
@@ -698,4 +716,194 @@ fn the_rate_falls_when_the_room_goes_quiet() {
         room.status().bits_per_second > 0,
         "the room stopped sending"
     );
+}
+
+/// Removal, though, is meant to stick.
+///
+/// It can afford to be terminal because it does not rely on the message
+/// arriving: the host holds the receiver out and refuses the rejoin, so a lost
+/// goodbye ends the same way.
+#[test]
+fn a_removed_receiver_still_stops_for_good() {
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    let client = ok(join(&room, &key, "Unwanted"));
+
+    wait_for("the receiver to be listed", Duration::from_secs(10), || {
+        room.status().receivers.len() == 1
+    });
+    let id = room.status().receivers[0].id;
+    assert!(room.remove(id));
+
+    wait_for("the receiver to be told", Duration::from_secs(15), || {
+        matches!(
+            client.listener.status().state,
+            receiver::Connection::Stopped(_)
+        )
+    });
+
+    let state = client.listener.status().state;
+    let receiver::Connection::Stopped(why) = state else {
+        panic!("a removed receiver did not stop: {state:?}");
+    };
+    assert!(why.contains("removed"), "unhelpful reason: {why}");
+
+    // And it stays stopped rather than quietly coming back.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(matches!(
+        client.listener.status().state,
+        receiver::Connection::Stopped(_)
+    ));
+    assert!(room.status().receivers.is_empty());
+}
+
+/* ------------------------------------------------- a host that says goodbye */
+
+/// A host that lets one receiver in, says a particular goodbye, and then stays
+/// where it is.
+///
+/// The real room cannot be made to do this on demand: its goodbye is one packet
+/// sent while everything is being torn down, and whether the receiver reads it
+/// before the socket dies is a race. That race is the bug — it decided whether
+/// a restart reconnected or stopped for ever — so testing the decision means
+/// taking the race out and delivering the message every time.
+struct Farewell {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Farewell {
+    fn saying(key: &RoomKey, reason: &'static str, permanent: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let key = key.clone();
+        let flag = Arc::clone(&stop);
+
+        let thread = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = std::io::BufReader::new(cloned);
+
+            // The receiver speaks first, being the side making contact.
+            let mut shake = multiout_net::crypto::Handshake::responder(&key).expect("responder");
+            let Ok(Some(opening)) = multiout_net::lan::read_frame(&mut reader) else {
+                return;
+            };
+            if shake.read(&opening).is_err() {
+                return;
+            }
+            let answer = shake.write().expect("an answer");
+            if multiout_net::lan::write_frame(&mut stream, &answer).is_err() {
+                return;
+            }
+            let Ok(cipher) = shake.into_session() else {
+                return;
+            };
+
+            let mut sending = multiout_net::lan::Counter::default();
+            let mut receiving = multiout_net::lan::Counter::default();
+
+            // Whatever it asks, the answer is yes.
+            let Ok(Some(_)) = multiout_net::lan::read_sealed::<multiout_net::protocol::Request, _>(
+                &mut reader,
+                &cipher,
+                &mut receiving,
+            ) else {
+                return;
+            };
+            let welcome = multiout_net::protocol::Response::Joined {
+                session: 1,
+                sample_rate: RATE,
+                channels: CH as u8,
+                frames_per_packet: FRAMES as u16,
+                room: "Farewell".into(),
+            };
+            if multiout_net::lan::send_sealed(&mut stream, &cipher, &mut sending, &welcome).is_err()
+            {
+                return;
+            }
+
+            // The point of the whole exercise.
+            let goodbye = multiout_net::protocol::Response::Closed {
+                reason: reason.into(),
+                permanent,
+            };
+            let _ = multiout_net::lan::send_sealed(&mut stream, &cipher, &mut sending, &goodbye);
+
+            // And then stay, so the receiver reads it rather than discovering a
+            // dead socket and drawing its own conclusion.
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Farewell {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn join_at(port: u16, key: &RoomKey, name: &str) -> Result<Client, String> {
+    let (prod, cons) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    match receiver::join(&format!("127.0.0.1:{port}"), key, name, prod) {
+        Ok((listener, _)) => Ok(Client { listener, cons }),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+#[test]
+fn a_room_that_is_merely_closing_is_worth_waiting_for() {
+    let key = a_key();
+    let host = Farewell::saying(&key, "the host closed the room", false);
+    let client = ok(join_at(host.port, &key, "Patient"));
+
+    wait_for("the goodbye to land", Duration::from_secs(10), || {
+        !matches!(
+            client.listener.status().state,
+            receiver::Connection::Playing
+        )
+    });
+
+    let state = client.listener.status().state;
+    assert!(
+        matches!(state, receiver::Connection::Reconnecting(_)),
+        "a room that is only closing stopped its listener for good: {state:?}"
+    );
+}
+
+#[test]
+fn being_removed_is_not_worth_waiting_for() {
+    let key = a_key();
+    let host = Farewell::saying(&key, "removed by the host", true);
+    let client = ok(join_at(host.port, &key, "Unwanted"));
+
+    wait_for("the goodbye to land", Duration::from_secs(10), || {
+        matches!(
+            client.listener.status().state,
+            receiver::Connection::Stopped(_)
+        )
+    });
+
+    let receiver::Connection::Stopped(why) = client.listener.status().state else {
+        panic!("a removed receiver kept trying");
+    };
+    assert!(why.contains("removed"), "unhelpful reason: {why}");
 }
