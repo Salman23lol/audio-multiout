@@ -495,9 +495,11 @@ drew, rather than something the renderer thickens by hand.
   this app is elevated too.
 - **Audio is per process, never per tab.** See [Apps](#apps); this is a
   property of Windows and of browsers, not of this app.
-- **An internet room carries one remote receiver.** The punched socket is a
-  pair, so a host serves its local network as before plus one guest from
-  outside. More guests would mean one socket per guest at the rendezvous,
-  which is the natural next step.
+- **An internet room carries one remote receiver.** Not for want of a
+  rendezvous: everybody in a room is named there now, the server holds as many
+  listeners as it is allowed and routes relayed packets by name, and one socket
+  can punch to several peers at once. What is still one-at-a-time is the host's
+  own side — it serves a single remote conversation — so the remaining work is
+  in the app rather than in the protocol underneath it.
 - **A room is stereo 48 kHz.** Other formats are negotiated by being refused,
   cleanly, rather than played wrongly.
