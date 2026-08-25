@@ -21,6 +21,9 @@ const S = {
   // Network rooms, read only while their page is open.
   rooms: { can_host: false, hosting: null, listening: null, discovered: [], discovery_error: null },
   roomForm: { name: "", address: "", invite: "", device: "", myName: "", server: "" },
+  // Armed by the first press of New key, so replacing a room's key is never
+  // one click away from an invite everybody is already holding.
+  roomKeyRotating: false,
   // Which of the rooms page's explanations have been asked for. Nothing there
   // explains itself unprompted; the words are behind a `?` per panel.
   roomHints: new Set(),
@@ -4440,7 +4443,7 @@ function hostPanel(r) {
   nameF.append(h("label", null, "Room name"));
   const ni = document.createElement("input");
   ni.type = "text";
-  ni.value = S.roomForm.name;
+  ni.value = S.roomForm.name || S.settings.room_name || "";
   ni.placeholder = "Living room";
   ni.addEventListener("input", () => (S.roomForm.name = ni.value));
   nameF.append(ni);
@@ -4450,7 +4453,6 @@ function hostPanel(r) {
     try {
       await invoke("host_room", {
         room: S.roomForm.name,
-        key: "",
         port: 0,
       });
       say("The room is open.", true);
@@ -4563,7 +4565,42 @@ function keyBox(hosting, remote) {
       say("Could not reach the clipboard; press Show, then select it and copy it.", false);
     }
   }, "copy", 13));
+  // The way out of an invite that went further than it was meant to. It locks
+  // everybody out, which is the point, so it takes two presses rather than one.
+  const listeners = (hosting.receivers || []).length;
+  if (S.roomKeyRotating) {
+    kl.append(btn("btn sm danger",
+      listeners ? `Yes, lock out ${listeners}` : "Yes, replace it",
+      async () => {
+        S.roomKeyRotating = false;
+        try {
+          await invoke("new_room_key");
+          say("New key. The old invite no longer works.", true);
+        } catch (e) {
+          say(String(e), false);
+        }
+        await refreshRooms();
+        render();
+      }));
+    kl.append(btn("btn sm", "Cancel", () => {
+      S.roomKeyRotating = false;
+      render();
+    }));
+  } else {
+    kl.append(btn("btn sm", "New key", () => {
+      S.roomKeyRotating = true;
+      render();
+    }));
+  }
   box.append(kl);
+
+  if (S.roomKeyRotating) {
+    box.append(h("div", "note",
+      "A new key replaces this one everywhere. Every invite already sent " +
+      "stops working" + (listeners
+        ? `, and the ${listeners} listening now are dropped.`
+        : ".")));
+  }
 
   const v = h("div", `v${S.roomKeyShown ? "" : " short"}`,
     S.roomKeyShown ? full : elideKey(full));

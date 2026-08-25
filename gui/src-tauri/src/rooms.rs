@@ -257,7 +257,19 @@ impl Rooms {
     /* ------------------------------------------------------------ host -- */
 
     /// Open a room carrying whatever the engine is currently mirroring.
-    pub fn host(&self, engine: &Engine, room: &str, key: &str, port: u16) -> Result<(), String> {
+    /// Open a room, and say which key it ended up with.
+    ///
+    /// The key is handed back rather than merely used, because it is the thing
+    /// worth keeping: an invite is something you give people, and one that
+    /// stopped working every time the room was closed would be no use to
+    /// anybody. The caller writes it down.
+    pub fn host(
+        &self,
+        engine: &Engine,
+        room: &str,
+        key: &str,
+        port: u16,
+    ) -> Result<String, String> {
         let mut slot = self.hosting.lock().unwrap();
         if slot.is_some() {
             return Err("a room is already open".into());
@@ -286,13 +298,15 @@ impl Rooms {
             TAP_BUFFER_MS,
         );
 
-        // An empty box means "make me one", which is what almost everybody
-        // wants: a key nobody chose is a key nobody can guess.
+        // Nothing remembered means make one, which is what happens exactly
+        // once per machine: a key nobody chose is a key nobody can guess, and
+        // from then on it is the one the room keeps.
         let key = if key.trim().is_empty() {
             RoomKey::generate()?
         } else {
             RoomKey::parse(key)?
         };
+        let text = key.to_text();
 
         let cfg = RoomConfig {
             room: display_name(room),
@@ -314,7 +328,7 @@ impl Rooms {
             server: None,
             opened: Instant::now(),
         });
-        Ok(())
+        Ok(text)
     }
 
     /// Point a hosted room at the engine that is running now.
@@ -330,7 +344,9 @@ impl Rooms {
         let Some(hosting) = slot.as_mut() else {
             return Ok(());
         };
-        let mut tap = engine.add_tap(TAP_BUFFER_MS).map_err(|e| format!("{e:#}"))?;
+        let mut tap = engine
+            .add_tap(TAP_BUFFER_MS)
+            .map_err(|e| format!("{e:#}"))?;
         let audio = tap
             .take_audio()
             .ok_or("the engine handed back a tap with no audio")?;
@@ -542,9 +558,8 @@ impl Rooms {
         )
         .map_err(|e| format!("{e:#}"))?;
 
-        let (listener, _) =
-            receiver::join_remote(server, &key, name, prod, REMOTE_JOIN_PATIENCE)
-                .map_err(|e| format!("{e:#}"))?;
+        let (listener, _) = receiver::join_remote(server, &key, name, prod, REMOTE_JOIN_PATIENCE)
+            .map_err(|e| format!("{e:#}"))?;
 
         *slot = Some(Listening {
             listener,
