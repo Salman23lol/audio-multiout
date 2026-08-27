@@ -19,9 +19,20 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::Manager;
 
-/// Where releases are published.
-const OWNER_REPO: &str = "Salman23lol/audio-multiout";
-pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout";
+/// Where releases are published, and the only repository this app ever names.
+///
+/// The source lives in a private repository, which no user can read: a private
+/// repo answers 404 to anybody without access, so a request for its releases
+/// and a link to its issues both fail, and they fail in a way that looks like
+/// the app is broken rather than like the repo is closed. Everything users
+/// touch — the tags, the notes, the installers, the issue tracker — lives in
+/// this separate public one instead, and nothing here points at the source.
+///
+/// It is also the reason no token is embedded anywhere in this file. Reading a
+/// private repo needs one, and a token shipped inside a desktop binary is a
+/// token anybody with the binary has.
+const OWNER_REPO: &str = "Salman23lol/audio-multiout-releases";
+pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout-releases";
 /// The author's GitHub, for the About page's byline.
 pub const AUTHOR_URL: &str = "https://github.com/Salman23lol";
 
@@ -177,9 +188,12 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // A repository with no releases answers 404, which is a fact about the
-        // project rather than a fault on this machine, and reads very
-        // differently to whoever is looking at the panel.
+        // 404 is "nothing published to update to": either the releases repo
+        // has no releases yet, or it does not exist yet. GitHub answers the
+        // two identically and there is no way to tell them apart from out
+        // here, so the page must say the one thing that is true of both. It is
+        // a fact about the project either way, not a fault on this machine,
+        // and painting it red next to "the network is down" would be a lie.
         if err.contains("404") {
             return Ok(None);
         }
@@ -410,7 +424,8 @@ fn open(_target: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer_than;
+    use super::{NOTES_MAX, newer_than, to_release};
+
 
     #[test]
     fn compares_numerically_not_as_text() {
@@ -438,4 +453,88 @@ mod tests {
         assert!(!newer_than("", "0.1.0"));
         assert!(!newer_than("not-a-version", "0.1.0"));
     }
+
+    /* ------------------------------------------------ reading a release --
+     *
+     * The "there is an update" path cannot be reached until a release is
+     * actually published, so it is pinned here against the shape GitHub
+     * really sends rather than left to be discovered on the day it matters.
+     */
+
+    /// A release as GitHub actually sends one, cut down to the fields read
+    /// here and keeping the two that matter: `published_at` is a full
+    /// timestamp, and `assets` carries things nobody wants alongside the
+    /// installer.
+    fn sample() -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": "v0.2.0",
+            "name": "0.2.0 — per-device delay",
+            "body": "- Delay per output, for Bluetooth\r\n- Fixed the meter\r\n",
+            "html_url": "https://github.com/Salman23lol/audio-multiout-releases/releases/tag/v0.2.0",
+            "published_at": "2026-09-01T18:04:11Z",
+            "prerelease": false,
+            "assets": [
+                { "name": "checksums.txt", "browser_download_url": "https://x/checksums.txt", "size": 210 },
+                { "name": "AudioMultiOut_0.2.0_x64_en-US.msi",
+                  "browser_download_url": "https://x/AudioMultiOut_0.2.0_x64_en-US.msi",
+                  "size": 7_340_032 }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_release_is_read_the_way_the_panel_shows_it() {
+        let r = to_release(&sample()).expect("a well-formed release parses");
+        assert_eq!(r.tag, "v0.2.0");
+        // The tag is what GitHub sorts by; the version is what gets compared.
+        assert_eq!(r.version, "0.2.0");
+        assert_eq!(r.published, "2026-09-01");
+        assert!(!r.notes_clipped);
+        assert!(r.notes.starts_with("- Delay per output"));
+        assert!(newer_than(&r.version, "0.1.0"));
+    }
+
+    #[test]
+    fn the_installer_is_picked_and_the_checksum_file_is_not() {
+        let asset = to_release(&sample()).unwrap().download.expect("an installer");
+        assert_eq!(asset.name, "AudioMultiOut_0.2.0_x64_en-US.msi");
+        assert!((asset.size_mb - 7.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_release_with_nothing_attached_offers_no_download() {
+        let mut v = sample();
+        v["assets"] = serde_json::json!([
+            { "name": "Source code (zip)", "browser_download_url": "https://x/s.zip", "size": 900 }
+        ]);
+        // GitHub attaches source archives to every release. Offering one as
+        // "the download" would send somebody a zip they cannot install.
+        assert!(to_release(&v).unwrap().download.is_none());
+    }
+
+    #[test]
+    fn an_untagged_release_is_refused_rather_than_shown_as_version_nothing() {
+        let mut v = sample();
+        v["tag_name"] = serde_json::json!("");
+        assert!(to_release(&v).is_err());
+    }
+
+    #[test]
+    fn a_release_with_no_name_falls_back_to_its_tag() {
+        let mut v = sample();
+        v["name"] = serde_json::json!("");
+        assert_eq!(to_release(&v).unwrap().name, "v0.2.0");
+    }
+
+    #[test]
+    fn a_long_changelog_is_cut_on_a_character_boundary() {
+        let mut v = sample();
+        // Multi-byte characters straddling the cap: slicing by byte index here
+        // would panic rather than truncate.
+        v["body"] = serde_json::json!("— dash ".repeat(600));
+        let r = to_release(&v).unwrap();
+        assert!(r.notes_clipped);
+        assert!(r.notes.chars().count() <= NOTES_MAX);
+    }
 }
+

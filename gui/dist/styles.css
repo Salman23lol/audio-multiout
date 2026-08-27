@@ -2699,3 +2699,198 @@ body.mini { background: var(--panel); }
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 22%, transparent);
 }
 .nav-item.active.has-news::after { background: #fff; box-shadow: none; }
+
+/* ================================================== cursors ============= */
+
+.cursor-page { display: flex; flex-direction: column; gap: 16px; }
+.cursor-page .empty { padding: 4px 0 0; font-size: 11px; line-height: 1.45; }
+
+/* --- what is on the pointer now ----------------------------------------- */
+
+.cursor-now {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background:
+    radial-gradient(760px 200px at 6% 0%, color-mix(in srgb, var(--blue) 12%, transparent), transparent 70%),
+    var(--panel);
+}
+.cursor-now-art {
+  flex: none;
+  width: 56px; height: 56px;
+  display: grid; place-items: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--blue) 26%, var(--line));
+  background: color-mix(in srgb, var(--blue) 10%, var(--panel-2));
+  color: var(--blue-bright);
+}
+.cursor-now-art img { width: 34px; height: 34px; display: block; }
+.cursor-now-words { min-width: 0; }
+.cursor-now-k {
+  font-size: 9.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-faint);
+}
+.cursor-now-name {
+  margin-top: 3px;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.cursor-now-acts { display: flex; flex-wrap: wrap; gap: 8px; flex: none; }
+
+/* --- the library -------------------------------------------------------- */
+
+.cursor-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.cursor-search {
+  flex: 1;
+  min-width: 180px;
+  padding: 8px 11px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.cursor-search::placeholder { color: var(--text-faint); }
+.cursor-search:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--line));
+}
+/* The bar already spaces itself; the chips must not add a second gap. */
+.cursor-bar .chips { margin-bottom: 0; }
+
+.cursor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.cursor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 12px;
+  background: var(--panel-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+.cursor-card:hover { border-color: var(--line); }
+.cursor-card.on {
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--blue) 14%, var(--panel-2)) 0%,
+    var(--panel-2) 78%
+  );
+  border-color: color-mix(in srgb, var(--blue) 34%, var(--line));
+}
+/* A pack that cannot be worn should look like one before the button is
+   reached for, not only when the tooltip is read. */
+.cursor-card.broken { opacity: 0.72; }
+.cursor-card.broken .cursor-health { color: var(--amber-bright); }
+
+.cursor-card-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
+
+/* The art sits on a chequerboard: a white pointer on a dark panel is
+   invisible, and so is a dark one on a light theme. */
+.cursor-art,
+.role-art {
+  flex: none;
+  display: grid; place-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background-color: color-mix(in srgb, var(--text-faint) 18%, var(--panel));
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--text-faint) 12%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--text-faint) 12%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--text-faint) 12%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--text-faint) 12%, transparent) 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+}
+.cursor-art { width: 52px; height: 52px; }
+.cursor-art img { width: 38px; height: 38px; display: block; }
+/* A slot with nothing to draw: a dashed square, not an empty hole. */
+.cur-blank {
+  border-style: dashed;
+  border-color: var(--line);
+  background: var(--panel);
+}
+
+.cursor-words { flex: 1; min-width: 0; }
+.cursor-name-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.cursor-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cursor-marks { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.tag.live {
+  color: var(--green-bright);
+  border: 1px solid color-mix(in srgb, var(--green) 45%, transparent);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+}
+.cursor-health { margin-top: 6px; font-size: 10.5px; line-height: 1.4; color: var(--text-faint); }
+
+.cursor-card-acts { display: flex; gap: 8px; }
+.cursor-card-acts .btn { flex: 1; justify-content: center; }
+
+/* --- trying a pack on --------------------------------------------------- */
+
+.role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.role {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 13px 10px;
+  text-align: center;
+  background: var(--panel-2);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+/* The hover is the whole feature, so it has to be obvious that the tile is
+   the thing doing it. */
+.role:hover {
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+  background: color-mix(in srgb, var(--blue) 10%, var(--panel-2));
+}
+.role.off { opacity: 0.55; }
+.role.off:hover { border-color: var(--line-soft); background: var(--panel-2); }
+
+.role-art { width: 64px; height: 64px; margin-bottom: 5px; }
+.role-art img { width: 44px; height: 44px; display: block; }
+
+.role-name { font-size: 11.5px; font-weight: 500; }
+.role-detail { font-size: 10px; line-height: 1.35; color: var(--text-faint); }
+.role-file {
+  margin-top: 3px;
+  font-size: 9px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-faint);
+}

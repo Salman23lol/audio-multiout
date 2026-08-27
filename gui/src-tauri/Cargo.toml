@@ -22,6 +22,11 @@ multiout-autostart.workspace = true
 multiout-keys.workspace = true
 multiout-net.workspace = true
 ringbuf.workspace = true
+# Cursor previews: a .cur is a Win32 resource, not something a browser can
+# draw, so the backend renders one and hands the page a PNG. Both of these are
+# already in the tree by way of Tauri, so neither adds a build.
+png = "0.17"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 # Reading the uninstall list, to tell a bundled install from a loose exe.
@@ -46,4 +51,6 @@ features = [
   "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Devices_FunctionDiscovery",
+  # Drawing a cursor into an off-screen bitmap, to preview it in the page.
+  "Win32_Graphics_Gdi",
 ]

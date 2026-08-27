@@ -96,6 +96,7 @@ const ICONS = {
   arrowLeft: '<path d="M19 12H5"/><path d="m11 6-6 6 6 6"/>',
   circle: '<circle cx="12" cy="12" r="8"/>',
   alert: '<path d="M12 4 2.5 20h19z"/><path d="M12 10v4"/><path d="M12 17h.01"/>',
+  pointer: '<path d="M4 3l6.5 16 2.3-6.8 6.8-2.3z"/>',
 };
 
 /// Replace every `data-icon` placeholder with its SVG. Called again after any

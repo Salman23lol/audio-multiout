@@ -56,6 +56,16 @@ const S = {
   removePick: { startup: true, shortcuts: true, config: false },
   removeConfirm: false,
   removeResults: null,
+  // Cursor schemes, read only while their page is open. `cursorPreview` is the
+  // pack being tried on, which is a place in the page rather than a setting.
+  cursors: null,
+  cursorsLoading: false,
+  cursorsTried: false,
+  cursorError: null,
+  cursorBusy: false,
+  cursorSearch: "",
+  cursorFilter: "all",
+  cursorPreview: null,
   // What the last update check found, whether one is running, and why the
   // last one failed. Kept apart: an error must not erase the answer before it.
   update: null,
@@ -433,6 +443,7 @@ function stateSignature() {
     [...S.roomHints], S.roomKeyShown, S.roomSetup, roomTab,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
     S.update, S.updateBusy, S.updateError,
+    S.cursors, S.cursorBusy, S.cursorPreview, S.cursorError,
   ]);
 }
 
@@ -574,6 +585,7 @@ const NAV = [
   { id: "apps", label: "Apps", icon: "apps" },
   { id: "rooms", label: "Network Rooms", icon: "monitor" },
   { id: "keyboard", label: "Keyboard", icon: "keyboard" },
+  { id: "cursors", label: "Cursors", icon: "pointer" },
   { sep: true },
   { id: "profiles", label: "Profiles", icon: "profiles" },
   { id: "activity", label: "Activity Log", icon: "log" },
@@ -3307,6 +3319,411 @@ async function openLink(what) {
   }
 }
 
+/* ---------------------------------------------------------------- cursors
+ *
+ * Every pointer pack Windows has, and which one is in use.
+ *
+ * Windows can only show you one cursor at a time and only tells you what a
+ * pack looks like by making you wear it. This page draws every role of every
+ * pack without touching the system, lets you feel one by hovering it, and puts
+ * the old settings back on demand — so trying a pack is not a decision.
+ */
+
+/// Rendered cursor art, keyed by file path. A `.cur` has to go to the backend
+/// and through Windows to become something a page can draw, so the answer is
+/// kept: the same arrow is on a card, in the playground and under the pointer,
+/// and a re-render must not fetch it three more times.
+const cursorArt = new Map();
+/// Paths already asked for, so a card redrawn while its art is still in flight
+/// does not start a second request for it.
+const cursorPending = new Set();
+
+/// Ask the backend to draw one cursor file, then paint it wherever it belongs.
+///
+/// A failure is cached as null rather than retried: a file Windows cannot load
+/// will not load on the third attempt either, and the tile says so instead.
+async function loadCursorArt(path, size) {
+  const key = `${path}|${size}`;
+  if (cursorArt.has(key) || cursorPending.has(key)) return;
+  cursorPending.add(key);
+  try {
+    cursorArt.set(key, await invoke("cursor_preview", { path, size }));
+  } catch {
+    cursorArt.set(key, null);
+  } finally {
+    cursorPending.delete(key);
+    paintCursorArt(document);
+  }
+}
+
+/// Fill in the art for anything on screen that is waiting for it.
+///
+/// The same shape as `paintIcons`: elements arrive from a render carrying the
+/// path they want, and this replaces the marker once the picture exists. Doing
+/// it this way means a slow draw never holds up the page.
+function paintCursorArt(root) {
+  for (const node of root.querySelectorAll("[data-cursor]")) {
+    const path = node.dataset.cursor;
+    const size = Number(node.dataset.cursorSize || 64);
+    const key = `${path}|${size}`;
+    if (!cursorArt.has(key)) {
+      loadCursorArt(path, size);
+      continue;
+    }
+    const src = cursorArt.get(key);
+    delete node.dataset.cursor;
+    if (!src) {
+      node.classList.add("cur-blank");
+      node.title = "Windows could not draw this file";
+      continue;
+    }
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    node.append(img);
+    // The point of the playground: hovering a tile puts that cursor under the
+    // pointer, without any of it reaching the system settings.
+    if (node.dataset.wear) node.style.cursor = `url(${src}) 4 4, auto`;
+  }
+}
+
+/* ----------------------------------------------------------------- page -- */
+
+function viewCursors() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Cursors", "Every pointer pack Windows has, and which one is wearing"));
+
+  if (!S.cursors && !S.cursorsLoading && !S.cursorsTried) {
+    refreshCursors().then(render);
+  }
+
+  const page = h("div", "cursor-page");
+
+  if (!S.cursors) {
+    const box = h("div", "panel");
+    const body = h("div", "panel-body");
+    body.append(h("div", "empty",
+      S.cursorsTried
+        ? S.cursorError || "The cursor schemes on this machine could not be read."
+        : "Reading the cursor schemes Windows has…"));
+    if (S.cursorsTried) {
+      const row = h("div", "act-row");
+      row.append(btn("btn", "Try again", () => {
+        S.cursorsTried = false;
+        render();
+      }, "refresh"));
+      body.append(row);
+    }
+    box.append(body);
+    page.append(box);
+    v.append(page);
+    return v;
+  }
+
+  page.append(cursorCurrentPanel());
+  // The playground takes the page over rather than sitting under a list of
+  // twenty-five packs: it is a thing you are doing, not a thing you are
+  // glancing at, and scrolling back up to it every time is its own annoyance.
+  page.append(S.cursorPreview ? cursorPlayground() : cursorLibraryPanel());
+  v.append(page);
+  return v;
+}
+
+/// What is on the pointer now, and the two ways back.
+function cursorCurrentPanel() {
+  const lib = S.cursors;
+  const busy = S.cursorBusy;
+  const active = lib.schemes.find((s) => s.active);
+
+  const box = h("div", "cursor-now");
+
+  const art = h("div", "cursor-now-art");
+  const arrow = active?.roles.find((r) => r.key === "Arrow");
+  if (arrow?.available) {
+    art.dataset.cursor = arrow.path;
+    art.dataset.cursorSize = "64";
+  } else {
+    art.append(icon("pointer", 26));
+  }
+  box.append(art);
+
+  const words = h("div", "cursor-now-words");
+  words.append(h("div", "cursor-now-k", "Currently wearing"));
+  // An empty name is not a missing answer: it is what Windows records when
+  // somebody has set cursors one at a time and no scheme describes the result.
+  words.append(h("div", "cursor-now-name", lib.active || "A mixture, with no name"));
+  words.append(h("div", "empty",
+    active
+      ? `${active.available} of the 17 roles are set from this pack.`
+      : lib.active
+        ? "That scheme is no longer in the list, so its files may have been removed."
+        : "Windows is using cursors that were set individually rather than as a pack."));
+  box.append(words);
+
+  box.append(h("div", "grow"));
+
+  const acts = h("div", "cursor-now-acts");
+  const reset = btn("btn", "Windows default", () => runCursorOp(
+    () => invoke("cursor_reset"),
+  ), "windows", 14);
+  reset.disabled = busy;
+  reset.title = "Go back to the Windows Aero scheme";
+  acts.append(reset);
+
+  const undo = btn("btn", "Undo last change", () => runCursorOp(
+    () => invoke("cursor_restore"),
+  ), "arrowLeft", 14);
+  // Nothing to undo is a disabled button that says why, not a button that
+  // fails when pressed.
+  undo.disabled = busy || lib.snapshots === 0;
+  undo.title = lib.snapshots
+    ? `Put back what was there before the last change (${lib.snapshots} saved)`
+    : "Nothing has been changed yet";
+  acts.append(undo);
+
+  const rescan = btn("btn", "Rescan", () => {
+    S.cursorsTried = false;
+    render();
+  }, "refresh", 14);
+  rescan.disabled = busy;
+  acts.append(rescan);
+  box.append(acts);
+
+  return box;
+}
+
+/* -------------------------------------------------------------- library -- */
+
+function cursorLibraryPanel() {
+  const lib = S.cursors;
+  const body = h("div", "panel-body");
+
+  const matching = () => {
+    const query = S.cursorSearch.trim().toLowerCase();
+    return lib.schemes.filter(
+      (s) =>
+        (S.cursorFilter === "all" || s.source === S.cursorFilter) &&
+        (!query || s.name.toLowerCase().includes(query)),
+    );
+  };
+
+  const count = h("span", "count");
+  const grid = h("div", "cursor-grid");
+  const none = h("div", "empty", "No pack here matches that.");
+
+  /// Repaint only the list.
+  ///
+  /// A full render would rebuild the search box the keystroke came from and
+  /// take the caret with it, which is the same reason the dropdown filters
+  /// this way rather than re-rendering its page.
+  const paintGrid = () => {
+    grid.innerHTML = "";
+    const shown = matching();
+    none.style.display = shown.length ? "none" : "";
+    for (const s of shown) grid.append(cursorCard(s));
+    const ready = lib.schemes.filter((s) => s.healthy).length;
+    count.textContent = `${shown.length} of ${lib.schemes.length} · ${ready} ready`;
+    paintIcons(grid);
+    paintCursorArt(grid);
+  };
+
+  const bar = h("div", "cursor-bar");
+  const search = document.createElement("input");
+  search.type = "text";
+  search.className = "cursor-search";
+  search.placeholder = "Search packs…";
+  search.value = S.cursorSearch;
+  search.addEventListener("input", () => {
+    S.cursorSearch = search.value;
+    paintGrid();
+  });
+  bar.append(search);
+
+  const chips = h("div", "chips");
+  for (const [id, label] of [["all", "All"], ["user", "Installed"], ["windows", "Windows"]]) {
+    const c = h("button", `chip${S.cursorFilter === id ? " active" : ""}`, label);
+    c.addEventListener("click", () => {
+      S.cursorFilter = id;
+      for (const other of chips.children) {
+        other.classList.toggle("active", other === c);
+      }
+      paintGrid();
+    });
+    chips.append(c);
+  }
+  bar.append(chips);
+  body.append(bar);
+  body.append(none);
+  body.append(grid);
+  paintGrid();
+
+  return panel("CURSOR PACKS", "pointer", [count], body);
+}
+
+function cursorCard(s) {
+  const card = h("div", `cursor-card${s.active ? " on" : ""}${s.healthy ? "" : " broken"}`);
+
+  const top = h("div", "cursor-card-top");
+  const art = h("div", "cursor-art");
+  const arrow = s.roles.find((r) => r.key === "Arrow");
+  if (arrow?.available) {
+    art.dataset.cursor = arrow.path;
+    art.dataset.cursorSize = "64";
+  } else {
+    art.classList.add("cur-blank");
+  }
+  top.append(art);
+
+  const words = h("div", "cursor-words");
+  const nameRow = h("div", "cursor-name-row");
+  const name = h("span", "cursor-name", s.name);
+  name.title = s.name;
+  nameRow.append(name);
+  words.append(nameRow);
+
+  const marks = h("div", "cursor-marks");
+  marks.append(h("span", "tag", s.source === "user" ? "installed" : "windows"));
+  if (s.active) marks.append(h("span", "tag live", "wearing"));
+  words.append(marks);
+
+  words.append(h("div", "cursor-health",
+    s.healthy
+      ? `${s.available} of 17 roles ready`
+      // Which files, not just how many: the name of the missing one is what
+      // tells you whether the pack half-installed or you moved a folder.
+      : `${s.missing.length} file${s.missing.length === 1 ? "" : "s"} missing — ${s.missing.slice(0, 2).join(", ")}${s.missing.length > 2 ? "…" : ""}`));
+  top.append(words);
+  card.append(top);
+
+  const acts = h("div", "cursor-card-acts");
+  const wear = btn("btn primary sm", s.active ? "Wearing" : "Wear this", () => runCursorOp(
+    () => invoke("cursor_activate", { name: s.name }),
+  ), s.active ? "check" : "pointer", 13);
+  wear.disabled = S.cursorBusy || s.active || !s.healthy;
+  if (!s.healthy) wear.title = "Some of this pack's cursor files are not on the machine";
+  acts.append(wear);
+
+  const look = btn("btn sm", "Try it", () => {
+    S.cursorPreview = s.name;
+    render();
+  }, "activity", 13);
+  look.title = "See and feel all 17 cursors without changing anything";
+  acts.append(look);
+  card.append(acts);
+
+  return card;
+}
+
+/* ----------------------------------------------------------- playground -- */
+
+/// All seventeen roles of one pack, drawn, and wearable by hovering.
+///
+/// This is the part Windows has no answer for: its own settings list shows you
+/// the files and makes you apply the scheme to find out what they look like.
+function cursorPlayground() {
+  const s = S.cursors.schemes.find((x) => x.name === S.cursorPreview);
+  const body = h("div", "panel-body");
+
+  if (!s) {
+    body.append(h("div", "empty", "That pack is no longer in the list."));
+    const row = h("div", "act-row");
+    row.append(btn("btn", "Back to the library", () => {
+      S.cursorPreview = null;
+      render();
+    }, "arrowLeft"));
+    body.append(row);
+    return panel("TRYING IT ON", "activity", [], body);
+  }
+
+  body.append(h("div", "hint",
+    "Hover a tile and the pointer becomes that cursor for as long as you are " +
+    "over it. Nothing here touches Windows — the system scheme only changes " +
+    "if you press Wear this."));
+
+  const grid = h("div", "role-grid");
+  for (const r of s.roles) {
+    const tile = h("div", `role${r.available ? "" : " off"}`);
+
+    const art = h("div", "role-art");
+    if (r.available) {
+      art.dataset.cursor = r.path;
+      art.dataset.cursorSize = "64";
+      // Read by paintCursorArt once the picture exists.
+      art.dataset.wear = "1";
+    } else {
+      art.classList.add("cur-blank");
+    }
+    tile.append(art);
+
+    tile.append(h("div", "role-name", r.name));
+    tile.append(h("div", "role-detail", r.detail));
+    tile.append(h("div", "role-file",
+      r.available
+        ? (r.file.split(".").pop() || "").toUpperCase()
+        : r.path
+          ? "missing"
+          : "left to Windows"));
+    if (r.path) tile.title = r.path;
+    grid.append(tile);
+  }
+  body.append(grid);
+
+  const acts = h("div", "act-row");
+  const wear = btn("btn primary", `Wear ${s.name}`, () => runCursorOp(
+    () => invoke("cursor_activate", { name: s.name }),
+  ), "pointer", 15);
+  wear.disabled = S.cursorBusy || s.active || !s.healthy;
+  acts.append(wear);
+  acts.append(btn("btn", "Back to the library", () => {
+    S.cursorPreview = null;
+    render();
+  }, "arrowLeft", 15));
+  body.append(acts);
+
+  return panel("TRYING IT ON", "activity", [
+    h("span", "count", `${s.name} · ${s.available} of 17`),
+  ], body);
+}
+
+/* ------------------------------------------------------------- plumbing -- */
+
+async function refreshCursors() {
+  S.cursorsLoading = true;
+  try {
+    S.cursors = await invoke("cursor_schemes");
+    S.cursorError = null;
+  } catch (e) {
+    S.cursors = null;
+    S.cursorError = String(e);
+  }
+  S.cursorsLoading = false;
+  S.cursorsTried = true;
+}
+
+/// Run one cursor change, then re-read the machine.
+///
+/// Nothing here trusts what it just did: the backend is asked again afterwards,
+/// so what the page shows is what Windows actually ended up with rather than
+/// what was requested.
+async function runCursorOp(op) {
+  if (S.cursorBusy) return;
+  S.cursorBusy = true;
+  render();
+  try {
+    const message = await op();
+    // The art of a pack that is now live has not changed, but which pack is
+    // live has, so the library is re-read rather than patched.
+    await refreshCursors();
+    say(message, true);
+  } catch (e) {
+    await refreshCursors();
+    say(String(e));
+  } finally {
+    S.cursorBusy = false;
+    render();
+  }
+}
+
 /* ----------------------------------------------------- setup & uninstall
  *
  * Nothing here trusts its own bookkeeping: every action asks the backend to
@@ -5179,6 +5596,7 @@ const VIEWS = {
   settings: viewSettings,
   setup: viewSetup,
   uninstall: viewUninstall,
+  cursors: viewCursors,
   about: viewAbout,
 };
 
@@ -5205,6 +5623,7 @@ function render() {
     console.error("view failed", e);
   }
   paintIcons(view);
+  paintCursorArt(view);
   fitBoards();
   renderOverlay();
   if (S.view === "audio") drawEqCurve();

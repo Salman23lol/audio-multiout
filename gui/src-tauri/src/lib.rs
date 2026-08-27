@@ -9,6 +9,7 @@
 //! moment a headset is plugged in or unplugged.
 
 mod appinfo;
+mod cursors;
 #[cfg(windows)]
 mod apps;
 mod keyboard;
@@ -896,6 +897,11 @@ pub fn run() {
             uninstall_cable,
             open_cable_download,
             open_output_settings,
+            cursors::cursor_schemes,
+            cursors::cursor_activate,
+            cursors::cursor_reset,
+            cursors::cursor_restore,
+            cursors::cursor_preview,
             update::check_update,
             update::last_update_check,
             update::open_release,

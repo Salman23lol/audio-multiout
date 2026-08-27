@@ -146,10 +146,12 @@ name = "audio-multiout-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "multiout-autostart",
  "multiout-engine",
  "multiout-keys",
  "multiout-net",
+ "png 0.17.16",
  "ringbuf",
  "serde",
  "serde_json",
