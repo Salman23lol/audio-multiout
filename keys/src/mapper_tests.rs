@@ -666,3 +666,38 @@ fn one_double_tap_key_does_not_swallow_anothers_held_back_tap() {
         "the first key's tap was dropped: got {emitted:?}"
     );
 }
+
+#[test]
+fn the_exact_config_saved_on_this_machine_remaps_its_three_keys() {
+    // End -> MediaPrev, PageUp -> MediaPlayPause, PageDown -> MediaNext,
+    // exactly as keys.json stores them, fed through serde the way the app
+    // loads them rather than built by hand.
+    let json = r#"{
+      "enabled": true,
+      "profiles": [{
+        "name": "Default", "apps": [],
+        "remaps": [
+          {"from":"End","to":{"kind":"key","key":"MediaPrev","ctrl":false,"shift":false,"alt":false,"win":false},"on_double":null,"enabled":true},
+          {"from":"PageUp","to":{"kind":"key","key":"MediaPlayPause","ctrl":false,"shift":false,"alt":false,"win":false},"on_double":null,"enabled":true},
+          {"from":"PageDown","to":{"kind":"key","key":"MediaNext","ctrl":false,"shift":false,"alt":false,"win":false},"on_double":null,"enabled":true}
+        ],
+        "layers": [], "enabled": true
+      }],
+      "double_tap_ms": 250
+    }"#;
+    let cfg: KeyConfig = serde_json::from_str(json).expect("the saved file should load");
+    let mut m = Mapper::new(cfg);
+    m.set_foreground(Some("opera.exe".into()));
+
+    for (from, to) in [
+        ("End", "MediaPrev"),
+        ("PageUp", "MediaPlayPause"),
+        ("PageDown", "MediaNext"),
+    ] {
+        let d = m.on_key(k(from), true);
+        assert!(d.swallow, "{from} passed through unmapped");
+        assert_eq!(d.synth, vec![Synth::Down(k(to))], "{from} sent the wrong thing");
+        let u = m.on_key(k(from), false);
+        assert_eq!(u.synth, vec![Synth::Up(k(to))], "{from} release mismatched");
+    }
+}
