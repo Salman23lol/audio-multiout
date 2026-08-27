@@ -732,24 +732,28 @@ const U = {
   topNav: [["Del", "Delete", 1], ["End", "End", 1], ["PgDn", "PageDown", 1]],
 
   home: [
-    ["Caps Lock", "CapsLock", 1.75], ["A", "A", 1], ["S", "S", 1],
+    ["Caps", "CapsLock", 1.75], ["A", "A", 1], ["S", "S", 1],
     ["D", "D", 1], ["F", "F", 1], ["G", "G", 1], ["H", "H", 1], ["J", "J", 1],
     ["K", "K", 1], ["L", "L", 1], [";", "Semicolon", 1, ":"],
     ["'", "Quote", 1, '"'], ["Enter", "Enter", 2.25],
   ],
 
+  // Modifiers print what a real keycap prints. Which hand's Ctrl this is is
+  // said by where it sits, and exactly by the tooltip, which carries the key
+  // name every cap is mapped by. Spelling "Right Ctrl" across a 1.25u cap
+  // only ever produced "Ri...".
   bottom: [
-    ["Left Shift", "LeftShift", 2.25], ["Z", "Z", 1], ["X", "X", 1],
+    ["Shift", "LeftShift", 2.25], ["Z", "Z", 1], ["X", "X", 1],
     ["C", "C", 1], ["V", "V", 1], ["B", "B", 1], ["N", "N", 1], ["M", "M", 1],
     [",", "Comma", 1, "<"], [".", "Period", 1, ">"], ["/", "Slash", 1, "?"],
-    ["Right Shift", "RightShift", 2.75],
+    ["Shift", "RightShift", 2.75],
   ],
 
   mods: [
-    ["Left Ctrl", "LeftCtrl", 1.25], ["Left Win", "LeftWin", 1.25],
-    ["Left Alt", "LeftAlt", 1.25], ["Space", "Space", 6.25],
-    ["Right Alt", "RightAlt", 1.25], ["Fn", null, 1.25],
-    ["▤", "Menu", 1.25], ["Right Ctrl", "RightCtrl", 1.25],
+    ["Ctrl", "LeftCtrl", 1.25], ["Win", "LeftWin", 1.25],
+    ["Alt", "LeftAlt", 1.25], ["Space", "Space", 6.25],
+    ["Alt", "RightAlt", 1.25], ["Fn", null, 1.25],
+    ["▤", "Menu", 1.25], ["Ctrl", "RightCtrl", 1.25],
   ],
 
   // The numpad, read the way a grid fills: left to right, top to bottom. The
@@ -3557,7 +3561,7 @@ function capabilityPanel() {
   const body = h("div", "panel-body");
   const grid = h("div", "cap-grid");
   for (const [ico, title, text] of CAPABILITIES) {
-    const card = h("div", "cap");
+    const card = h("div", "cap-card");
     const head = h("div", "cap-head");
     const box = h("div", "cap-ico");
     box.append(icon(ico, 15));
