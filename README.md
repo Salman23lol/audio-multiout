@@ -420,13 +420,22 @@ never names the private one: a link nobody but the author can open is worse
 than no link, so **Downloads**, **Issues** and **Read the manual** on the About
 page all point at the public repository.
 
-**There is no self-updater, deliberately.** A program cannot replace the binary
-it is currently executing without a helper process, a restart and a way to undo
-a half-finished swap — and this ships both as an installer and as a loose exe,
-so there is no single right way to do it. When there is a newer release the
-page shows its tag, its date, its notes as published and which installer is
-attached, and the button opens the release page. Downloading and installing
-stays somewhere you can watch it happen.
+**Install** downloads the release's installer and runs it. A program cannot
+replace the binary it is currently executing, so the app closes once the
+installer is up and the installer puts it back — nothing here overwrites
+anything itself, and the version already installed stays installed until the
+new one succeeds. The download is checked against the size GitHub reports and
+thrown away if it was cut short, because half an installer still starts and
+still fails, later and less clearly.
+
+The address is never the page's to choose. It comes from GitHub's answer about
+this app's own repository and is refused unless it begins
+`https://github.com/<the releases repo>/releases/download/` — otherwise an
+updater is a way to run an executable of somebody else's choosing.
+
+**Open the release page** is still there for anyone who would rather do it by
+hand, and is the only route for a portable copy: an installer would put the
+installed version somewhere else rather than replacing the loose exe.
 
 When an update is waiting, the sidebar puts a dot on **About** and the status
 bar offers it by version. That is the whole of the notification: a version

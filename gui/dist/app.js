@@ -69,6 +69,8 @@ const S = {
   // What the last update check found, whether one is running, and why the
   // last one failed. Kept apart: an error must not erase the answer before it.
   update: null,
+  // Which step of downloading-and-running the installer is in force, or null.
+  installStage: null,
   updateBusy: false,
   updateError: null,
   profileIndex: 0,
@@ -450,7 +452,7 @@ function stateSignature() {
     S.appSessions, roomsSignature(), S.vin, S.cableStage,
     [...S.roomHints], S.roomKeyShown, S.roomSetup, roomTab,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
-    S.update, S.updateBusy, S.updateError,
+    S.update, S.updateBusy, S.updateError, S.installStage,
     cursorSignature(), S.cursorBusy, S.cursorPreview, S.cursorError,
   ]);
 }
@@ -3435,17 +3437,33 @@ function updatePanel() {
     }
 
     const act = h("div", "act-row");
-    act.append(btn("btn primary", "Open the release page", openRelease, "arrowRight", 15));
+    // Installing is the thing somebody came here to do, so it leads. Only
+    // offered when there is actually a newer release with something attached
+    // to install -- a release without an installer can still be read.
+    if (u.newer && u.latest.download) {
+      act.append(btn(
+        `btn primary${S.installStage ? " busy" : ""}`,
+        S.installStage ? INSTALL_STAGES[S.installStage] : `Install ${u.latest.tag}`,
+        installUpdate,
+        "install",
+        15,
+      ));
+    }
+    act.append(btn("btn", "Open the release page", openRelease, "arrowRight", 15));
     act.append(btn("btn", "All releases", () => openLink("releases"), "cloud", 15));
     rel.append(act);
 
     if (u.latest.download) {
       rel.append(h("div", "release-asset",
-        `The release page carries ${u.latest.download.name} (${u.latest.download.size_mb.toFixed(1)} MB).`));
+        `${u.latest.download.name} (${u.latest.download.size_mb.toFixed(1)} MB).`));
     }
     rel.append(h("div", "hint",
-      "Installing is a download and a run, not something this app does to " +
-      "itself: replacing a running program is the installer's job."));
+      u.newer && u.latest.download
+        ? "Install downloads that file and runs it. This app closes once the "
+          + "installer is up, because the file being replaced is this one -- "
+          + "the installer reopens it when it is done."
+        : "Installing is a download and a run: replacing a running program is "
+          + "the installer's job."));
     body.append(rel);
   }
 
@@ -3630,6 +3648,34 @@ async function checkUpdates(quiet = false) {
     render();
   }
   return S.update;
+}
+
+/// What each stage of an install is called on the button while it runs.
+const INSTALL_STAGES = {
+  downloading: "Downloading…",
+  verifying: "Checking the download…",
+  starting: "Starting the installer…",
+};
+
+/// Download the newest release and run it.
+///
+/// Which release, and which file within it, is entirely the backend's
+/// business: it downloads from its own record of its own repository, so there
+/// is no path from this page to "fetch and run that". All this does is ask.
+async function installUpdate() {
+  if (S.installStage) return;
+  S.installStage = "downloading";
+  render();
+  try {
+    await invoke("install_update");
+    // The window goes shortly after this returns -- the app closes so the
+    // installer can replace it -- so there is nothing to redraw into.
+    say("The installer is starting. This app will close.", true);
+  } catch (e) {
+    S.installStage = null;
+    say(`Could not install the update: ${e}`);
+  }
+  render();
 }
 
 /// Open the release page for what the last check found. The address lives in
@@ -6033,6 +6079,14 @@ function wireChrome() {
   // has the answer on it, rather than each inventing a reply of its own.
   document.getElementById("sb-updates").addEventListener("click", () => {
     S.view = "about";
+    // A check has already found something: this button is offering to install
+    // it, so pressing it should install it rather than ask GitHub the same
+    // question again and make somebody find the button a second time.
+    if (S.update?.newer && S.update.latest?.download) {
+      render();
+      installUpdate();
+      return;
+    }
     checkUpdates();
   });
   document.getElementById("sw-startup").addEventListener("click", () =>
@@ -6164,6 +6218,12 @@ async function boot() {
     // says which minute it is on.
     await ev.listen("cable-stage", (e) => {
       S.cableStage = e.payload;
+      render();
+    });
+    // Downloading an installer is tens of seconds on a slow line, and a
+    // button that says nothing for that long reads as a button that failed.
+    await ev.listen("update-stage", (e) => {
+      S.installStage = String(e.payload || "") || null;
       render();
     });
   }

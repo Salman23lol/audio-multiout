@@ -96,6 +96,10 @@ pub struct Asset {
     pub name: String,
     pub url: String,
     pub size_mb: f32,
+    /// Exact bytes, as GitHub reports them. `size_mb` is for showing; this is
+    /// for checking, because half an installer is worse than none and the
+    /// difference between the two is not visible in megabytes.
+    pub size: u64,
 }
 
 /// The outcome of one check, which is what the page draws from.
@@ -221,10 +225,12 @@ fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
         let lower = name.to_ascii_lowercase();
         lower.ends_with(".msi") || lower.ends_with(".exe")
     })?;
+    let size = pick.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
     Some(Asset {
         name: pick.get("name")?.as_str()?.to_string(),
         url: pick.get("browser_download_url")?.as_str()?.to_string(),
-        size_mb: pick.get("size").and_then(|s| s.as_f64()).unwrap_or(0.0) as f32 / (1024.0 * 1024.0),
+        size_mb: size as f32 / (1024.0 * 1024.0),
+        size,
     })
 }
 
@@ -367,6 +373,189 @@ pub fn open_release(info: tauri::State<'_, Updates>) -> Result<(), String> {
     open(&url)
 }
 
+/* ------------------------------------------------------------ installing -- */
+
+/// Where a downloaded installer is kept.
+///
+/// Beside the settings rather than in the system temp directory, so a
+/// half-finished download is somewhere findable and a second attempt reuses
+/// what the first one got instead of starting again.
+fn update_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = crate::settings::config_dir(app)
+        .ok_or("no config directory to download into")?
+        .join("update");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Tell the page which stage the install has reached, the way the cable
+/// installer does. Minutes of work with a silent window is indistinguishable
+/// from a hang.
+fn stage(app: &tauri::AppHandle, name: &str) {
+    use tauri::Emitter;
+    let _ = app.emit("update-stage", name);
+}
+
+/// Only ever downloads from this app's own releases, and only over https.
+///
+/// The address comes from GitHub's own answer about our own repository, never
+/// from the page — the same rule [`open_release`] follows. Without this check
+/// a tampered or redirected reply would be a path to running an arbitrary
+/// executable on the machine, which is the one thing an updater must not be.
+fn is_our_download(url: &str) -> bool {
+    url.starts_with(&format!(
+        "https://github.com/{OWNER_REPO}/releases/download/"
+    ))
+}
+
+/// Download the newest release's installer and start it.
+///
+/// The app exits once the installer is running: it cannot be replaced while it
+/// is executing, and an installer that has to ask the user to close the thing
+/// it is updating is an installer that will sometimes be told no. Nothing is
+/// removed here and nothing is overwritten by this app — the installer does
+/// the work, visibly, and the previous version stays installed until it
+/// succeeds.
+#[tauri::command]
+pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    let asset = {
+        let state = app.state::<Updates>();
+        let last = state.last.lock().unwrap();
+        let check = last.as_ref().ok_or("check for updates first")?;
+        if !check.newer {
+            return Err("this is already the newest release".into());
+        }
+        check
+            .latest
+            .as_ref()
+            .and_then(|r| r.download.clone())
+            .ok_or("that release has no installer attached to download")?
+    };
+
+    if !is_our_download(&asset.url) {
+        return Err("that download address is not one of this app's releases".into());
+    }
+
+    let dir = update_dir(&app)?;
+    let file = dir.join(&asset.name);
+
+    // Already here and the right size: a refused prompt should not mean
+    // downloading it a second time.
+    let have = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if have == 0 || (asset.size > 0 && have != asset.size) {
+        stage(&app, "downloading");
+        let url = asset.url.clone();
+        let to = file.clone();
+        let got = tauri::async_runtime::spawn_blocking(move || fetch_to(&url, &to))
+            .await
+            .map_err(|e| format!("the download did not finish: {e}"))?;
+        got?;
+    }
+
+    stage(&app, "verifying");
+    let got = file
+        .metadata()
+        .map_err(|e| format!("the downloaded file is not readable: {e}"))?
+        .len();
+    if asset.size > 0 && got != asset.size {
+        // Half an installer will still start and still fail, later and less
+        // clearly. Refuse it here, and drop it so the next attempt refetches.
+        let _ = std::fs::remove_file(&file);
+        return Err(format!(
+            "the download is {got} bytes but should be {} — it was cut short",
+            asset.size
+        ));
+    }
+
+    app.state::<crate::appinfo::AppInfo>().record(
+        "app",
+        format!("Installing {} — the app will close", asset.name),
+    );
+
+    stage(&app, "starting");
+    launch(&file)?;
+
+    // Give the installer a moment to be up before the window goes, so the
+    // screen is never empty with nothing to show for the button that was
+    // pressed. Then leave, because the file being replaced is this one.
+    let quit = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        quit.exit(0);
+    });
+    Ok(())
+}
+
+/// Fetch one URL to one path with the `curl` Windows ships, as the rest of
+/// this app does.
+fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-L",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "600",
+        "-A",
+        USER_AGENT,
+        "-o",
+    ])
+    .arg(to)
+    .arg(url);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().map_err(|e| format!("running curl: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let _ = std::fs::remove_file(to);
+    Err(if err.is_empty() {
+        "the download failed".into()
+    } else {
+        format!("the download failed: {err}")
+    })
+}
+
+/// Start the installer and return without waiting for it.
+///
+/// `ShellExecuteW` rather than spawning it directly, so an installer whose
+/// manifest asks for administrator rights gets the prompt Windows would give
+/// it rather than an access-denied this app would have to explain.
+#[cfg(windows)]
+fn launch(exe: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(exe),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("the installer would not start".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn launch(_exe: &std::path::Path) -> Result<(), String> {
+    Err("installing an update is Windows-only in this build".into())
+}
+
 /// Open one of the app's own links, chosen by name rather than by address.
 ///
 /// A fixed table, for the same reason as above: the page names which link it
@@ -424,7 +613,7 @@ fn open(_target: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOTES_MAX, newer_than, to_release};
+    use super::{NOTES_MAX, is_our_download, newer_than, to_release};
 
 
     #[test]
@@ -535,6 +724,38 @@ mod tests {
         let r = to_release(&v).unwrap();
         assert!(r.notes_clipped);
         assert!(r.notes.chars().count() <= NOTES_MAX);
+    }
+
+    #[test]
+    fn only_this_app_s_own_releases_are_downloadable() {
+        assert!(is_our_download(
+            "https://github.com/Salman23lol/audio-multiout-releases/releases/download/v0.3.0/setup.exe"
+        ));
+    }
+
+    #[test]
+    fn an_installer_from_anywhere_else_is_refused() {
+        // Each of these is a way a tampered or redirected reply could try to
+        // put an executable of its choosing in front of the machine. The
+        // updater downloads and runs whatever this returns true for, so it has
+        // to be exactly one repository over exactly one scheme.
+        for url in [
+            // Another repository entirely.
+            "https://github.com/someone-else/evil/releases/download/v1/setup.exe",
+            // The right owner, the wrong repository.
+            "https://github.com/Salman23lol/not-us/releases/download/v1/setup.exe",
+            // The right path on the wrong host.
+            "https://github.com.evil.test/Salman23lol/audio-multiout-releases/releases/download/v1/x.exe",
+            // Plaintext, which is a downgrade whoever offers it.
+            "http://github.com/Salman23lol/audio-multiout-releases/releases/download/v1/x.exe",
+            // Not a release download at all.
+            "https://github.com/Salman23lol/audio-multiout-releases/raw/main/x.exe",
+            // A local file, which would skip the network entirely.
+            "file:///C:/Windows/System32/cmd.exe",
+            "",
+        ] {
+            assert!(!is_our_download(url), "accepted {url}");
+        }
     }
 }
 

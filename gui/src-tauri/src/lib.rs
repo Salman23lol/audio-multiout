@@ -970,6 +970,7 @@ pub fn run() {
             update::check_update,
             update::last_update_check,
             update::open_release,
+            update::install_update,
             update::open_link
         ])
         .on_window_event(|window, event| {
