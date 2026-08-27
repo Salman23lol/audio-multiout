@@ -30,6 +30,15 @@ pub struct Settings {
     /// Equalisation applied to everything captured.
     #[serde(default)]
     pub eq: multiout_engine::EqSettings,
+    /// Saved equaliser setups, by the name somebody gave them.
+    ///
+    /// The whole chain, not just the ten band gains: a setup that gets the
+    /// bass right and then loses its ambience and compression on being
+    /// recalled is not the setup that was saved. Ordered by name, because a
+    /// list of presets that reshuffles itself every time one is added is
+    /// harder to use than an alphabetical one.
+    #[serde(default)]
+    pub eq_presets: BTreeMap<String, multiout_engine::EqSettings>,
     /// Whether the first-run walkthrough has been finished or skipped. Absent
     /// from an older settings file, which is exactly right: an existing user
     /// gets the walkthrough once, then never again.
@@ -92,6 +101,7 @@ impl Default for Settings {
             start_hidden: false,
             theme: default_theme(),
             eq: multiout_engine::EqSettings::default(),
+            eq_presets: BTreeMap::new(),
             onboarded: false,
             target_settings: BTreeMap::new(),
             rendezvous_server: String::new(),
@@ -137,6 +147,13 @@ fn path(app: &tauri::AppHandle) -> Option<PathBuf> {
 
 /// Read saved settings, falling back to defaults on anything unreadable —
 /// a corrupt file should never stop the app from starting.
+///
+/// The byte-order mark is stripped first. JSON has no place for one and
+/// `serde_json` refuses a file that begins with it, but plenty of things write
+/// one anyway — PowerShell's `Out-File -Encoding utf8` among them — and the
+/// fallback below is silent. Without this, one redirect into settings.json
+/// quietly resets the theme, the remembered devices, every per-device gain and
+/// the first-run flag, and says nothing about having done so.
 pub fn load(app: &tauri::AppHandle) -> Settings {
     let Some(p) = path(app) else {
         return Settings::default();
@@ -144,7 +161,7 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
     let Ok(text) = std::fs::read_to_string(&p) else {
         return Settings::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
 }
 
 pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {
@@ -153,5 +170,71 @@ pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(&p, text).map_err(|e| format!("writing {}: {e}", p.display()))
+    write_atomically(&p, &text)
+}
+
+/// Replace a file's contents in one step, or leave it exactly as it was.
+///
+/// Writing in place truncates first and fills afterwards, which leaves a
+/// window — small, but hit often enough by an app that saves on every slider
+/// and every window move — where settings.json is a half-written file. What
+/// [`load`] then does with it is fall back to defaults, silently: the theme,
+/// the remembered devices, every per-device gain and the first-run flag all
+/// go, for a machine that lost power or was told to shut down at the wrong
+/// moment. The same failure the byte-order mark caused, arrived at from the
+/// other end.
+///
+/// Writing beside the file and renaming over it cannot half-succeed. On
+/// Windows the rename replaces the destination, so the old file survives
+/// until the new one is complete on disk.
+fn write_atomically(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let temp = path.with_extension("json.new");
+    std::fs::write(&temp, text).map_err(|e| format!("writing {}: {e}", temp.display()))?;
+    std::fs::rename(&temp, path).map_err(|e| {
+        // Nothing was replaced, so the previous settings are still there. The
+        // half-written file beside them is not wanted either way.
+        let _ = std::fs::remove_file(&temp);
+        format!("replacing {}: {e}", path.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Settings, default_theme};
+
+    /// The parse `load` does, without the file or the app handle.
+    fn parse(text: &str) -> Settings {
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_silently_reset_every_setting() {
+        let json = r#"{"theme":"synthwave","onboarded":true,"latency_ms":120}"#;
+        let clean = parse(json);
+        let bommed = parse(&format!("\u{feff}{json}"));
+        assert_eq!(clean.theme, "synthwave");
+        assert_eq!(bommed.theme, clean.theme);
+        assert!(bommed.onboarded);
+        assert_eq!(bommed.latency_ms, 120);
+    }
+
+    #[test]
+    fn genuinely_broken_json_still_falls_back_rather_than_panicking() {
+        assert_eq!(parse("{not json at all").theme, default_theme());
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join("multiout-settings-atomicity");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"theme":"nord"}"#).expect("seed");
+
+        super::write_atomically(&file, r#"{"theme":"synthwave"}"#).expect("save");
+        assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()).theme, "synthwave");
+
+        // Nothing is left beside it for the next save to trip over.
+        assert!(!file.with_extension("json.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

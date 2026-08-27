@@ -487,6 +487,68 @@ fn set_eq(
     settings::save(&app, &s)
 }
 
+/// Save the current chain under a name, or overwrite a preset of that name.
+///
+/// The whole `EqSettings` is stored rather than the ten band gains alone: the
+/// effects, the preamp and the headroom setting are as much a part of "how I
+/// like my music" as the curve is, and a preset that dropped them would recall
+/// something the user never saved.
+#[tauri::command]
+fn save_eq_preset(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("a preset needs a name".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("that name is too long".into());
+    }
+    let mut s = state.settings.lock().unwrap();
+    // Sanitised on the way in, so a preset can never carry a value the audio
+    // path would have to defend itself against later.
+    let eq = s.eq.sanitised();
+    s.eq_presets.insert(name, eq);
+    let names = s.eq_presets.keys().cloned().collect();
+    settings::save(&app, &s)?;
+    Ok(names)
+}
+
+/// Forget a saved preset. Unknown names are not an error: the page may be
+/// working from a list somebody else's window has already changed.
+#[tauri::command]
+fn delete_eq_preset(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    let mut s = state.settings.lock().unwrap();
+    s.eq_presets.remove(&name);
+    let names = s.eq_presets.keys().cloned().collect();
+    settings::save(&app, &s)?;
+    Ok(names)
+}
+
+/// Load a saved preset into the live chain, applying it to running audio.
+#[tauri::command]
+fn apply_eq_preset(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+) -> Result<multiout_engine::EqSettings, String> {
+    let eq = {
+        let s = state.settings.lock().unwrap();
+        s.eq_presets
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("there is no preset called \"{name}\""))?
+    };
+    set_eq(app, state, eq.clone())?;
+    Ok(eq)
+}
+
 /// The EQ chain's magnitude response, for drawing the curve.
 ///
 /// Computed by the same code that filters the audio, so the drawing cannot
@@ -861,6 +923,9 @@ pub fn run() {
             setup::run_windows_uninstaller,
             set_eq,
             eq_response,
+            save_eq_preset,
+            delete_eq_preset,
+            apply_eq_preset,
             set_theme,
             set_target_config,
             quit,

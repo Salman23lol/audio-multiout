@@ -67,6 +67,11 @@ struct ActiveLayer {
 
 /// A single tap waiting to see whether a second one follows.
 struct Pending {
+    /// Which key is being held back. Only that key's second tap cancels it,
+    /// and only that key's second tap may: another double-tap key pressed in
+    /// the meantime has a tap of its own to hold back, and must hand this one
+    /// on rather than taking its place.
+    key: Key,
     action: Action,
     /// When to give up waiting and fire the single-tap action.
     fire_at: u64,
@@ -205,6 +210,31 @@ impl Mapper {
         self.pending.is_some()
     }
 
+    /// Clear the held-back single tap, emitting it unless this key press is
+    /// the second half of its own double tap.
+    ///
+    /// One key's double-tap window closing early because another key was
+    /// pressed is the price of a single pending slot. Losing the keystroke is
+    /// not: a tap that was swallowed and never replaced is indistinguishable
+    /// from a broken keyboard.
+    ///
+    /// A tap of the same key whose window has already closed is emitted too.
+    /// [`Mapper::poll`] would have done it on the next timer tick; doing it
+    /// here as well means the tap does not depend on that timer running.
+    fn flush_pending(&mut self, key: Key, now_ms: u64) -> Vec<Synth> {
+        let Some(p) = self.pending.take() else {
+            return Vec::new();
+        };
+        // Same key, still inside its window: this press is the second tap, and
+        // the single-tap action it was holding back is genuinely cancelled.
+        // Inclusive, exactly as the double-tap test above is: a press landing
+        // on the last millisecond of the window is the second tap.
+        if p.key == key && now_ms <= p.fire_at {
+            return Vec::new();
+        }
+        tap(&p.action)
+    }
+
     /// Feed one physical key event in and get back what to do about it.
     ///
     /// Without a real clock, events are treated as far apart, so nothing is
@@ -275,16 +305,25 @@ impl Mapper {
 
             if is_second {
                 self.last_tap.remove(&key);
-                self.pending = None; // the held-back single tap is cancelled
-                return Decision::replace(tap(&double));
+                // Cancel the held-back single tap — but only if it is this
+                // key's. Anybody else's still has to be played out.
+                let mut synth = self.flush_pending(key, now_ms);
+                synth.extend(tap(&double));
+                return Decision::replace(synth);
             }
 
             self.last_tap.insert(key, now_ms);
+            // Whatever was already waiting cannot wait any longer: there is
+            // one slot, and this key needs it. Playing it out here rather
+            // than dropping it keeps both keystrokes, in the order they were
+            // typed.
+            let synth = self.flush_pending(key, now_ms);
             self.pending = Some(Pending {
+                key,
                 action: rule.to.clone(),
                 fire_at: now_ms + window,
             });
-            return Decision::swallow();
+            return Decision::replace(synth);
         }
 
         // A repeat of an already-held key: re-emit what it emitted first time,

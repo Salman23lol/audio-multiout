@@ -285,3 +285,35 @@ fn a_gap_is_a_whole_packet_of_silence() {
     assert_eq!(b.gap_frames(), FRAMES);
     assert_eq!(b.channels(), CH);
 }
+
+#[test]
+fn a_dropout_costs_the_dropout_and_not_twice_over() {
+    // Wi-Fi goes away for two seconds while the host keeps sending. Nothing
+    // arrives, so the buffer starves; when the network comes back the stream
+    // resumes 400 packets further on than where it stopped.
+    //
+    // The receiver should pick the stream up where it now is. Replaying the
+    // whole gap as silence first would mean a two-second dropout costing four
+    // seconds of quiet, and would report four hundred lost packets for a
+    // network that dropped nothing we could have played.
+    let mut b = buffer(10, 200);
+    run(&mut b, &[0, 1], 2);
+    assert_eq!(b.pop(), None, "the buffer should starve");
+    assert_eq!(b.stats().starved, 1);
+
+    let resumed = 402u32; // 400 packets, well inside RESYNC_DISTANCE
+    for s in resumed..resumed + 4 {
+        b.push(SESSION, s, &packet(s));
+    }
+
+    assert_eq!(
+        b.pop().map(|s| seq_of(&s)),
+        Some(resumed),
+        "the receiver did not pick the stream up where it resumed"
+    );
+    assert_eq!(
+        b.stats().lost,
+        0,
+        "a dropout was counted as hundreds of lost packets"
+    );
+}

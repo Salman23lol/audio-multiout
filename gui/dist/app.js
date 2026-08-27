@@ -219,10 +219,11 @@ function dropdown(options, value, onChange, cfg = {}) {
   return wrap;
 }
 
-function btn(cls, label, onClick, iconName, iconSize = 15) {
+function btn(cls, label, onClick, iconName, iconSize = 15, title) {
   const b = h("button", cls);
   if (iconName) b.append(icon(iconName, iconSize));
   if (label) b.append(h("span", null, label));
+  if (title) b.title = title;
   if (onClick) b.addEventListener("click", onClick);
   return b;
 }
@@ -350,26 +351,31 @@ let slowCountdown = 0;
 /// The poll takes the cheap half every second and the rest every few seconds;
 /// anything the user just did passes `force` and gets everything at once.
 async function refresh(force = true) {
-  const [audio, keysStatus, stats, settings] = await Promise.all([
+  const [audio, keysStatus, stats] = await Promise.all([
     invoke("status").catch(() => S.audio),
     invoke("keys_status").catch(() => S.keysStatus),
     invoke("app_stats").catch(() => S.stats),
-    invoke("get_settings").catch(() => S.settings),
   ]);
   S.audio = audio;
   S.keysStatus = keysStatus;
   S.stats = stats;
 
-  // Adopting the backend's settings wholesale would undo a change made in the
-  // last fraction of a second: the equaliser saves on a short debounce, and a
-  // poll landing in that window used to overwrite the new value with the old
-  // one and then save *that*. Anything still on its way out stays ours.
-  const pendingEq = eqDirty ? S.settings.eq : null;
-  S.settings = settings;
-  if (pendingEq) S.settings.eq = pendingEq;
-
   if (force || slowCountdown-- <= 0) {
     slowCountdown = 5;
+    // Settings belong here rather than on the fast tick: nothing changes them
+    // but this app, every call that changes one hands back the new settings,
+    // and re-reading the whole file — every remembered device, every per-device
+    // gain — once a second only ever confirmed what we already knew.
+    const settings = await invoke("get_settings").catch(() => S.settings);
+    // Adopting the backend's settings wholesale would undo a change made in
+    // the last fraction of a second: the equaliser saves on a short debounce,
+    // and a poll landing in that window used to overwrite the new value with
+    // the old one and then save *that*. Anything still on its way out stays
+    // ours.
+    const pendingEq = eqDirty ? S.settings.eq : null;
+    S.settings = settings;
+    if (pendingEq) S.settings.eq = pendingEq;
+
     const [devices, keys, log] = await Promise.all([
       invoke("list_devices").catch(() => S.devices),
       invoke("keys_config").catch(() => S.keys),
@@ -388,9 +394,11 @@ async function refresh(force = true) {
   if (S.view === "rooms") await refreshRooms(true);
   // The buffer is only written to disk when routing starts, so until then the
   // saved value is the old one and adopting it would undo what was just set.
-  if (settings.latency_ms && !latencyTouched) S.latency = settings.latency_ms;
-  if (settings.theme && document.documentElement.dataset.theme !== settings.theme) {
-    applyTheme(settings.theme);
+  // `S.settings`, not the local: settings are only re-read on the slow tick
+  // now, so on the other four ticks there is no local to read.
+  if (S.settings.latency_ms && !latencyTouched) S.latency = S.settings.latency_ms;
+  if (S.settings.theme && document.documentElement.dataset.theme !== S.settings.theme) {
+    applyTheme(S.settings.theme);
   }
 
   // Adopt whatever the engine is actually feeding.
@@ -443,8 +451,20 @@ function stateSignature() {
     [...S.roomHints], S.roomKeyShown, S.roomSetup, roomTab,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
     S.update, S.updateBusy, S.updateError,
-    S.cursors, S.cursorBusy, S.cursorPreview, S.cursorError,
+    cursorSignature(), S.cursorBusy, S.cursorPreview, S.cursorError,
   ]);
+}
+
+/// The cursor library, reduced to the handful of facts a redraw depends on.
+///
+/// The whole library is twenty-five packs of seventeen roles, and putting it
+/// in the signature made that string 112KB instead of 20KB — stringified twice
+/// a second to answer a question none of those paths can change the answer to.
+/// Only activating a pack moves any of this, and that re-reads and re-renders
+/// on its own.
+function cursorSignature() {
+  const c = S.cursors;
+  return c ? [c.active, c.schemes.length, c.snapshots] : null;
 }
 
 let lastSignature = null;
@@ -514,9 +534,6 @@ const THEMES = [
   { id: "graphite", name: "Graphite",
     note: "Monochrome instrument. Square corners, motion that takes no time, and a drafting grid behind it.",
     swatch: ["#0a0a0a", "#191919", "#6b6b6b", "#d4d4d4", "#6fce93"] },
-  { id: "nord", name: "Nord",
-    note: "Polar night with an aurora drifting behind the glass.",
-    swatch: ["#0f141d", "#1e2839", "#3d87b8", "#8ad3e8", "#8ecb78"] },
   { id: "daylight", name: "Daylight",
     note: "Warm paper by a window. Real shadows, and surfaces that lift under the pointer.",
     swatch: ["#f1efeb", "#ffffff", "#4f46e5", "#9333ea", "#0f9960"] },
@@ -529,6 +546,10 @@ function applyTheme(name) {
   const theme = THEMES.some((t) => t.id === name) ? name : "midnight";
   document.documentElement.dataset.theme = theme;
   S.settings.theme = theme;
+  // A settings file naming a theme this build no longer has — Nord, say —
+  // would otherwise be coerced back to the default on every poll for the rest
+  // of the app's life. Record the fallback once and be done with it.
+  if (theme !== name) invoke("set_theme", { theme }).catch(() => {});
 }
 
 async function chooseTheme(name) {
@@ -582,6 +603,7 @@ function themePanel() {
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: "home" },
   { id: "audio", label: "Audio", icon: "speaker" },
+  { id: "equalizer", label: "Equaliser", icon: "sliders" },
   { id: "apps", label: "Apps", icon: "apps" },
   { id: "rooms", label: "Network Rooms", icon: "monitor" },
   { id: "keyboard", label: "Keyboard", icon: "keyboard" },
@@ -1425,7 +1447,7 @@ function viewAudio() {
   grid.append(outputsPanel());
   page.append(grid);
 
-  page.append(eqPanel());
+  page.append(eqLinkPanel());
   page.append(healthPanel());
   v.append(page);
   return v;
@@ -1924,14 +1946,60 @@ async function setTarget(name, change, debounce = false) {
 const EQ_BANDS = [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const EQ_MAX_DB = 12;
 
-const EQ_PRESETS = {
-  Flat:      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  Bass:      [7, 6, 4, 2, 0, 0, 0, 0, 0, 0],
-  Vocal:     [-3, -2, 0, 2, 4, 4, 3, 1, 0, 0],
-  Treble:    [0, 0, 0, 0, 0, 1, 3, 5, 6, 6],
-  "V-shape": [6, 5, 2, 0, -2, -2, 0, 3, 5, 6],
-  Podcast:   [-6, -4, 0, 3, 4, 3, 2, 0, -1, -2],
+// The stock library. Each entry is a *whole chain* — bands, effects and
+// preamp together — because that is what somebody means by "the sound I like".
+// A preset that recalled the ten band gains and left whatever ambience and
+// compression happened to be dialled in would hand back a sound nobody chose.
+//
+// Anything a preset does not mention is zero, so switching between two of them
+// can never leave a stray effect running from the one before.
+const EQ_LIBRARY = {
+  Flat:         { why: "The chain doing nothing at all.",
+                  gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  Music:        { why: "A gentle smile: warmth underneath, air on top.",
+                  gains: [3, 2, 0, 0, 1, 1, 2, 3, 3, 2], clarity: 3, dynamic_boost: 2 },
+  "Bass Heavy": { why: "Everything under 250 Hz, lifted and shelved.",
+                  gains: [8, 7, 5, 2, 0, 0, 0, 0, 1, 1], bass_boost: 6 },
+  Vocal:        { why: "Clears the low mids so a voice sits in front.",
+                  gains: [-3, -2, 0, 2, 4, 4, 3, 1, 0, 0], clarity: 5 },
+  Movie:        { why: "Wide and weighty, with the quiet lines brought up.",
+                  gains: [5, 4, 1, 0, 1, 1, 2, 3, 4, 3],
+                  surround: 6, dynamic_boost: 4, bass_boost: 3 },
+  Gaming:       { why: "Footsteps and positional cues, pushed forward.",
+                  gains: [4, 3, 0, -1, 0, 2, 4, 5, 5, 3], surround: 7, clarity: 4 },
+  Podcast:      { why: "Speech only: rumble gone, presence up, level even.",
+                  gains: [-6, -4, 0, 3, 4, 3, 2, 0, -1, -2], clarity: 6, dynamic_boost: 5 },
+  Night:        { why: "Quiet listening — the loud parts pulled toward the soft.",
+                  gains: [-2, -2, -1, 0, 1, 2, 2, 1, 0, -1],
+                  clarity: 3, dynamic_boost: 8, preamp_db: -2 },
+  Classical:    { why: "Barely touched, with a small hall around it.",
+                  gains: [3, 2, 1, 0, 0, 0, 1, 2, 3, 3], ambience: 3 },
+  Rock:         { why: "Drums and cymbals, with the mids stepped back.",
+                  gains: [5, 4, 2, 0, -1, 0, 2, 4, 4, 3], dynamic_boost: 3 },
 };
+
+/// Turn a library entry into a complete `EqSettings`, so nothing is inherited
+/// from whatever was set before it.
+function libraryChain(entry) {
+  const eq = {
+    enabled: true,
+    preamp_db: entry.preamp_db ?? 0,
+    gains_db: [...entry.gains],
+    auto_headroom: entry.auto_headroom ?? true,
+  };
+  for (const [key] of EQ_EFFECTS) eq[key] = entry[key] ?? 0;
+  return eq;
+}
+
+/// Whether the live chain is the same sound as `chain`, within the resolution
+/// of the controls that set it.
+function sameChain(a, b) {
+  if (!a || !b) return false;
+  const near = (x, y) => Math.abs((x ?? 0) - (y ?? 0)) < 0.01;
+  if (!near(a.preamp_db, b.preamp_db)) return false;
+  if (!EQ_BANDS.every((_, i) => near(a.gains_db?.[i], b.gains_db?.[i]))) return false;
+  return EQ_EFFECTS.every(([key]) => near(a[key], b[key]));
+}
 
 // The five voicing effects, dialled 0..10 like the sliders people already
 // know from FxSound.
@@ -1942,6 +2010,231 @@ const EQ_EFFECTS = [
   ["dynamic_boost", "Dynamic Boost", "Brings quiet passages up toward the loud."],
   ["bass_boost", "Bass Boost", "A shelf under the low end."],
 ];
+
+/* ============================================ the Equaliser page ========= */
+
+/// Name typed into the save box, kept out of `S` so a keystroke does not
+/// redraw the page underneath the cursor.
+let presetName = "";
+
+function viewEqualizer() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead(
+    "Equaliser",
+    "Ten bands, five effects and a preamp — applied once to the captured stream, so every output hears the same sound",
+  ));
+
+  const page = h("div", "audio-page");
+  page.append(eqHero());
+  page.append(eqPresetPanel());
+  page.append(eqPanel());
+  page.append(eqAdvancedPanel());
+  v.append(page);
+  return v;
+}
+
+/// The three things somebody wants to know before touching a slider: is the
+/// chain on, is it actually processing anything, and is any of it audible yet.
+function eqHero() {
+  const eq = ensureEq();
+  const strip = h("div", "eq-strip");
+
+  const flat = isChainFlat(eq);
+  strip.append(statCard(
+    eq.enabled ? "green" : "grey",
+    "Chain",
+    eq.enabled ? (flat ? "Bypassed" : "Active") : "Off",
+    eq.enabled && flat ? "nothing dialled in" : "",
+    "sliders",
+  ));
+
+  const boost = Math.max(0, ...eq.gains_db.map((g) => g || 0));
+  strip.append(statCard(
+    "blue",
+    "Headroom",
+    eq.auto_headroom ? `${boost > 0 ? "-" : ""}${boost.toFixed(0)}` : "0",
+    "dB",
+    "gauge",
+  ));
+
+  const on = EQ_EFFECTS.filter(([key]) => (eq[key] || 0) > 0).length;
+  strip.append(statCard("amber", "Effects", on, "in use", "wave"));
+
+  strip.append(statCard(
+    S.audio.running ? "green" : "grey",
+    "Audio",
+    S.audio.running ? "Routing" : "Idle",
+    S.audio.running ? "" : "start it on the Audio page",
+    "speaker",
+  ));
+  return strip;
+}
+
+/// True when the chain would leave the audio untouched — the same question
+/// `EqSettings::is_flat` answers in the engine, asked here so the page can say
+/// so before somebody wonders why the switch is on and nothing changed.
+function isChainFlat(eq) {
+  if (Math.abs(eq.preamp_db || 0) >= 0.01) return false;
+  if (eq.gains_db.some((g) => Math.abs(g || 0) >= 0.01)) return false;
+  return EQ_EFFECTS.every(([key]) => (eq[key] || 0) < 0.01);
+}
+
+function eqPresetPanel() {
+  const eq = ensureEq();
+  const body = h("div", "panel-body");
+
+  body.append(h("p", "hint",
+    "A preset carries the whole chain — the ten bands, the five effects and the preamp — "
+    + "so recalling one gives back the sound that was saved, not just its curve."));
+
+  // ---- the stock library
+  body.append(h("div", "eq-preset-head", "Library"));
+  const stock = h("div", "eq-presets");
+  for (const [name, entry] of Object.entries(EQ_LIBRARY)) {
+    const chain = libraryChain(entry);
+    const active = eq.enabled && sameChain(eq, chain);
+    stock.append(btn(`chip${active ? " active" : ""}`, name, () => {
+      applyChain(chain);
+    }, null, 0, entry.why));
+  }
+  body.append(stock);
+
+  // ---- what this machine has saved
+  const saved = S.settings.eq_presets || {};
+  const names = Object.keys(saved);
+  body.append(h("div", "eq-preset-head", "Saved on this PC"));
+  if (names.length === 0) {
+    body.append(h("p", "hint", "Nothing saved yet. Dial a sound in below, then name it here."));
+  } else {
+    const mine = h("div", "eq-presets");
+    for (const name of names) {
+      const chain = saved[name];
+      const active = eq.enabled && sameChain(eq, chain);
+      const wrap = h("div", `chip-pair${active ? " active" : ""}`);
+      wrap.append(btn("chip", name, async () => {
+        try {
+          const applied = await invoke("apply_eq_preset", { name });
+          S.settings.eq = applied;
+          S.message = null;
+        } catch (e) {
+          S.message = String(e);
+        }
+        render();
+      }));
+      wrap.append(btn("chip x", "", async () => {
+        try {
+          S.settings.eq_presets = namesToMap(
+            await invoke("delete_eq_preset", { name }), saved);
+          S.message = `Deleted "${name}"`;
+          S.messageOk = true;
+        } catch (e) {
+          S.message = String(e);
+          S.messageOk = false;
+        }
+        render();
+      }, "trash", 12, `Delete "${name}"`));
+      mine.append(wrap);
+    }
+    body.append(mine);
+  }
+
+  // ---- saving the current sound
+  const row = h("div", "row-wrap");
+  const nameF = h("div", "field grow");
+  nameF.append(h("label", null, "Save the current chain as"));
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "My headphones";
+  input.value = presetName;
+  input.maxLength = 40;
+  input.addEventListener("input", () => { presetName = input.value; });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") savePreset(); });
+  nameF.append(input);
+  row.append(nameF);
+  row.append(btn("btn primary", "Save preset", savePreset, "plus", 14));
+  body.append(row);
+
+  return panel("PRESETS", "layers", [], body);
+}
+
+/// Rebuild the preset map from the names the backend now holds.
+///
+/// The command answers with names rather than the presets themselves — they
+/// are already here — so the page keeps the bodies it has and drops whatever
+/// is no longer listed.
+function namesToMap(names, previous) {
+  const out = {};
+  for (const n of names) if (previous[n]) out[n] = previous[n];
+  return out;
+}
+
+async function savePreset() {
+  const name = presetName.trim();
+  if (!name) {
+    S.message = "Give the preset a name first";
+    S.messageOk = false;
+    return render();
+  }
+  try {
+    const names = await invoke("save_eq_preset", { name });
+    const saved = { ...(S.settings.eq_presets || {}) };
+    saved[name] = JSON.parse(JSON.stringify(ensureEq()));
+    S.settings.eq_presets = namesToMap(names, saved);
+    presetName = "";
+    S.message = `Saved "${name}"`;
+    S.messageOk = true;
+  } catch (e) {
+    S.message = String(e);
+    S.messageOk = false;
+  }
+  render();
+}
+
+/// Put a whole chain in force, live.
+function applyChain(chain) {
+  S.settings.eq = { ...chain };
+  saveEq();
+  render();
+}
+
+/// The two settings that are about how the chain behaves rather than what it
+/// sounds like, kept apart from the sliders so the page above stays about
+/// sound.
+function eqAdvancedPanel() {
+  const eq = ensureEq();
+  const body = h("div", "panel-body");
+
+  const row = h("div", "row-wrap");
+  row.style.padding = "8px 0";
+  const sw = h("button", `switch${eq.auto_headroom ? " on" : ""}`);
+  sw.addEventListener("click", () => {
+    const live = ensureEq();
+    live.auto_headroom = !live.auto_headroom;
+    saveEq();
+    render();
+  });
+  row.append(sw);
+  const lbl = h("div");
+  lbl.append(h("div", null, "Automatic headroom"));
+  lbl.append(h("div", "hint",
+    "Pulls the whole chain down by its largest band boost, so raising a band changes the "
+    + "tone rather than the volume. With it off, a boost on material that is already loud "
+    + "has nowhere to go and the limiter has to catch it, which is audible."));
+  row.append(lbl);
+  body.append(row);
+
+  body.append(h("p", "hint",
+    "Bass Boost and Clarity are deliberately left out of that trim: they are asking for "
+    + "more of something, and quietening everything else is not what the control says."));
+
+  const foot = h("div", "eq-foot");
+  foot.append(btn("btn sm", "Reset everything", () => {
+    applyChain(libraryChain(EQ_LIBRARY.Flat));
+  }, "restart", 13));
+  body.append(foot);
+
+  return panel("HOW IT BEHAVES", "gauge", [], body);
+}
 
 function eqLabel(hz) {
   return hz >= 1000 ? `${hz / 1000}k` : String(Math.round(hz));
@@ -1967,6 +2260,12 @@ function saveEq() {
 function ensureEq() {
   if (!S.settings.eq) {
     S.settings.eq = { enabled: false, preamp_db: 0, gains_db: EQ_BANDS.map(() => 0) };
+  }
+  // Absent in a settings file written before the switch existed, and absent
+  // means on: that is what the engine's own default says, and a chain that
+  // quietly stopped making room for its boosts would start clipping.
+  if (typeof S.settings.eq.auto_headroom !== "boolean") {
+    S.settings.eq.auto_headroom = true;
   }
   if (!Array.isArray(S.settings.eq.gains_db) || S.settings.eq.gains_db.length !== EQ_BANDS.length) {
     S.settings.eq.gains_db = EQ_BANDS.map(() => 0);
@@ -2045,20 +2344,6 @@ function eqPanel() {
   lbl.append(h("div", "hint", "Applied to everything captured, before it reaches any output."));
   head.append(lbl);
 
-  const presets = h("div", "eq-presets");
-  for (const [name, gains] of Object.entries(EQ_PRESETS)) {
-    const active = gains.every((g, i) => Math.abs((eq.gains_db[i] ?? 0) - g) < 0.01);
-    presets.append(
-      btn(`chip${active ? " active" : ""}`, name, () => {
-        const live = ensureEq();
-        live.gains_db = [...gains];
-        live.enabled = true;
-        saveEq();
-        render();
-      }),
-    );
-  }
-  head.append(presets);
   body.append(head);
 
   // The response curve, drawn from the running filters.
@@ -2163,6 +2448,51 @@ function eqPanel() {
   body.append(foot);
 
   return panel("EQUALISER & EFFECTS", "sliders", [], body);
+}
+
+/// What the Audio page says about the equaliser now that it lives elsewhere.
+///
+/// A summary rather than a link alone: somebody on this page wants to know
+/// whether the sound is being shaped before they go looking for why it is.
+function eqLinkPanel() {
+  const eq = ensureEq();
+  const body = h("div", "panel-body");
+
+  const row = h("div", "row-wrap");
+  const lbl = h("div");
+  const flat = isChainFlat(eq);
+  const state = !eq.enabled
+    ? "Off — everything is passed through untouched."
+    : flat
+      ? "On, but nothing is dialled in, so the chain is bypassed."
+      : eqSummary(eq);
+  lbl.append(h("div", null, "Equaliser & effects"));
+  lbl.append(h("div", "hint", state));
+  row.append(lbl);
+  row.append(h("div", "grow"));
+  row.append(btn("btn primary", "Open the Equaliser", () => {
+    S.view = "equalizer";
+    render();
+  }, "sliders", 15));
+  body.append(row);
+
+  return panel("SOUND", "sliders", [], body);
+}
+
+/// One line describing what the chain is currently doing.
+function eqSummary(eq) {
+  const bits = [];
+  const boost = Math.max(0, ...eq.gains_db.map((g) => g || 0));
+  const cut = Math.min(0, ...eq.gains_db.map((g) => g || 0));
+  if (boost > 0 || cut < 0) {
+    bits.push(`bands ${cut < 0 ? `${cut.toFixed(0)}` : "0"} to +${boost.toFixed(0)} dB`);
+  }
+  if (Math.abs(eq.preamp_db || 0) >= 0.01) {
+    bits.push(`preamp ${eq.preamp_db > 0 ? "+" : ""}${eq.preamp_db.toFixed(0)} dB`);
+  }
+  const on = EQ_EFFECTS.filter(([key]) => (eq[key] || 0) > 0).map(([, label]) => label);
+  if (on.length) bits.push(on.join(", ").toLowerCase());
+  return bits.length ? `On — ${bits.join(" · ")}.` : "On.";
 }
 
 /* --------------------------------------------------------------- health -- */
@@ -5577,6 +5907,11 @@ function roomsSignature() {
 const VIEWS = {
   dashboard: viewDashboard,
   audio: viewAudio,
+  equalizer: viewEqualizer,
+  // British and American spellings both reach the page, because both are
+  // typed and neither is wrong.
+  equaliser: viewEqualizer,
+  eq: viewEqualizer,
   // Kept so older links (quick actions, the dashboard's routing panel) still
   // land somewhere sensible now the three pages are one.
   outputs: viewAudio,
@@ -5626,7 +5961,7 @@ function render() {
   paintCursorArt(view);
   fitBoards();
   renderOverlay();
-  if (S.view === "audio") drawEqCurve();
+  if (S.view === "equalizer") drawEqCurve();
 
   // chrome that reflects state
   const running = S.audio.running || S.keysStatus.running;

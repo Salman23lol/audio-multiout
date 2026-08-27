@@ -1055,6 +1055,59 @@ input[type="range"] { accent-color: var(--blue); }
 .eq-band .stepper.vert { width: 100%; }
 
 .eq-foot { display: flex; align-items: flex-end; gap: 16px; margin-top: 14px; }
+
+/* ---- the Equaliser page ---- */
+
+/* Four equal cards. The dashboard's strip reserves a wide first column for a
+   profile box this page has nothing to put in. */
+.eq-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(150px, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+@media (max-width: 1100px) {
+  .eq-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* A neutral stat, for a reading that is off rather than good or bad. */
+.stat.grey {
+  background: linear-gradient(160deg, color-mix(in srgb, var(--text-faint) 10%, var(--panel)) 0%, var(--panel) 62%);
+  border-color: var(--line);
+}
+.stat.grey .icon { color: var(--text-faint); }
+
+/* The label above each row of preset chips. */
+.eq-preset-head {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  margin: 16px 0 8px;
+}
+.eq-preset-head:first-of-type { margin-top: 10px; }
+
+/* A saved preset and its delete button, joined so they read as one control
+   rather than two chips that happen to sit next to each other. */
+.chip-pair { display: inline-flex; align-items: stretch; }
+.chip-pair .chip {
+  padding: 5px 11px;
+  font-size: 11.5px;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.chip-pair .chip.x {
+  border-left: none;
+  border-top-right-radius: 7px;
+  border-bottom-right-radius: 7px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  padding: 5px 8px;
+  color: var(--text-faint);
+}
+.chip-pair .chip.x:hover { color: var(--red, #e5484d); }
+.chip-pair.active .chip { border-color: var(--blue); color: var(--blue-bright); background: color-mix(in srgb, var(--blue) 26%, var(--panel)); }
+.chip-pair.active .chip.x { color: var(--text-faint); }
 .eq-foot .field { flex: 1; max-width: 320px; }
 
 /* effects column beside the band sliders */

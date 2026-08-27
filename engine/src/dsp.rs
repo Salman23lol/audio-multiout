@@ -714,7 +714,14 @@ impl Processor {
             }
 
             // 4. stereo widening, via mid/side
-            if ch == 2 && (self.width - 1.0).abs() > 1e-6 {
+            //
+            // Keyed on the frame rather than on the channel count: a block
+            // whose length is not a whole number of frames leaves a short one
+            // at the end, and reaching for the right channel of a frame that
+            // has only a left one would abort the process from inside the
+            // audio callback. Everything above this point is per-channel and
+            // already copes; only the pair does not.
+            if frame.len() == 2 && (self.width - 1.0).abs() > 1e-6 {
                 let (l, r) = (frame[0], frame[1]);
                 let mid = (l + r) * 0.5;
                 let side = (l - r) * 0.5 * self.width;

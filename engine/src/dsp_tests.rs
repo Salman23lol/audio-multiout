@@ -872,3 +872,31 @@ fn the_response_is_finite_everywhere_including_the_edges() {
         assert!(db.is_finite(), "response at {hz} Hz was {db}");
     }
 }
+
+#[test]
+fn a_block_that_ends_mid_frame_does_not_bring_the_process_down() {
+    // Every sane driver hands over whole frames, so this never happens on a
+    // machine that is working. It is here because of what it costs when it
+    // does: this runs on the audio callback, the release profile aborts on
+    // panic, and an out-of-range index would take the whole app out rather
+    // than glitching one block of audio.
+    let mut p = Processor::new(&wide(), 48_000, 2);
+    let mut odd = vec![0.25f32; 9]; // four stereo frames and a stray sample
+    p.process(&mut odd);
+    assert!(odd.iter().all(|s| s.is_finite()));
+}
+
+/// Settings that switch on every stage of the chain, widening included.
+fn wide() -> EqSettings {
+    EqSettings {
+        enabled: true,
+        preamp_db: 2.0,
+        gains_db: vec![3.0; BANDS_HZ.len()],
+        clarity: 5.0,
+        ambience: 4.0,
+        surround: 8.0,
+        dynamic_boost: 6.0,
+        bass_boost: 5.0,
+        auto_headroom: true,
+    }
+}

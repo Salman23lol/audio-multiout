@@ -69,7 +69,8 @@ VoiceMeeter and Virtual Audio Cable are all recognised.
 
 ### Equaliser and effects
 
-Ten ISO bands with a preamp, plus five voicing effects:
+The **Equaliser** page in the sidebar. Ten ISO bands with a preamp, plus five
+voicing effects:
 
 | | |
 | --- | --- |
@@ -85,6 +86,31 @@ is verified sample-for-sample identical, so it costs nothing when off.
 
 This is the part of FxSound that matters, without the driver — see
 [Limits](#limits).
+
+#### Presets
+
+A preset is the **whole chain** — the ten bands, the five effects and the
+preamp together — not just the curve. Recalling one that got the bass right
+and then left yesterday's ambience and compression running would hand back a
+sound nobody chose.
+
+Ten are built in (Music, Movie, Gaming, Vocal, Podcast, Bass Heavy, Night,
+Classical, Rock, Flat), and anything you dial in can be saved under a name of
+your own and deleted again from the same panel.
+
+#### Automatic headroom
+
+On by default. The chain is pulled down by its largest band boost, so raising
+a band changes the *tone* rather than the level — without it, a boost on
+material already near full scale has nowhere to go and the limiter has to
+work, which is audible.
+
+Bass Boost and Clarity are deliberately exempt: they are asking for *more* of
+something, and quietening everything else is not what the control says.
+
+The curve drawn on the page is evaluated from the coefficients of the filters
+that are actually running, headroom and preamp included, so it cannot drift
+away from what you are hearing.
 
 ### Buffer
 
@@ -408,11 +434,18 @@ number is not an emergency.
 
 ## Appearance
 
-Five themes, each carrying its own palette *and* its own motion — how fast
-things move, how they ease, how much they glow — plus one signature: Nord
-frosts its panels, Graphite squares every corner and takes no time at all,
-Daylight lifts surfaces under the pointer, Synthwave runs a scanline across the
-window. Midnight is the default.
+Four themes, each carrying its own palette *and* its own motion — how fast
+things move, how they ease, how much they glow — plus one signature: Graphite
+squares every corner and takes no time at all, Daylight lifts surfaces under
+the pointer, Synthwave runs a scanline across the window. Midnight is the
+default.
+
+There was a fifth. Nord frosted every panel with a `backdrop-filter` over a
+drifting aurora, which meant each panel, the sidebar, the title bar and the
+status bar re-blurred what was behind them on every frame — 57-77% of a core
+on an idle page, more than the rest of the app put together. It was removed
+rather than watered down; a settings file still naming it falls back to
+Midnight.
 
 Nothing is drawn while the window is in the tray. Hiding a window does not
 raise the web `visibilitychange` event, so the backend announces it instead and

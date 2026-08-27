@@ -632,3 +632,37 @@ fn disabling_the_mapper_drops_a_pending_tap() {
     // Nothing may fire after the mapper was turned off.
     assert!(m.poll(9_999).is_empty());
 }
+
+#[test]
+fn one_double_tap_key_does_not_swallow_anothers_held_back_tap() {
+    // Two keys both carry a double tap, and both are tapped inside the
+    // window — ordinary typing for somebody who has set several up. The first
+    // key's single tap is being held back when the second is pressed, and it
+    // still has to arrive: a keystroke that is silently dropped is the worst
+    // thing a remapper can do.
+    let mut m = Mapper::new(config(
+        vec![dbl("Pause", "MediaNext", "Right"), dbl("F13", "MediaPrev", "Left")],
+        vec![],
+    ));
+
+    m.on_key_at(k("Pause"), true, 1_000);
+    m.on_key_at(k("Pause"), false, 1_030);
+
+    // Second key, well inside the first key's window.
+    let second = m.on_key_at(k("F13"), true, 1_100);
+
+    // Pause's single tap has to have come out by now — either with this
+    // event, or still waiting to be polled.
+    let emitted: Vec<Synth> = second
+        .synth
+        .iter()
+        .cloned()
+        .chain(m.poll(1_400))
+        .chain(m.poll(2_000))
+        .collect();
+
+    assert!(
+        emitted.contains(&Synth::Down(k("MediaNext"))),
+        "the first key's tap was dropped: got {emitted:?}"
+    );
+}

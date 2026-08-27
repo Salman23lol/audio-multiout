@@ -258,6 +258,15 @@ impl Player {
                     self.underruns += 1;
                     self.priming = true;
                     out[f * out_ch..].fill(0.0);
+                    // Drop what the delay line is holding as well. Priming
+                    // neither writes to that ring nor reads from it, so it
+                    // keeps whatever played immediately before the gap — and
+                    // the first block after the gap reads exactly that back
+                    // out, at full scale, after a silence that makes sure it
+                    // is noticed. A repeat is the one thing a hole must not
+                    // turn into; silence is what the rest of this path
+                    // already does with one.
+                    self.delay_buf.fill(0.0);
                     return;
                 }
                 self.pos -= 1.0;
