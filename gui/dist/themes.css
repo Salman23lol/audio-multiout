@@ -101,81 +101,7 @@ html:not([data-theme]) .stat,
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
 }
 
-/* ============================================================ 2. Nord ===
-   Polar night, with an aurora behind it.
-
-   The old Nord frosted its panels over a flat mid-grey, so the glass had
-   nothing to refract and the theme read as fog. Three slow lights now drift
-   behind the window, the surfaces are genuinely translucent, and the blur
-   finally earns its keep: the aurora moves through the panels. The palette
-   dropped several stops darker so the frost colours have something to be
-   bright against. */
-[data-theme="nord"] {
-  --bg: #0f141d;
-  --sidebar: #131926;
-  --panel: #18202e;
-  --panel-2: #1e2839;
-  --raised: #2a3547;
-  --line: #2f3c52;
-  --line-soft: #222d3f;
-  --text: #e9eff7;
-  --text-dim: #a3b4ca;
-  --text-faint: #6f8299;
-  --blue: #3d87b8;         --blue-bright: #8ad3e8;
-  --green: #8ecb78;        --green-bright: #b3e2a2;
-  --purple: #b48ead;       --purple-bright: #d7abd2;
-  --amber: #ebcb8b;        --amber-bright: #f5dcae;
-  --red: #d1697a;
-  --radius: 12px;
-  --radius-sm: 9px;
-  --dur: 200ms;
-  --dur-slow: 480ms;
-  --ease: cubic-bezier(0.25, 0.8, 0.25, 1);
-  --glow: 0.5;
-  /* A curtain across the top and a pool of violet under it, rather than
-     lights in the corners: an aurora hangs, and corner glows read as a
-     lens flare. */
-  --wash:
-    radial-gradient(72% 40% at 16% -2%, rgba(138, 211, 232, 0.52), transparent 68%),
-    radial-gradient(62% 36% at 70% 0%, rgba(150, 212, 132, 0.38), transparent 70%),
-    radial-gradient(66% 48% at 26% 102%, rgba(186, 140, 180, 0.36), transparent 70%),
-    radial-gradient(52% 42% at 98% 76%, rgba(90, 162, 202, 0.30), transparent 72%);
-}
-/* Transform only, so the drift lives on the compositor and costs nothing
-   while the app sits idle. */
-[data-theme="nord"] body::before {
-  animation: aurora 38s ease-in-out infinite alternate;
-}
-@keyframes aurora {
-  from { transform: translate3d(-3%, -2%, 0) scale(1.12); }
-  to   { transform: translate3d(4%, 3%, 0) scale(1.3); }
-}
-[data-theme="nord"] .panel,
-[data-theme="nord"] .flow-card,
-[data-theme="nord"] .out-card,
-[data-theme="nord"] .dd-menu {
-  background-color: color-mix(in srgb, var(--panel) 66%, transparent);
-  backdrop-filter: blur(22px) saturate(1.35);
-  border-color: color-mix(in srgb, var(--blue-bright) 26%, var(--line));
-}
-/* Ice has a lit edge. One hairline does more for depth here than any amount
-   of shadow, because the surfaces are see-through. */
-[data-theme="nord"] .panel,
-[data-theme="nord"] .flow-card,
-[data-theme="nord"] .stat {
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--blue-bright) 20%, transparent);
-}
-[data-theme="nord"] .titlebar,
-[data-theme="nord"] .sidebar,
-[data-theme="nord"] .statusbar {
-  background-color: color-mix(in srgb, var(--sidebar) 66%, transparent);
-  backdrop-filter: blur(24px) saturate(1.2);
-}
-[data-theme="nord"] .nav-item.active {
-  box-shadow: 0 0 20px color-mix(in srgb, var(--blue-bright) 26%, transparent);
-}
-
-/* ======================================================== 3. Graphite ===
+/* ======================================================== 2. Graphite ===
    An instrument rather than a theme. Signature: no rounding and no easing —
    things change state instead of animating — over a faint drafting grid.
    Colour is rationed: the greys carry the interface, and the only hues in
@@ -215,7 +141,7 @@ html:not([data-theme]) .stat,
 [data-theme="graphite"] .switch { border-radius: 2px; }
 [data-theme="graphite"] .switch::after { border-radius: 0; }
 
-/* ======================================================= 4. Synthwave ===
+/* ======================================================= 3. Synthwave ===
    Neon on deep violet. Signature: everything glows, and a slow scanline
    sweeps down the window like a CRT. */
 [data-theme="synthwave"] {
@@ -250,11 +176,25 @@ html:not([data-theme]) .stat,
 [data-theme="synthwave"] .dot.green { box-shadow: 0 0 12px #00f0b5; }
 [data-theme="synthwave"] .panel-head h2 { text-shadow: 0 0 12px rgba(255, 110, 199, 0.5); }
 [data-theme="synthwave"] .eq-line { filter: drop-shadow(0 0 10px #ff2d95); }
-/* The signature: a scanline crossing the whole app, above everything. */
+/* The signature: a scanline crossing the whole app, above everything.
+ *
+ * It travels by `transform`, not by `background-position`. Moving a background
+ * repaints whatever it covers, and this covers the entire window, so the old
+ * version repainted every pixel of the app sixty times a second for as long as
+ * it was open — measured at 39% of a core sitting on an idle page, against 2%
+ * for a theme with no scanline. A transform is handed to the compositor and
+ * costs the same whether it moves one pixel or the whole screen.
+ *
+ * The element is one tile taller than the window and starts one tile high, so
+ * travelling exactly one tile lands on a pattern identical to where it began
+ * and the loop has no seam. */
 [data-theme="synthwave"] body::after {
   content: "";
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: -260px;
+  height: calc(100% + 260px);
   pointer-events: none;
   z-index: 999;
   background: linear-gradient(
@@ -266,14 +206,22 @@ html:not([data-theme]) .stat,
     transparent 100%
   );
   background-size: 100% 260px;
-  animation: scan 5.5s linear infinite;
+  /* Its own layer, so the compositor never asks the page to redraw for it. */
+  will-change: transform;
+  /* Stepped, not smooth. The layer covers the whole window and is translucent,
+     so every frame it moves costs a full-screen blend -- measured at 17% of a
+     core against 0.1% for a theme with no scanline, and that is with the move
+     already handed to the compositor. Stepping it to fifteen a second is four
+     times less of that, and at 3px a step on a gradient this faint there is
+     nothing to see: the band drifts exactly as it did. */
+  animation: scan 5.5s steps(83) infinite;
 }
 @keyframes scan {
-  from { background-position: 0 -260px; }
-  to   { background-position: 0 100vh; }
+  from { transform: translate3d(0, 0, 0); }
+  to   { transform: translate3d(0, 260px, 0); }
 }
 
-/* ======================================================== 5. Daylight ===
+/* ======================================================== 4. Daylight ===
    Paper by a window. Signature: real depth — soft layered shadows instead of
    glow, and surfaces that lift toward you on hover.
 
@@ -353,8 +301,9 @@ html:not([data-theme]) .stat,
 /* Anybody who has asked their system for less movement keeps the colour and
    loses the drift. */
 @media (prefers-reduced-motion: reduce) {
-  [data-theme="nord"] body::before { animation: none; }
   [data-theme="synthwave"] body::after { animation: none; }
+  /* Nothing left moving means nothing left to keep a layer for. */
+  [data-theme="synthwave"] body::after { will-change: auto; }
 }
 
 /* ------------------------------------------------------- theme picker --- */

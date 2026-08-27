@@ -2,7 +2,7 @@
 
 Windows plays to one output device at a time, and remaps nothing. This does
 both: it mirrors one device's audio to as many outputs as you like, processes
-it on the way through, and remaps your keyboard.
+it on the way through, remaps your keyboard, and changes your pointer.
 
 Built by **Golden Salman** at **GS Minds**.
 
@@ -69,7 +69,8 @@ VoiceMeeter and Virtual Audio Cable are all recognised.
 
 ### Equaliser and effects
 
-Ten ISO bands with a preamp, plus five voicing effects:
+The **Equaliser** page in the sidebar. Ten ISO bands with a preamp, plus five
+voicing effects:
 
 | | |
 | --- | --- |
@@ -85,6 +86,31 @@ is verified sample-for-sample identical, so it costs nothing when off.
 
 This is the part of FxSound that matters, without the driver — see
 [Limits](#limits).
+
+#### Presets
+
+A preset is the **whole chain** — the ten bands, the five effects and the
+preamp together — not just the curve. Recalling one that got the bass right
+and then left yesterday's ambience and compression running would hand back a
+sound nobody chose.
+
+Ten are built in (Music, Movie, Gaming, Vocal, Podcast, Bass Heavy, Night,
+Classical, Rock, Flat), and anything you dial in can be saved under a name of
+your own and deleted again from the same panel.
+
+#### Automatic headroom
+
+On by default. The chain is pulled down by its largest band boost, so raising
+a band changes the *tone* rather than the level — without it, a boost on
+material already near full scale has nowhere to go and the limiter has to
+work, which is audible.
+
+Bass Boost and Clarity are deliberately exempt: they are asking for *more* of
+something, and quietening everything else is not what the control says.
+
+The curve drawn on the page is evaluated from the coefficients of the filters
+that are actually running, headroom and preamp included, so it cannot drift
+away from what you are hearing.
 
 ### Buffer
 
@@ -140,6 +166,54 @@ activates only under IID `2a59116d`, whose layout matches no published variant.
 Calling a guessed offset means calling an unknown function inside your own
 process, so the page opens Windows' own page instead and names the program to
 look for.
+
+## Cursors
+
+Every pointer pack Windows has, with the actual artwork, and one click to wear
+one. Windows' own Mouse Properties lists the schemes by name and makes you
+apply one to find out what it looks like; this draws all seventeen roles of any
+pack without touching a thing.
+
+**Try it** opens a pack's seventeen roles as tiles. Hovering a tile puts that
+cursor under your pointer for as long as you are over it — the pack is being
+rendered, not installed, and nothing has reached the system. **Wear this** is
+the only thing on the page that changes Windows.
+
+### What it will and will not do
+
+- Writes to `HKCU\Control Panel\Cursors` and nowhere else. Per-user, so it
+  needs no elevation, and no other key is touched.
+- **Never deletes a cursor file or a scheme.** Removing a pack stays the job of
+  whatever installed it.
+- Checks every path before writing any of them. A pack with a missing file is
+  refused rather than half-applied: Windows quietly substitutes a default for
+  each file it cannot find, and the result is a mixture nobody chose. The card
+  says which files are missing instead.
+- Writes the seventeen values it understands and leaves any others alone. Some
+  packs add their own — `Grab`, `Pan`, `Zoom-in` — and those are not ours to
+  rewrite.
+- Saves a JSON snapshot of the live configuration before every change, and puts
+  it straight back if Windows rejects the new one. **Undo last change** applies
+  the newest snapshot and then consumes it, so a second undo does not put back
+  what the first one just undid. Twenty are kept, under `cursors\` in the
+  config folder.
+- **Windows default** activates the built-in `Windows Aero` scheme by name.
+  Blanking the values instead would leave Windows with no cursors at all rather
+  than with its own.
+
+### Drawing a cursor
+
+A `.cur` is a Win32 resource and a `.ani` is a container of them; a browser
+will draw neither. The backend loads each file the way Windows does and draws
+it into an off-screen bitmap, so the picture on the page is the picture the
+pointer will be.
+
+Transparency is recovered by drawing the same cursor **twice**, on black and on
+white. Compositing gives `black = c·a` and `white = c·a + 255(1−a)`, so the
+difference is `255(1−a)` and both the alpha and the un-premultiplied colour
+fall out of it. Reading the bitmap's own alpha channel does not work: the older
+1-bit cursors have no alpha to read, and every pixel of them would come back
+fully transparent — a row of blank squares where the pack should be.
 
 ## Network Rooms
 
@@ -318,8 +392,8 @@ whether there is a newer one. It is the only page that talks to the internet,
 and only about releases.
 
 A check is one request to `api.github.com` for the newest release of
-[Salman23lol/audio-multiout](https://github.com/Salman23lol/audio-multiout). It
-runs once at launch — the switch on the About page turns that off, and with it
+[Salman23lol/audio-multiout-releases](https://github.com/Salman23lol/audio-multiout-releases).
+It runs once at launch — the switch on the About page turns that off, and with it
 off nothing here reaches the network unless **Check now** is pressed. Nothing
 about you or the machine is sent: it is a `GET` of a public release list, over
 the `curl` Windows has shipped since 10/1803, which is also what fetches the
@@ -328,17 +402,57 @@ JSON document.
 
 Versions are compared as numbers, component by component, so `0.10.0` is newer
 than `0.9.0`. A pre-release tag counts as the version it precedes, so `1.0.0`
-is never offered `1.0.0-rc2` as an upgrade. A repository with no releases is an
-answer — "none published yet" — not an error, and reads differently on the page
-from "GitHub could not be reached", which is also shown, with the reason.
+is never offered `1.0.0-rc2` as an upgrade. Nothing published yet is an answer,
+not an error, and reads differently on the page from "GitHub could not be
+reached", which is also shown, with the reason.
 
-**There is no self-updater, deliberately.** A program cannot replace the binary
-it is currently executing without a helper process, a restart and a way to undo
-a half-finished swap — and this ships both as an installer and as a loose exe,
-so there is no single right way to do it. When there is a newer release the
-page shows its tag, its date, its notes as published and which installer is
-attached, and the button opens the release page. Downloading and installing
-stays somewhere you can watch it happen.
+### Two repositories
+
+**The source repository is private. Releases are published from a second,
+public one**, and that public one is the only address the app knows.
+
+This is not a preference, it is what GitHub allows. A private repository
+answers `404` to anybody without access — the same answer it gives for a
+repository that does not exist — so an unauthenticated app cannot read its
+releases, cannot download its assets, and cannot link to its issues. Reading it
+would need a token, and a token shipped inside a desktop binary is a token
+every user has: `strings` on the executable is enough, and GitHub revokes
+credentials it finds leaked. There is no way to keep a secret in a program you
+hand to somebody.
+
+So the split is:
+
+| | |
+| --- | --- |
+| `audio-multiout` | private. Source, history, and the work in progress. |
+| `audio-multiout-releases` | public. Tags, release notes, installers, issues. No source. |
+
+Publishing a version means creating a release on the **public** repository and
+attaching the `.msi` or `.exe` the build produced. The app reads its tag, its
+notes, its date and its attached installer from there; `OWNER_REPO` in
+`gui/src-tauri/src/update.rs` is the single place that address is written down.
+
+Because the two repositories are told apart by GitHub in no way at all, the app
+never names the private one: a link nobody but the author can open is worse
+than no link, so **Downloads**, **Issues** and **Read the manual** on the About
+page all point at the public repository.
+
+**Install** downloads the release's installer and runs it. A program cannot
+replace the binary it is currently executing, so the app closes once the
+installer is up and the installer puts it back — nothing here overwrites
+anything itself, and the version already installed stays installed until the
+new one succeeds. The download is checked against the size GitHub reports and
+thrown away if it was cut short, because half an installer still starts and
+still fails, later and less clearly.
+
+The address is never the page's to choose. It comes from GitHub's answer about
+this app's own repository and is refused unless it begins
+`https://github.com/<the releases repo>/releases/download/` — otherwise an
+updater is a way to run an executable of somebody else's choosing.
+
+**Open the release page** is still there for anyone who would rather do it by
+hand, and is the only route for a portable copy: an installer would put the
+installed version somewhere else rather than replacing the loose exe.
 
 When an update is waiting, the sidebar puts a dot on **About** and the status
 bar offers it by version. That is the whole of the notification: a version
@@ -346,11 +460,18 @@ number is not an emergency.
 
 ## Appearance
 
-Five themes, each carrying its own palette *and* its own motion — how fast
-things move, how they ease, how much they glow — plus one signature: Nord
-frosts its panels, Graphite squares every corner and takes no time at all,
-Daylight lifts surfaces under the pointer, Synthwave runs a scanline across the
-window. Midnight is the default.
+Four themes, each carrying its own palette *and* its own motion — how fast
+things move, how they ease, how much they glow — plus one signature: Graphite
+squares every corner and takes no time at all, Daylight lifts surfaces under
+the pointer, Synthwave runs a scanline across the window. Midnight is the
+default.
+
+There was a fifth. Nord frosted every panel with a `backdrop-filter` over a
+drifting aurora, which meant each panel, the sidebar, the title bar and the
+status bar re-blurred what was behind them on every frame — 57-77% of a core
+on an idle page, more than the rest of the app put together. It was removed
+rather than watered down; a settings file still naming it falls back to
+Midnight.
 
 Nothing is drawn while the window is in the tray. Hiding a window does not
 raise the web `visibilitychange` event, so the backend announces it instead and

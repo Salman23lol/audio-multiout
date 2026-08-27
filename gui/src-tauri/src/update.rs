@@ -19,9 +19,20 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::Manager;
 
-/// Where releases are published.
-const OWNER_REPO: &str = "Salman23lol/audio-multiout";
-pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout";
+/// Where releases are published, and the only repository this app ever names.
+///
+/// The source lives in a private repository, which no user can read: a private
+/// repo answers 404 to anybody without access, so a request for its releases
+/// and a link to its issues both fail, and they fail in a way that looks like
+/// the app is broken rather than like the repo is closed. Everything users
+/// touch — the tags, the notes, the installers, the issue tracker — lives in
+/// this separate public one instead, and nothing here points at the source.
+///
+/// It is also the reason no token is embedded anywhere in this file. Reading a
+/// private repo needs one, and a token shipped inside a desktop binary is a
+/// token anybody with the binary has.
+const OWNER_REPO: &str = "Salman23lol/audio-multiout-releases";
+pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout-releases";
 /// The author's GitHub, for the About page's byline.
 pub const AUTHOR_URL: &str = "https://github.com/Salman23lol";
 
@@ -85,6 +96,10 @@ pub struct Asset {
     pub name: String,
     pub url: String,
     pub size_mb: f32,
+    /// Exact bytes, as GitHub reports them. `size_mb` is for showing; this is
+    /// for checking, because half an installer is worse than none and the
+    /// difference between the two is not visible in megabytes.
+    pub size: u64,
 }
 
 /// The outcome of one check, which is what the page draws from.
@@ -177,9 +192,12 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // A repository with no releases answers 404, which is a fact about the
-        // project rather than a fault on this machine, and reads very
-        // differently to whoever is looking at the panel.
+        // 404 is "nothing published to update to": either the releases repo
+        // has no releases yet, or it does not exist yet. GitHub answers the
+        // two identically and there is no way to tell them apart from out
+        // here, so the page must say the one thing that is true of both. It is
+        // a fact about the project either way, not a fault on this machine,
+        // and painting it red next to "the network is down" would be a lie.
         if err.contains("404") {
             return Ok(None);
         }
@@ -207,10 +225,12 @@ fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
         let lower = name.to_ascii_lowercase();
         lower.ends_with(".msi") || lower.ends_with(".exe")
     })?;
+    let size = pick.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
     Some(Asset {
         name: pick.get("name")?.as_str()?.to_string(),
         url: pick.get("browser_download_url")?.as_str()?.to_string(),
-        size_mb: pick.get("size").and_then(|s| s.as_f64()).unwrap_or(0.0) as f32 / (1024.0 * 1024.0),
+        size_mb: size as f32 / (1024.0 * 1024.0),
+        size,
     })
 }
 
@@ -353,6 +373,189 @@ pub fn open_release(info: tauri::State<'_, Updates>) -> Result<(), String> {
     open(&url)
 }
 
+/* ------------------------------------------------------------ installing -- */
+
+/// Where a downloaded installer is kept.
+///
+/// Beside the settings rather than in the system temp directory, so a
+/// half-finished download is somewhere findable and a second attempt reuses
+/// what the first one got instead of starting again.
+fn update_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = crate::settings::config_dir(app)
+        .ok_or("no config directory to download into")?
+        .join("update");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Tell the page which stage the install has reached, the way the cable
+/// installer does. Minutes of work with a silent window is indistinguishable
+/// from a hang.
+fn stage(app: &tauri::AppHandle, name: &str) {
+    use tauri::Emitter;
+    let _ = app.emit("update-stage", name);
+}
+
+/// Only ever downloads from this app's own releases, and only over https.
+///
+/// The address comes from GitHub's own answer about our own repository, never
+/// from the page — the same rule [`open_release`] follows. Without this check
+/// a tampered or redirected reply would be a path to running an arbitrary
+/// executable on the machine, which is the one thing an updater must not be.
+fn is_our_download(url: &str) -> bool {
+    url.starts_with(&format!(
+        "https://github.com/{OWNER_REPO}/releases/download/"
+    ))
+}
+
+/// Download the newest release's installer and start it.
+///
+/// The app exits once the installer is running: it cannot be replaced while it
+/// is executing, and an installer that has to ask the user to close the thing
+/// it is updating is an installer that will sometimes be told no. Nothing is
+/// removed here and nothing is overwritten by this app — the installer does
+/// the work, visibly, and the previous version stays installed until it
+/// succeeds.
+#[tauri::command]
+pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    let asset = {
+        let state = app.state::<Updates>();
+        let last = state.last.lock().unwrap();
+        let check = last.as_ref().ok_or("check for updates first")?;
+        if !check.newer {
+            return Err("this is already the newest release".into());
+        }
+        check
+            .latest
+            .as_ref()
+            .and_then(|r| r.download.clone())
+            .ok_or("that release has no installer attached to download")?
+    };
+
+    if !is_our_download(&asset.url) {
+        return Err("that download address is not one of this app's releases".into());
+    }
+
+    let dir = update_dir(&app)?;
+    let file = dir.join(&asset.name);
+
+    // Already here and the right size: a refused prompt should not mean
+    // downloading it a second time.
+    let have = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if have == 0 || (asset.size > 0 && have != asset.size) {
+        stage(&app, "downloading");
+        let url = asset.url.clone();
+        let to = file.clone();
+        let got = tauri::async_runtime::spawn_blocking(move || fetch_to(&url, &to))
+            .await
+            .map_err(|e| format!("the download did not finish: {e}"))?;
+        got?;
+    }
+
+    stage(&app, "verifying");
+    let got = file
+        .metadata()
+        .map_err(|e| format!("the downloaded file is not readable: {e}"))?
+        .len();
+    if asset.size > 0 && got != asset.size {
+        // Half an installer will still start and still fail, later and less
+        // clearly. Refuse it here, and drop it so the next attempt refetches.
+        let _ = std::fs::remove_file(&file);
+        return Err(format!(
+            "the download is {got} bytes but should be {} — it was cut short",
+            asset.size
+        ));
+    }
+
+    app.state::<crate::appinfo::AppInfo>().record(
+        "app",
+        format!("Installing {} — the app will close", asset.name),
+    );
+
+    stage(&app, "starting");
+    launch(&file)?;
+
+    // Give the installer a moment to be up before the window goes, so the
+    // screen is never empty with nothing to show for the button that was
+    // pressed. Then leave, because the file being replaced is this one.
+    let quit = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        quit.exit(0);
+    });
+    Ok(())
+}
+
+/// Fetch one URL to one path with the `curl` Windows ships, as the rest of
+/// this app does.
+fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-L",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "600",
+        "-A",
+        USER_AGENT,
+        "-o",
+    ])
+    .arg(to)
+    .arg(url);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd.output().map_err(|e| format!("running curl: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let _ = std::fs::remove_file(to);
+    Err(if err.is_empty() {
+        "the download failed".into()
+    } else {
+        format!("the download failed: {err}")
+    })
+}
+
+/// Start the installer and return without waiting for it.
+///
+/// `ShellExecuteW` rather than spawning it directly, so an installer whose
+/// manifest asks for administrator rights gets the prompt Windows would give
+/// it rather than an access-denied this app would have to explain.
+#[cfg(windows)]
+fn launch(exe: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(exe),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("the installer would not start".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn launch(_exe: &std::path::Path) -> Result<(), String> {
+    Err("installing an update is Windows-only in this build".into())
+}
+
 /// Open one of the app's own links, chosen by name rather than by address.
 ///
 /// A fixed table, for the same reason as above: the page names which link it
@@ -410,7 +613,8 @@ fn open(_target: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer_than;
+    use super::{NOTES_MAX, is_our_download, newer_than, to_release};
+
 
     #[test]
     fn compares_numerically_not_as_text() {
@@ -438,4 +642,120 @@ mod tests {
         assert!(!newer_than("", "0.1.0"));
         assert!(!newer_than("not-a-version", "0.1.0"));
     }
+
+    /* ------------------------------------------------ reading a release --
+     *
+     * The "there is an update" path cannot be reached until a release is
+     * actually published, so it is pinned here against the shape GitHub
+     * really sends rather than left to be discovered on the day it matters.
+     */
+
+    /// A release as GitHub actually sends one, cut down to the fields read
+    /// here and keeping the two that matter: `published_at` is a full
+    /// timestamp, and `assets` carries things nobody wants alongside the
+    /// installer.
+    fn sample() -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": "v0.2.0",
+            "name": "0.2.0 — per-device delay",
+            "body": "- Delay per output, for Bluetooth\r\n- Fixed the meter\r\n",
+            "html_url": "https://github.com/Salman23lol/audio-multiout-releases/releases/tag/v0.2.0",
+            "published_at": "2026-09-01T18:04:11Z",
+            "prerelease": false,
+            "assets": [
+                { "name": "checksums.txt", "browser_download_url": "https://x/checksums.txt", "size": 210 },
+                { "name": "AudioMultiOut_0.2.0_x64_en-US.msi",
+                  "browser_download_url": "https://x/AudioMultiOut_0.2.0_x64_en-US.msi",
+                  "size": 7_340_032 }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_release_is_read_the_way_the_panel_shows_it() {
+        let r = to_release(&sample()).expect("a well-formed release parses");
+        assert_eq!(r.tag, "v0.2.0");
+        // The tag is what GitHub sorts by; the version is what gets compared.
+        assert_eq!(r.version, "0.2.0");
+        assert_eq!(r.published, "2026-09-01");
+        assert!(!r.notes_clipped);
+        assert!(r.notes.starts_with("- Delay per output"));
+        assert!(newer_than(&r.version, "0.1.0"));
+    }
+
+    #[test]
+    fn the_installer_is_picked_and_the_checksum_file_is_not() {
+        let asset = to_release(&sample()).unwrap().download.expect("an installer");
+        assert_eq!(asset.name, "AudioMultiOut_0.2.0_x64_en-US.msi");
+        assert!((asset.size_mb - 7.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_release_with_nothing_attached_offers_no_download() {
+        let mut v = sample();
+        v["assets"] = serde_json::json!([
+            { "name": "Source code (zip)", "browser_download_url": "https://x/s.zip", "size": 900 }
+        ]);
+        // GitHub attaches source archives to every release. Offering one as
+        // "the download" would send somebody a zip they cannot install.
+        assert!(to_release(&v).unwrap().download.is_none());
+    }
+
+    #[test]
+    fn an_untagged_release_is_refused_rather_than_shown_as_version_nothing() {
+        let mut v = sample();
+        v["tag_name"] = serde_json::json!("");
+        assert!(to_release(&v).is_err());
+    }
+
+    #[test]
+    fn a_release_with_no_name_falls_back_to_its_tag() {
+        let mut v = sample();
+        v["name"] = serde_json::json!("");
+        assert_eq!(to_release(&v).unwrap().name, "v0.2.0");
+    }
+
+    #[test]
+    fn a_long_changelog_is_cut_on_a_character_boundary() {
+        let mut v = sample();
+        // Multi-byte characters straddling the cap: slicing by byte index here
+        // would panic rather than truncate.
+        v["body"] = serde_json::json!("— dash ".repeat(600));
+        let r = to_release(&v).unwrap();
+        assert!(r.notes_clipped);
+        assert!(r.notes.chars().count() <= NOTES_MAX);
+    }
+
+    #[test]
+    fn only_this_app_s_own_releases_are_downloadable() {
+        assert!(is_our_download(
+            "https://github.com/Salman23lol/audio-multiout-releases/releases/download/v0.3.0/setup.exe"
+        ));
+    }
+
+    #[test]
+    fn an_installer_from_anywhere_else_is_refused() {
+        // Each of these is a way a tampered or redirected reply could try to
+        // put an executable of its choosing in front of the machine. The
+        // updater downloads and runs whatever this returns true for, so it has
+        // to be exactly one repository over exactly one scheme.
+        for url in [
+            // Another repository entirely.
+            "https://github.com/someone-else/evil/releases/download/v1/setup.exe",
+            // The right owner, the wrong repository.
+            "https://github.com/Salman23lol/not-us/releases/download/v1/setup.exe",
+            // The right path on the wrong host.
+            "https://github.com.evil.test/Salman23lol/audio-multiout-releases/releases/download/v1/x.exe",
+            // Plaintext, which is a downgrade whoever offers it.
+            "http://github.com/Salman23lol/audio-multiout-releases/releases/download/v1/x.exe",
+            // Not a release download at all.
+            "https://github.com/Salman23lol/audio-multiout-releases/raw/main/x.exe",
+            // A local file, which would skip the network entirely.
+            "file:///C:/Windows/System32/cmd.exe",
+            "",
+        ] {
+            assert!(!is_our_download(url), "accepted {url}");
+        }
+    }
 }
+

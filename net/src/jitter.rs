@@ -264,6 +264,19 @@ impl JitterBuffer {
                 // Wait rather than skipping ahead: a pause is not loss, and
                 // counting it as loss would make a paused room look broken.
                 self.priming = true;
+                // Let go of the sequence number as well, so whatever arrives
+                // next sets the clock again the way the very first packet did.
+                //
+                // Holding on to it only works when the sender stopped too,
+                // and then the numbering resumes where it left off. A network
+                // that dropped out is the other case: the host kept sending
+                // throughout, so the stream comes back hundreds of packets
+                // further on. Keeping the old number would make the buffer
+                // walk the whole gap one silent packet at a time before it
+                // played anything — a two-second dropout costing four seconds
+                // of silence, and reported as hundreds of lost packets that
+                // were never ours to play.
+                self.next_seq = None;
                 None
             }
         }

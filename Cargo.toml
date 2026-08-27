@@ -3,8 +3,29 @@ resolver = "2"
 members = ["engine", "net", "rendezvous", "cli", "autostart", "keys", "gui/src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
+
+# Cargo's release defaults keep the crate graph in sixteen separate codegen
+# units and never inline across crate boundaries, which for a workspace this
+# shape means the engine cannot inline into the audio callback that calls it.
+# The build takes longer; it is a build nobody does more than once a release.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# The audio thread has a deadline, and a debug build that cannot meet it
+# cannot be used to test anything about the audio. The engine and its
+# dependencies are optimised even in a debug build; the app around them stays
+# unoptimised, so it still builds quickly and still debugs properly.
+[profile.dev.package.multiout-engine]
+opt-level = 3
+[profile.dev.package.cpal]
+opt-level = 3
+[profile.dev.package.ringbuf]
+opt-level = 3
 
 [workspace.dependencies]
 anyhow = "1.0.104"

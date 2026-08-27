@@ -59,9 +59,21 @@ const S = {
   removePick: { startup: true, shortcuts: true, config: false },
   removeConfirm: false,
   removeResults: null,
+  // Cursor schemes, read only while their page is open. `cursorPreview` is the
+  // pack being tried on, which is a place in the page rather than a setting.
+  cursors: null,
+  cursorsLoading: false,
+  cursorsTried: false,
+  cursorError: null,
+  cursorBusy: false,
+  cursorSearch: "",
+  cursorFilter: "all",
+  cursorPreview: null,
   // What the last update check found, whether one is running, and why the
   // last one failed. Kept apart: an error must not erase the answer before it.
   update: null,
+  // Which step of downloading-and-running the installer is in force, or null.
+  installStage: null,
   updateBusy: false,
   updateError: null,
   profileIndex: 0,
@@ -212,10 +224,11 @@ function dropdown(options, value, onChange, cfg = {}) {
   return wrap;
 }
 
-function btn(cls, label, onClick, iconName, iconSize = 15) {
+function btn(cls, label, onClick, iconName, iconSize = 15, title) {
   const b = h("button", cls);
   if (iconName) b.append(icon(iconName, iconSize));
   if (label) b.append(h("span", null, label));
+  if (title) b.title = title;
   if (onClick) b.addEventListener("click", onClick);
   return b;
 }
@@ -343,26 +356,31 @@ let slowCountdown = 0;
 /// The poll takes the cheap half every second and the rest every few seconds;
 /// anything the user just did passes `force` and gets everything at once.
 async function refresh(force = true) {
-  const [audio, keysStatus, stats, settings] = await Promise.all([
+  const [audio, keysStatus, stats] = await Promise.all([
     invoke("status").catch(() => S.audio),
     invoke("keys_status").catch(() => S.keysStatus),
     invoke("app_stats").catch(() => S.stats),
-    invoke("get_settings").catch(() => S.settings),
   ]);
   S.audio = audio;
   S.keysStatus = keysStatus;
   S.stats = stats;
 
-  // Adopting the backend's settings wholesale would undo a change made in the
-  // last fraction of a second: the equaliser saves on a short debounce, and a
-  // poll landing in that window used to overwrite the new value with the old
-  // one and then save *that*. Anything still on its way out stays ours.
-  const pendingEq = eqDirty ? S.settings.eq : null;
-  S.settings = settings;
-  if (pendingEq) S.settings.eq = pendingEq;
-
   if (force || slowCountdown-- <= 0) {
     slowCountdown = 5;
+    // Settings belong here rather than on the fast tick: nothing changes them
+    // but this app, every call that changes one hands back the new settings,
+    // and re-reading the whole file — every remembered device, every per-device
+    // gain — once a second only ever confirmed what we already knew.
+    const settings = await invoke("get_settings").catch(() => S.settings);
+    // Adopting the backend's settings wholesale would undo a change made in
+    // the last fraction of a second: the equaliser saves on a short debounce,
+    // and a poll landing in that window used to overwrite the new value with
+    // the old one and then save *that*. Anything still on its way out stays
+    // ours.
+    const pendingEq = eqDirty ? S.settings.eq : null;
+    S.settings = settings;
+    if (pendingEq) S.settings.eq = pendingEq;
+
     const [devices, keys, log] = await Promise.all([
       invoke("list_devices").catch(() => S.devices),
       invoke("keys_config").catch(() => S.keys),
@@ -381,9 +399,11 @@ async function refresh(force = true) {
   if (S.view === "rooms") await refreshRooms(true);
   // The buffer is only written to disk when routing starts, so until then the
   // saved value is the old one and adopting it would undo what was just set.
-  if (settings.latency_ms && !latencyTouched) S.latency = settings.latency_ms;
-  if (settings.theme && document.documentElement.dataset.theme !== settings.theme) {
-    applyTheme(settings.theme);
+  // `S.settings`, not the local: settings are only re-read on the slow tick
+  // now, so on the other four ticks there is no local to read.
+  if (S.settings.latency_ms && !latencyTouched) S.latency = S.settings.latency_ms;
+  if (S.settings.theme && document.documentElement.dataset.theme !== S.settings.theme) {
+    applyTheme(S.settings.theme);
   }
 
   // Adopt whatever the engine is actually feeding.
@@ -435,8 +455,21 @@ function stateSignature() {
     S.appSessions, roomsSignature(), S.vin, S.cableStage,
     [...S.roomHints], S.roomKeyShown, S.roomSetup, roomTab,
     S.onboard, S.setup, S.setupBusy, S.removePick, S.removeConfirm, S.removeResults,
-    S.update, S.updateBusy, S.updateError,
+    S.update, S.updateBusy, S.updateError, S.installStage,
+    cursorSignature(), S.cursorBusy, S.cursorPreview, S.cursorError,
   ]);
+}
+
+/// The cursor library, reduced to the handful of facts a redraw depends on.
+///
+/// The whole library is twenty-five packs of seventeen roles, and putting it
+/// in the signature made that string 112KB instead of 20KB — stringified twice
+/// a second to answer a question none of those paths can change the answer to.
+/// Only activating a pack moves any of this, and that re-reads and re-renders
+/// on its own.
+function cursorSignature() {
+  const c = S.cursors;
+  return c ? [c.active, c.schemes.length, c.snapshots] : null;
 }
 
 let lastSignature = null;
@@ -506,9 +539,6 @@ const THEMES = [
   { id: "graphite", name: "Graphite",
     note: "Monochrome instrument. Square corners, motion that takes no time, and a drafting grid behind it.",
     swatch: ["#0a0a0a", "#191919", "#6b6b6b", "#d4d4d4", "#6fce93"] },
-  { id: "nord", name: "Nord",
-    note: "Polar night with an aurora drifting behind the glass.",
-    swatch: ["#0f141d", "#1e2839", "#3d87b8", "#8ad3e8", "#8ecb78"] },
   { id: "daylight", name: "Daylight",
     note: "Warm paper by a window. Real shadows, and surfaces that lift under the pointer.",
     swatch: ["#f1efeb", "#ffffff", "#4f46e5", "#9333ea", "#0f9960"] },
@@ -521,6 +551,10 @@ function applyTheme(name) {
   const theme = THEMES.some((t) => t.id === name) ? name : "midnight";
   document.documentElement.dataset.theme = theme;
   S.settings.theme = theme;
+  // A settings file naming a theme this build no longer has — Nord, say —
+  // would otherwise be coerced back to the default on every poll for the rest
+  // of the app's life. Record the fallback once and be done with it.
+  if (theme !== name) invoke("set_theme", { theme }).catch(() => {});
 }
 
 async function chooseTheme(name) {
@@ -574,9 +608,11 @@ function themePanel() {
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: "home" },
   { id: "audio", label: "Audio", icon: "speaker" },
+  { id: "equalizer", label: "Equaliser", icon: "sliders" },
   { id: "apps", label: "Apps", icon: "apps" },
   { id: "rooms", label: "Network Rooms", icon: "monitor" },
   { id: "keyboard", label: "Keyboard", icon: "keyboard" },
+  { id: "cursors", label: "Cursors", icon: "pointer" },
   { sep: true },
   { id: "profiles", label: "Profiles", icon: "profiles" },
   { id: "activity", label: "Activity Log", icon: "log" },
@@ -701,24 +737,28 @@ const U = {
   topNav: [["Del", "Delete", 1], ["End", "End", 1], ["PgDn", "PageDown", 1]],
 
   home: [
-    ["Caps Lock", "CapsLock", 1.75], ["A", "A", 1], ["S", "S", 1],
+    ["Caps", "CapsLock", 1.75], ["A", "A", 1], ["S", "S", 1],
     ["D", "D", 1], ["F", "F", 1], ["G", "G", 1], ["H", "H", 1], ["J", "J", 1],
     ["K", "K", 1], ["L", "L", 1], [";", "Semicolon", 1, ":"],
     ["'", "Quote", 1, '"'], ["Enter", "Enter", 2.25],
   ],
 
+  // Modifiers print what a real keycap prints. Which hand's Ctrl this is is
+  // said by where it sits, and exactly by the tooltip, which carries the key
+  // name every cap is mapped by. Spelling "Right Ctrl" across a 1.25u cap
+  // only ever produced "Ri...".
   bottom: [
-    ["Left Shift", "LeftShift", 2.25], ["Z", "Z", 1], ["X", "X", 1],
+    ["Shift", "LeftShift", 2.25], ["Z", "Z", 1], ["X", "X", 1],
     ["C", "C", 1], ["V", "V", 1], ["B", "B", 1], ["N", "N", 1], ["M", "M", 1],
     [",", "Comma", 1, "<"], [".", "Period", 1, ">"], ["/", "Slash", 1, "?"],
-    ["Right Shift", "RightShift", 2.75],
+    ["Shift", "RightShift", 2.75],
   ],
 
   mods: [
-    ["Left Ctrl", "LeftCtrl", 1.25], ["Left Win", "LeftWin", 1.25],
-    ["Left Alt", "LeftAlt", 1.25], ["Space", "Space", 6.25],
-    ["Right Alt", "RightAlt", 1.25], ["Fn", null, 1.25],
-    ["▤", "Menu", 1.25], ["Right Ctrl", "RightCtrl", 1.25],
+    ["Ctrl", "LeftCtrl", 1.25], ["Win", "LeftWin", 1.25],
+    ["Alt", "LeftAlt", 1.25], ["Space", "Space", 6.25],
+    ["Alt", "RightAlt", 1.25], ["Fn", null, 1.25],
+    ["▤", "Menu", 1.25], ["Ctrl", "RightCtrl", 1.25],
   ],
 
   // The numpad, read the way a grid fills: left to right, top to bottom. The
@@ -1416,7 +1456,7 @@ function viewAudio() {
   grid.append(outputsPanel());
   page.append(grid);
 
-  page.append(eqPanel());
+  page.append(eqLinkPanel());
   page.append(healthPanel());
   v.append(page);
   return v;
@@ -1915,14 +1955,60 @@ async function setTarget(name, change, debounce = false) {
 const EQ_BANDS = [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const EQ_MAX_DB = 12;
 
-const EQ_PRESETS = {
-  Flat:      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  Bass:      [7, 6, 4, 2, 0, 0, 0, 0, 0, 0],
-  Vocal:     [-3, -2, 0, 2, 4, 4, 3, 1, 0, 0],
-  Treble:    [0, 0, 0, 0, 0, 1, 3, 5, 6, 6],
-  "V-shape": [6, 5, 2, 0, -2, -2, 0, 3, 5, 6],
-  Podcast:   [-6, -4, 0, 3, 4, 3, 2, 0, -1, -2],
+// The stock library. Each entry is a *whole chain* — bands, effects and
+// preamp together — because that is what somebody means by "the sound I like".
+// A preset that recalled the ten band gains and left whatever ambience and
+// compression happened to be dialled in would hand back a sound nobody chose.
+//
+// Anything a preset does not mention is zero, so switching between two of them
+// can never leave a stray effect running from the one before.
+const EQ_LIBRARY = {
+  Flat:         { why: "The chain doing nothing at all.",
+                  gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  Music:        { why: "A gentle smile: warmth underneath, air on top.",
+                  gains: [3, 2, 0, 0, 1, 1, 2, 3, 3, 2], clarity: 3, dynamic_boost: 2 },
+  "Bass Heavy": { why: "Everything under 250 Hz, lifted and shelved.",
+                  gains: [8, 7, 5, 2, 0, 0, 0, 0, 1, 1], bass_boost: 6 },
+  Vocal:        { why: "Clears the low mids so a voice sits in front.",
+                  gains: [-3, -2, 0, 2, 4, 4, 3, 1, 0, 0], clarity: 5 },
+  Movie:        { why: "Wide and weighty, with the quiet lines brought up.",
+                  gains: [5, 4, 1, 0, 1, 1, 2, 3, 4, 3],
+                  surround: 6, dynamic_boost: 4, bass_boost: 3 },
+  Gaming:       { why: "Footsteps and positional cues, pushed forward.",
+                  gains: [4, 3, 0, -1, 0, 2, 4, 5, 5, 3], surround: 7, clarity: 4 },
+  Podcast:      { why: "Speech only: rumble gone, presence up, level even.",
+                  gains: [-6, -4, 0, 3, 4, 3, 2, 0, -1, -2], clarity: 6, dynamic_boost: 5 },
+  Night:        { why: "Quiet listening — the loud parts pulled toward the soft.",
+                  gains: [-2, -2, -1, 0, 1, 2, 2, 1, 0, -1],
+                  clarity: 3, dynamic_boost: 8, preamp_db: -2 },
+  Classical:    { why: "Barely touched, with a small hall around it.",
+                  gains: [3, 2, 1, 0, 0, 0, 1, 2, 3, 3], ambience: 3 },
+  Rock:         { why: "Drums and cymbals, with the mids stepped back.",
+                  gains: [5, 4, 2, 0, -1, 0, 2, 4, 4, 3], dynamic_boost: 3 },
 };
+
+/// Turn a library entry into a complete `EqSettings`, so nothing is inherited
+/// from whatever was set before it.
+function libraryChain(entry) {
+  const eq = {
+    enabled: true,
+    preamp_db: entry.preamp_db ?? 0,
+    gains_db: [...entry.gains],
+    auto_headroom: entry.auto_headroom ?? true,
+  };
+  for (const [key] of EQ_EFFECTS) eq[key] = entry[key] ?? 0;
+  return eq;
+}
+
+/// Whether the live chain is the same sound as `chain`, within the resolution
+/// of the controls that set it.
+function sameChain(a, b) {
+  if (!a || !b) return false;
+  const near = (x, y) => Math.abs((x ?? 0) - (y ?? 0)) < 0.01;
+  if (!near(a.preamp_db, b.preamp_db)) return false;
+  if (!EQ_BANDS.every((_, i) => near(a.gains_db?.[i], b.gains_db?.[i]))) return false;
+  return EQ_EFFECTS.every(([key]) => near(a[key], b[key]));
+}
 
 // The five voicing effects, dialled 0..10 like the sliders people already
 // know from FxSound.
@@ -1933,6 +2019,231 @@ const EQ_EFFECTS = [
   ["dynamic_boost", "Dynamic Boost", "Brings quiet passages up toward the loud."],
   ["bass_boost", "Bass Boost", "A shelf under the low end."],
 ];
+
+/* ============================================ the Equaliser page ========= */
+
+/// Name typed into the save box, kept out of `S` so a keystroke does not
+/// redraw the page underneath the cursor.
+let presetName = "";
+
+function viewEqualizer() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead(
+    "Equaliser",
+    "Ten bands, five effects and a preamp — applied once to the captured stream, so every output hears the same sound",
+  ));
+
+  const page = h("div", "audio-page");
+  page.append(eqHero());
+  page.append(eqPresetPanel());
+  page.append(eqPanel());
+  page.append(eqAdvancedPanel());
+  v.append(page);
+  return v;
+}
+
+/// The three things somebody wants to know before touching a slider: is the
+/// chain on, is it actually processing anything, and is any of it audible yet.
+function eqHero() {
+  const eq = ensureEq();
+  const strip = h("div", "eq-strip");
+
+  const flat = isChainFlat(eq);
+  strip.append(statCard(
+    eq.enabled ? "green" : "grey",
+    "Chain",
+    eq.enabled ? (flat ? "Bypassed" : "Active") : "Off",
+    eq.enabled && flat ? "nothing dialled in" : "",
+    "sliders",
+  ));
+
+  const boost = Math.max(0, ...eq.gains_db.map((g) => g || 0));
+  strip.append(statCard(
+    "blue",
+    "Headroom",
+    eq.auto_headroom ? `${boost > 0 ? "-" : ""}${boost.toFixed(0)}` : "0",
+    "dB",
+    "gauge",
+  ));
+
+  const on = EQ_EFFECTS.filter(([key]) => (eq[key] || 0) > 0).length;
+  strip.append(statCard("amber", "Effects", on, "in use", "wave"));
+
+  strip.append(statCard(
+    S.audio.running ? "green" : "grey",
+    "Audio",
+    S.audio.running ? "Routing" : "Idle",
+    S.audio.running ? "" : "start it on the Audio page",
+    "speaker",
+  ));
+  return strip;
+}
+
+/// True when the chain would leave the audio untouched — the same question
+/// `EqSettings::is_flat` answers in the engine, asked here so the page can say
+/// so before somebody wonders why the switch is on and nothing changed.
+function isChainFlat(eq) {
+  if (Math.abs(eq.preamp_db || 0) >= 0.01) return false;
+  if (eq.gains_db.some((g) => Math.abs(g || 0) >= 0.01)) return false;
+  return EQ_EFFECTS.every(([key]) => (eq[key] || 0) < 0.01);
+}
+
+function eqPresetPanel() {
+  const eq = ensureEq();
+  const body = h("div", "panel-body");
+
+  body.append(h("p", "hint",
+    "A preset carries the whole chain — the ten bands, the five effects and the preamp — "
+    + "so recalling one gives back the sound that was saved, not just its curve."));
+
+  // ---- the stock library
+  body.append(h("div", "eq-preset-head", "Library"));
+  const stock = h("div", "eq-presets");
+  for (const [name, entry] of Object.entries(EQ_LIBRARY)) {
+    const chain = libraryChain(entry);
+    const active = eq.enabled && sameChain(eq, chain);
+    stock.append(btn(`chip${active ? " active" : ""}`, name, () => {
+      applyChain(chain);
+    }, null, 0, entry.why));
+  }
+  body.append(stock);
+
+  // ---- what this machine has saved
+  const saved = S.settings.eq_presets || {};
+  const names = Object.keys(saved);
+  body.append(h("div", "eq-preset-head", "Saved on this PC"));
+  if (names.length === 0) {
+    body.append(h("p", "hint", "Nothing saved yet. Dial a sound in below, then name it here."));
+  } else {
+    const mine = h("div", "eq-presets");
+    for (const name of names) {
+      const chain = saved[name];
+      const active = eq.enabled && sameChain(eq, chain);
+      const wrap = h("div", `chip-pair${active ? " active" : ""}`);
+      wrap.append(btn("chip", name, async () => {
+        try {
+          const applied = await invoke("apply_eq_preset", { name });
+          S.settings.eq = applied;
+          S.message = null;
+        } catch (e) {
+          S.message = String(e);
+        }
+        render();
+      }));
+      wrap.append(btn("chip x", "", async () => {
+        try {
+          S.settings.eq_presets = namesToMap(
+            await invoke("delete_eq_preset", { name }), saved);
+          S.message = `Deleted "${name}"`;
+          S.messageOk = true;
+        } catch (e) {
+          S.message = String(e);
+          S.messageOk = false;
+        }
+        render();
+      }, "trash", 12, `Delete "${name}"`));
+      mine.append(wrap);
+    }
+    body.append(mine);
+  }
+
+  // ---- saving the current sound
+  const row = h("div", "row-wrap");
+  const nameF = h("div", "field grow");
+  nameF.append(h("label", null, "Save the current chain as"));
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "My headphones";
+  input.value = presetName;
+  input.maxLength = 40;
+  input.addEventListener("input", () => { presetName = input.value; });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") savePreset(); });
+  nameF.append(input);
+  row.append(nameF);
+  row.append(btn("btn primary", "Save preset", savePreset, "plus", 14));
+  body.append(row);
+
+  return panel("PRESETS", "layers", [], body);
+}
+
+/// Rebuild the preset map from the names the backend now holds.
+///
+/// The command answers with names rather than the presets themselves — they
+/// are already here — so the page keeps the bodies it has and drops whatever
+/// is no longer listed.
+function namesToMap(names, previous) {
+  const out = {};
+  for (const n of names) if (previous[n]) out[n] = previous[n];
+  return out;
+}
+
+async function savePreset() {
+  const name = presetName.trim();
+  if (!name) {
+    S.message = "Give the preset a name first";
+    S.messageOk = false;
+    return render();
+  }
+  try {
+    const names = await invoke("save_eq_preset", { name });
+    const saved = { ...(S.settings.eq_presets || {}) };
+    saved[name] = JSON.parse(JSON.stringify(ensureEq()));
+    S.settings.eq_presets = namesToMap(names, saved);
+    presetName = "";
+    S.message = `Saved "${name}"`;
+    S.messageOk = true;
+  } catch (e) {
+    S.message = String(e);
+    S.messageOk = false;
+  }
+  render();
+}
+
+/// Put a whole chain in force, live.
+function applyChain(chain) {
+  S.settings.eq = { ...chain };
+  saveEq();
+  render();
+}
+
+/// The two settings that are about how the chain behaves rather than what it
+/// sounds like, kept apart from the sliders so the page above stays about
+/// sound.
+function eqAdvancedPanel() {
+  const eq = ensureEq();
+  const body = h("div", "panel-body");
+
+  const row = h("div", "row-wrap");
+  row.style.padding = "8px 0";
+  const sw = h("button", `switch${eq.auto_headroom ? " on" : ""}`);
+  sw.addEventListener("click", () => {
+    const live = ensureEq();
+    live.auto_headroom = !live.auto_headroom;
+    saveEq();
+    render();
+  });
+  row.append(sw);
+  const lbl = h("div");
+  lbl.append(h("div", null, "Automatic headroom"));
+  lbl.append(h("div", "hint",
+    "Pulls the whole chain down by its largest band boost, so raising a band changes the "
+    + "tone rather than the volume. With it off, a boost on material that is already loud "
+    + "has nowhere to go and the limiter has to catch it, which is audible."));
+  row.append(lbl);
+  body.append(row);
+
+  body.append(h("p", "hint",
+    "Bass Boost and Clarity are deliberately left out of that trim: they are asking for "
+    + "more of something, and quietening everything else is not what the control says."));
+
+  const foot = h("div", "eq-foot");
+  foot.append(btn("btn sm", "Reset everything", () => {
+    applyChain(libraryChain(EQ_LIBRARY.Flat));
+  }, "restart", 13));
+  body.append(foot);
+
+  return panel("HOW IT BEHAVES", "gauge", [], body);
+}
 
 function eqLabel(hz) {
   return hz >= 1000 ? `${hz / 1000}k` : String(Math.round(hz));
@@ -1958,6 +2269,12 @@ function saveEq() {
 function ensureEq() {
   if (!S.settings.eq) {
     S.settings.eq = { enabled: false, preamp_db: 0, gains_db: EQ_BANDS.map(() => 0) };
+  }
+  // Absent in a settings file written before the switch existed, and absent
+  // means on: that is what the engine's own default says, and a chain that
+  // quietly stopped making room for its boosts would start clipping.
+  if (typeof S.settings.eq.auto_headroom !== "boolean") {
+    S.settings.eq.auto_headroom = true;
   }
   if (!Array.isArray(S.settings.eq.gains_db) || S.settings.eq.gains_db.length !== EQ_BANDS.length) {
     S.settings.eq.gains_db = EQ_BANDS.map(() => 0);
@@ -2036,20 +2353,6 @@ function eqPanel() {
   lbl.append(h("div", "hint", "Applied to everything captured, before it reaches any output."));
   head.append(lbl);
 
-  const presets = h("div", "eq-presets");
-  for (const [name, gains] of Object.entries(EQ_PRESETS)) {
-    const active = gains.every((g, i) => Math.abs((eq.gains_db[i] ?? 0) - g) < 0.01);
-    presets.append(
-      btn(`chip${active ? " active" : ""}`, name, () => {
-        const live = ensureEq();
-        live.gains_db = [...gains];
-        live.enabled = true;
-        saveEq();
-        render();
-      }),
-    );
-  }
-  head.append(presets);
   body.append(head);
 
   // The response curve, drawn from the running filters.
@@ -2154,6 +2457,51 @@ function eqPanel() {
   body.append(foot);
 
   return panel("EQUALISER & EFFECTS", "sliders", [], body);
+}
+
+/// What the Audio page says about the equaliser now that it lives elsewhere.
+///
+/// A summary rather than a link alone: somebody on this page wants to know
+/// whether the sound is being shaped before they go looking for why it is.
+function eqLinkPanel() {
+  const eq = ensureEq();
+  const body = h("div", "panel-body");
+
+  const row = h("div", "row-wrap");
+  const lbl = h("div");
+  const flat = isChainFlat(eq);
+  const state = !eq.enabled
+    ? "Off — everything is passed through untouched."
+    : flat
+      ? "On, but nothing is dialled in, so the chain is bypassed."
+      : eqSummary(eq);
+  lbl.append(h("div", null, "Equaliser & effects"));
+  lbl.append(h("div", "hint", state));
+  row.append(lbl);
+  row.append(h("div", "grow"));
+  row.append(btn("btn primary", "Open the Equaliser", () => {
+    S.view = "equalizer";
+    render();
+  }, "sliders", 15));
+  body.append(row);
+
+  return panel("SOUND", "sliders", [], body);
+}
+
+/// One line describing what the chain is currently doing.
+function eqSummary(eq) {
+  const bits = [];
+  const boost = Math.max(0, ...eq.gains_db.map((g) => g || 0));
+  const cut = Math.min(0, ...eq.gains_db.map((g) => g || 0));
+  if (boost > 0 || cut < 0) {
+    bits.push(`bands ${cut < 0 ? `${cut.toFixed(0)}` : "0"} to +${boost.toFixed(0)} dB`);
+  }
+  if (Math.abs(eq.preamp_db || 0) >= 0.01) {
+    bits.push(`preamp ${eq.preamp_db > 0 ? "+" : ""}${eq.preamp_db.toFixed(0)} dB`);
+  }
+  const on = EQ_EFFECTS.filter(([key]) => (eq[key] || 0) > 0).map(([, label]) => label);
+  if (on.length) bits.push(on.join(", ").toLowerCase());
+  return bits.length ? `On — ${bits.join(" · ")}.` : "On.";
 }
 
 /* --------------------------------------------------------------- health -- */
@@ -3092,17 +3440,33 @@ function updatePanel() {
     }
 
     const act = h("div", "act-row");
-    act.append(btn("btn primary", "Open the release page", openRelease, "arrowRight", 15));
+    // Installing is the thing somebody came here to do, so it leads. Only
+    // offered when there is actually a newer release with something attached
+    // to install -- a release without an installer can still be read.
+    if (u.newer && u.latest.download) {
+      act.append(btn(
+        `btn primary${S.installStage ? " busy" : ""}`,
+        S.installStage ? INSTALL_STAGES[S.installStage] : `Install ${u.latest.tag}`,
+        installUpdate,
+        "install",
+        15,
+      ));
+    }
+    act.append(btn("btn", "Open the release page", openRelease, "arrowRight", 15));
     act.append(btn("btn", "All releases", () => openLink("releases"), "cloud", 15));
     rel.append(act);
 
     if (u.latest.download) {
       rel.append(h("div", "release-asset",
-        `The release page carries ${u.latest.download.name} (${u.latest.download.size_mb.toFixed(1)} MB).`));
+        `${u.latest.download.name} (${u.latest.download.size_mb.toFixed(1)} MB).`));
     }
     rel.append(h("div", "hint",
-      "Installing is a download and a run, not something this app does to " +
-      "itself: replacing a running program is the installer's job."));
+      u.newer && u.latest.download
+        ? "Install downloads that file and runs it. This app closes once the "
+          + "installer is up, because the file being replaced is this one -- "
+          + "the installer reopens it when it is done."
+        : "Installing is a download and a run: replacing a running program is "
+          + "the installer's job."));
     body.append(rel);
   }
 
@@ -3218,7 +3582,7 @@ function capabilityPanel() {
   const body = h("div", "panel-body");
   const grid = h("div", "cap-grid");
   for (const [ico, title, text] of CAPABILITIES) {
-    const card = h("div", "cap");
+    const card = h("div", "cap-card");
     const head = h("div", "cap-head");
     const box = h("div", "cap-ico");
     box.append(icon(ico, 15));
@@ -3289,6 +3653,34 @@ async function checkUpdates(quiet = false) {
   return S.update;
 }
 
+/// What each stage of an install is called on the button while it runs.
+const INSTALL_STAGES = {
+  downloading: "Downloading…",
+  verifying: "Checking the download…",
+  starting: "Starting the installer…",
+};
+
+/// Download the newest release and run it.
+///
+/// Which release, and which file within it, is entirely the backend's
+/// business: it downloads from its own record of its own repository, so there
+/// is no path from this page to "fetch and run that". All this does is ask.
+async function installUpdate() {
+  if (S.installStage) return;
+  S.installStage = "downloading";
+  render();
+  try {
+    await invoke("install_update");
+    // The window goes shortly after this returns -- the app closes so the
+    // installer can replace it -- so there is nothing to redraw into.
+    say("The installer is starting. This app will close.", true);
+  } catch (e) {
+    S.installStage = null;
+    say(`Could not install the update: ${e}`);
+  }
+  render();
+}
+
 /// Open the release page for what the last check found. The address lives in
 /// the backend, so nothing here can point it somewhere else.
 async function openRelease() {
@@ -3307,6 +3699,411 @@ async function openLink(what) {
     // "no community invite has been published yet" is an answer, not a fault,
     // and the backend is the one place that knows which links exist.
     say(String(e));
+  }
+}
+
+/* ---------------------------------------------------------------- cursors
+ *
+ * Every pointer pack Windows has, and which one is in use.
+ *
+ * Windows can only show you one cursor at a time and only tells you what a
+ * pack looks like by making you wear it. This page draws every role of every
+ * pack without touching the system, lets you feel one by hovering it, and puts
+ * the old settings back on demand — so trying a pack is not a decision.
+ */
+
+/// Rendered cursor art, keyed by file path. A `.cur` has to go to the backend
+/// and through Windows to become something a page can draw, so the answer is
+/// kept: the same arrow is on a card, in the playground and under the pointer,
+/// and a re-render must not fetch it three more times.
+const cursorArt = new Map();
+/// Paths already asked for, so a card redrawn while its art is still in flight
+/// does not start a second request for it.
+const cursorPending = new Set();
+
+/// Ask the backend to draw one cursor file, then paint it wherever it belongs.
+///
+/// A failure is cached as null rather than retried: a file Windows cannot load
+/// will not load on the third attempt either, and the tile says so instead.
+async function loadCursorArt(path, size) {
+  const key = `${path}|${size}`;
+  if (cursorArt.has(key) || cursorPending.has(key)) return;
+  cursorPending.add(key);
+  try {
+    cursorArt.set(key, await invoke("cursor_preview", { path, size }));
+  } catch {
+    cursorArt.set(key, null);
+  } finally {
+    cursorPending.delete(key);
+    paintCursorArt(document);
+  }
+}
+
+/// Fill in the art for anything on screen that is waiting for it.
+///
+/// The same shape as `paintIcons`: elements arrive from a render carrying the
+/// path they want, and this replaces the marker once the picture exists. Doing
+/// it this way means a slow draw never holds up the page.
+function paintCursorArt(root) {
+  for (const node of root.querySelectorAll("[data-cursor]")) {
+    const path = node.dataset.cursor;
+    const size = Number(node.dataset.cursorSize || 64);
+    const key = `${path}|${size}`;
+    if (!cursorArt.has(key)) {
+      loadCursorArt(path, size);
+      continue;
+    }
+    const src = cursorArt.get(key);
+    delete node.dataset.cursor;
+    if (!src) {
+      node.classList.add("cur-blank");
+      node.title = "Windows could not draw this file";
+      continue;
+    }
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    node.append(img);
+    // The point of the playground: hovering a tile puts that cursor under the
+    // pointer, without any of it reaching the system settings.
+    if (node.dataset.wear) node.style.cursor = `url(${src}) 4 4, auto`;
+  }
+}
+
+/* ----------------------------------------------------------------- page -- */
+
+function viewCursors() {
+  const v = document.createDocumentFragment();
+  v.append(pageHead("Cursors", "Every pointer pack Windows has, and which one is wearing"));
+
+  if (!S.cursors && !S.cursorsLoading && !S.cursorsTried) {
+    refreshCursors().then(render);
+  }
+
+  const page = h("div", "cursor-page");
+
+  if (!S.cursors) {
+    const box = h("div", "panel");
+    const body = h("div", "panel-body");
+    body.append(h("div", "empty",
+      S.cursorsTried
+        ? S.cursorError || "The cursor schemes on this machine could not be read."
+        : "Reading the cursor schemes Windows has…"));
+    if (S.cursorsTried) {
+      const row = h("div", "act-row");
+      row.append(btn("btn", "Try again", () => {
+        S.cursorsTried = false;
+        render();
+      }, "refresh"));
+      body.append(row);
+    }
+    box.append(body);
+    page.append(box);
+    v.append(page);
+    return v;
+  }
+
+  page.append(cursorCurrentPanel());
+  // The playground takes the page over rather than sitting under a list of
+  // twenty-five packs: it is a thing you are doing, not a thing you are
+  // glancing at, and scrolling back up to it every time is its own annoyance.
+  page.append(S.cursorPreview ? cursorPlayground() : cursorLibraryPanel());
+  v.append(page);
+  return v;
+}
+
+/// What is on the pointer now, and the two ways back.
+function cursorCurrentPanel() {
+  const lib = S.cursors;
+  const busy = S.cursorBusy;
+  const active = lib.schemes.find((s) => s.active);
+
+  const box = h("div", "cursor-now");
+
+  const art = h("div", "cursor-now-art");
+  const arrow = active?.roles.find((r) => r.key === "Arrow");
+  if (arrow?.available) {
+    art.dataset.cursor = arrow.path;
+    art.dataset.cursorSize = "64";
+  } else {
+    art.append(icon("pointer", 26));
+  }
+  box.append(art);
+
+  const words = h("div", "cursor-now-words");
+  words.append(h("div", "cursor-now-k", "Currently wearing"));
+  // An empty name is not a missing answer: it is what Windows records when
+  // somebody has set cursors one at a time and no scheme describes the result.
+  words.append(h("div", "cursor-now-name", lib.active || "A mixture, with no name"));
+  words.append(h("div", "empty",
+    active
+      ? `${active.available} of the 17 roles are set from this pack.`
+      : lib.active
+        ? "That scheme is no longer in the list, so its files may have been removed."
+        : "Windows is using cursors that were set individually rather than as a pack."));
+  box.append(words);
+
+  box.append(h("div", "grow"));
+
+  const acts = h("div", "cursor-now-acts");
+  const reset = btn("btn", "Windows default", () => runCursorOp(
+    () => invoke("cursor_reset"),
+  ), "windows", 14);
+  reset.disabled = busy;
+  reset.title = "Go back to the Windows Aero scheme";
+  acts.append(reset);
+
+  const undo = btn("btn", "Undo last change", () => runCursorOp(
+    () => invoke("cursor_restore"),
+  ), "arrowLeft", 14);
+  // Nothing to undo is a disabled button that says why, not a button that
+  // fails when pressed.
+  undo.disabled = busy || lib.snapshots === 0;
+  undo.title = lib.snapshots
+    ? `Put back what was there before the last change (${lib.snapshots} saved)`
+    : "Nothing has been changed yet";
+  acts.append(undo);
+
+  const rescan = btn("btn", "Rescan", () => {
+    S.cursorsTried = false;
+    render();
+  }, "refresh", 14);
+  rescan.disabled = busy;
+  acts.append(rescan);
+  box.append(acts);
+
+  return box;
+}
+
+/* -------------------------------------------------------------- library -- */
+
+function cursorLibraryPanel() {
+  const lib = S.cursors;
+  const body = h("div", "panel-body");
+
+  const matching = () => {
+    const query = S.cursorSearch.trim().toLowerCase();
+    return lib.schemes.filter(
+      (s) =>
+        (S.cursorFilter === "all" || s.source === S.cursorFilter) &&
+        (!query || s.name.toLowerCase().includes(query)),
+    );
+  };
+
+  const count = h("span", "count");
+  const grid = h("div", "cursor-grid");
+  const none = h("div", "empty", "No pack here matches that.");
+
+  /// Repaint only the list.
+  ///
+  /// A full render would rebuild the search box the keystroke came from and
+  /// take the caret with it, which is the same reason the dropdown filters
+  /// this way rather than re-rendering its page.
+  const paintGrid = () => {
+    grid.innerHTML = "";
+    const shown = matching();
+    none.style.display = shown.length ? "none" : "";
+    for (const s of shown) grid.append(cursorCard(s));
+    const ready = lib.schemes.filter((s) => s.healthy).length;
+    count.textContent = `${shown.length} of ${lib.schemes.length} · ${ready} ready`;
+    paintIcons(grid);
+    paintCursorArt(grid);
+  };
+
+  const bar = h("div", "cursor-bar");
+  const search = document.createElement("input");
+  search.type = "text";
+  search.className = "cursor-search";
+  search.placeholder = "Search packs…";
+  search.value = S.cursorSearch;
+  search.addEventListener("input", () => {
+    S.cursorSearch = search.value;
+    paintGrid();
+  });
+  bar.append(search);
+
+  const chips = h("div", "chips");
+  for (const [id, label] of [["all", "All"], ["user", "Installed"], ["windows", "Windows"]]) {
+    const c = h("button", `chip${S.cursorFilter === id ? " active" : ""}`, label);
+    c.addEventListener("click", () => {
+      S.cursorFilter = id;
+      for (const other of chips.children) {
+        other.classList.toggle("active", other === c);
+      }
+      paintGrid();
+    });
+    chips.append(c);
+  }
+  bar.append(chips);
+  body.append(bar);
+  body.append(none);
+  body.append(grid);
+  paintGrid();
+
+  return panel("CURSOR PACKS", "pointer", [count], body);
+}
+
+function cursorCard(s) {
+  const card = h("div", `cursor-card${s.active ? " on" : ""}${s.healthy ? "" : " broken"}`);
+
+  const top = h("div", "cursor-card-top");
+  const art = h("div", "cursor-art");
+  const arrow = s.roles.find((r) => r.key === "Arrow");
+  if (arrow?.available) {
+    art.dataset.cursor = arrow.path;
+    art.dataset.cursorSize = "64";
+  } else {
+    art.classList.add("cur-blank");
+  }
+  top.append(art);
+
+  const words = h("div", "cursor-words");
+  const nameRow = h("div", "cursor-name-row");
+  const name = h("span", "cursor-name", s.name);
+  name.title = s.name;
+  nameRow.append(name);
+  words.append(nameRow);
+
+  const marks = h("div", "cursor-marks");
+  marks.append(h("span", "tag", s.source === "user" ? "installed" : "windows"));
+  if (s.active) marks.append(h("span", "tag live", "wearing"));
+  words.append(marks);
+
+  words.append(h("div", "cursor-health",
+    s.healthy
+      ? `${s.available} of 17 roles ready`
+      // Which files, not just how many: the name of the missing one is what
+      // tells you whether the pack half-installed or you moved a folder.
+      : `${s.missing.length} file${s.missing.length === 1 ? "" : "s"} missing — ${s.missing.slice(0, 2).join(", ")}${s.missing.length > 2 ? "…" : ""}`));
+  top.append(words);
+  card.append(top);
+
+  const acts = h("div", "cursor-card-acts");
+  const wear = btn("btn primary sm", s.active ? "Wearing" : "Wear this", () => runCursorOp(
+    () => invoke("cursor_activate", { name: s.name }),
+  ), s.active ? "check" : "pointer", 13);
+  wear.disabled = S.cursorBusy || s.active || !s.healthy;
+  if (!s.healthy) wear.title = "Some of this pack's cursor files are not on the machine";
+  acts.append(wear);
+
+  const look = btn("btn sm", "Try it", () => {
+    S.cursorPreview = s.name;
+    render();
+  }, "activity", 13);
+  look.title = "See and feel all 17 cursors without changing anything";
+  acts.append(look);
+  card.append(acts);
+
+  return card;
+}
+
+/* ----------------------------------------------------------- playground -- */
+
+/// All seventeen roles of one pack, drawn, and wearable by hovering.
+///
+/// This is the part Windows has no answer for: its own settings list shows you
+/// the files and makes you apply the scheme to find out what they look like.
+function cursorPlayground() {
+  const s = S.cursors.schemes.find((x) => x.name === S.cursorPreview);
+  const body = h("div", "panel-body");
+
+  if (!s) {
+    body.append(h("div", "empty", "That pack is no longer in the list."));
+    const row = h("div", "act-row");
+    row.append(btn("btn", "Back to the library", () => {
+      S.cursorPreview = null;
+      render();
+    }, "arrowLeft"));
+    body.append(row);
+    return panel("TRYING IT ON", "activity", [], body);
+  }
+
+  body.append(h("div", "hint",
+    "Hover a tile and the pointer becomes that cursor for as long as you are " +
+    "over it. Nothing here touches Windows — the system scheme only changes " +
+    "if you press Wear this."));
+
+  const grid = h("div", "role-grid");
+  for (const r of s.roles) {
+    const tile = h("div", `role${r.available ? "" : " off"}`);
+
+    const art = h("div", "role-art");
+    if (r.available) {
+      art.dataset.cursor = r.path;
+      art.dataset.cursorSize = "64";
+      // Read by paintCursorArt once the picture exists.
+      art.dataset.wear = "1";
+    } else {
+      art.classList.add("cur-blank");
+    }
+    tile.append(art);
+
+    tile.append(h("div", "role-name", r.name));
+    tile.append(h("div", "role-detail", r.detail));
+    tile.append(h("div", "role-file",
+      r.available
+        ? (r.file.split(".").pop() || "").toUpperCase()
+        : r.path
+          ? "missing"
+          : "left to Windows"));
+    if (r.path) tile.title = r.path;
+    grid.append(tile);
+  }
+  body.append(grid);
+
+  const acts = h("div", "act-row");
+  const wear = btn("btn primary", `Wear ${s.name}`, () => runCursorOp(
+    () => invoke("cursor_activate", { name: s.name }),
+  ), "pointer", 15);
+  wear.disabled = S.cursorBusy || s.active || !s.healthy;
+  acts.append(wear);
+  acts.append(btn("btn", "Back to the library", () => {
+    S.cursorPreview = null;
+    render();
+  }, "arrowLeft", 15));
+  body.append(acts);
+
+  return panel("TRYING IT ON", "activity", [
+    h("span", "count", `${s.name} · ${s.available} of 17`),
+  ], body);
+}
+
+/* ------------------------------------------------------------- plumbing -- */
+
+async function refreshCursors() {
+  S.cursorsLoading = true;
+  try {
+    S.cursors = await invoke("cursor_schemes");
+    S.cursorError = null;
+  } catch (e) {
+    S.cursors = null;
+    S.cursorError = String(e);
+  }
+  S.cursorsLoading = false;
+  S.cursorsTried = true;
+}
+
+/// Run one cursor change, then re-read the machine.
+///
+/// Nothing here trusts what it just did: the backend is asked again afterwards,
+/// so what the page shows is what Windows actually ended up with rather than
+/// what was requested.
+async function runCursorOp(op) {
+  if (S.cursorBusy) return;
+  S.cursorBusy = true;
+  render();
+  try {
+    const message = await op();
+    // The art of a pack that is now live has not changed, but which pack is
+    // live has, so the library is re-read rather than patched.
+    await refreshCursors();
+    say(message, true);
+  } catch (e) {
+    await refreshCursors();
+    say(String(e));
+  } finally {
+    S.cursorBusy = false;
+    render();
   }
 }
 
@@ -5211,6 +6008,11 @@ function roomsSignature() {
 const VIEWS = {
   dashboard: viewDashboard,
   audio: viewAudio,
+  equalizer: viewEqualizer,
+  // British and American spellings both reach the page, because both are
+  // typed and neither is wrong.
+  equaliser: viewEqualizer,
+  eq: viewEqualizer,
   // Kept so older links (quick actions, the dashboard's routing panel) still
   // land somewhere sensible now the three pages are one.
   outputs: viewAudio,
@@ -5230,6 +6032,7 @@ const VIEWS = {
   settings: viewSettings,
   setup: viewSetup,
   uninstall: viewUninstall,
+  cursors: viewCursors,
   about: viewAbout,
 };
 
@@ -5256,9 +6059,10 @@ function render() {
     console.error("view failed", e);
   }
   paintIcons(view);
+  paintCursorArt(view);
   fitBoards();
   renderOverlay();
-  if (S.view === "audio") drawEqCurve();
+  if (S.view === "equalizer") drawEqCurve();
 
   // chrome that reflects state
   const running = S.audio.running || S.keysStatus.running;
@@ -5326,6 +6130,14 @@ function wireChrome() {
   // has the answer on it, rather than each inventing a reply of its own.
   document.getElementById("sb-updates").addEventListener("click", () => {
     S.view = "about";
+    // A check has already found something: this button is offering to install
+    // it, so pressing it should install it rather than ask GitHub the same
+    // question again and make somebody find the button a second time.
+    if (S.update?.newer && S.update.latest?.download) {
+      render();
+      installUpdate();
+      return;
+    }
     checkUpdates();
   });
   document.getElementById("sw-startup").addEventListener("click", () =>
@@ -5457,6 +6269,12 @@ async function boot() {
     // says which minute it is on.
     await ev.listen("cable-stage", (e) => {
       S.cableStage = e.payload;
+      render();
+    });
+    // Downloading an installer is tens of seconds on a slow line, and a
+    // button that says nothing for that long reads as a button that failed.
+    await ev.listen("update-stage", (e) => {
+      S.installStage = String(e.payload || "") || null;
       render();
     });
   }

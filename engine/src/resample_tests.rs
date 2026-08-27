@@ -502,3 +502,39 @@ fn audio_queued_upstream_does_not_end_priming_early() {
     );
     assert_eq!(p.underruns(), 0);
 }
+
+#[test]
+fn an_underrun_does_not_replay_stale_audio_through_the_delay_line() {
+    // A device held back to line up with a slower one keeps the last few
+    // milliseconds of its output in a ring. Running dry stops that ring being
+    // written to and stops it being read from, so what is sitting in it is
+    // whatever played just before the gap. Resuming without clearing it plays
+    // that again — the repeat the jitter buffer refuses to make, made here
+    // instead, and after a silence that draws attention to it.
+    let controls = std::sync::Arc::new(Controls::new(1.0));
+    controls.set_delay_ms(5, 48_000); // 240 frames
+
+    let ch = 1;
+    let rb = HeapRb::<f32>::new(4_000);
+    let (mut prod, cons) = rb.split();
+    let loud = vec![1.0f32; 1_000];
+    prod.push_slice(&loud);
+    let mut p = Player::new(cons, ch, ch, 48_000, 48_000, controls, 500);
+
+    // Play past priming, then keep asking until the ring runs dry.
+    let mut out = vec![0.0f32; 600];
+    p.render(&mut out); // primes, then plays
+    p.render(&mut out); // runs out part way through
+    assert!(p.underruns() > 0, "the player should have run dry");
+
+    // Fresh, quiet audio arrives. Nothing loud is queued any more.
+    prod.push_slice(&vec![0.0f32; 2_000]);
+    let mut resumed = vec![0.0f32; 600];
+    p.render(&mut resumed);
+
+    let loudest = resumed.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(
+        loudest < 0.01,
+        "audio from before the underrun was played again at {loudest}"
+    );
+}
