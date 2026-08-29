@@ -799,6 +799,7 @@ fn build_capture(
             device.build_input_stream::<$t, _, _>(
                 config,
                 move |data: &[$t], _| {
+                    crate::realtime::pro_audio();
                     drain(&cap_rx, &mut prods);
                     refresh_eq(&mut eq, &shared, eq_rate, eq_channels);
                     scratch.clear();
@@ -820,6 +821,7 @@ fn build_capture(
             device.build_input_stream::<f32, _, _>(
                 config,
                 move |data: &[f32], _| {
+                    crate::realtime::pro_audio();
                     drain(&cap_rx, &mut prods);
                     refresh_eq(&mut eq, &shared, eq_rate, eq_channels);
                     if eq.is_bypassed() {
@@ -898,6 +900,7 @@ pub(crate) fn build_output(
             device.build_output_stream::<$t, _, _>(
                 config,
                 move |data: &mut [$t], _| {
+                    crate::realtime::pro_audio();
                     scratch.clear();
                     scratch.resize(data.len(), 0.0);
                     let mut p = player.lock().unwrap();
@@ -918,6 +921,7 @@ pub(crate) fn build_output(
         SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
             config,
             move |data: &mut [f32], _| {
+                crate::realtime::pro_audio();
                 let mut p = player.lock().unwrap();
                 p.render(data);
                 shared.underruns.store(p.underruns(), Ordering::Relaxed);

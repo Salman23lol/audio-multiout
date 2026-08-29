@@ -1000,6 +1000,11 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // The audio callbacks put themselves on the multimedia scheduler,
+            // but they are fed by ordinary threads, and a starved feeder
+            // empties a ring buffer just as surely as a late callback does.
+            multiout_engine::boost_process();
+
             let handle = app.handle().clone();
             let saved = settings::load(&handle);
             *app.state::<AppState>().settings.lock().unwrap() = saved.clone();

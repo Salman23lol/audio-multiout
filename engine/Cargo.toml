@@ -9,8 +9,14 @@ cpal.workspace = true
 ringbuf.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
-# Only the session-inspection example needs Win32 directly; the engine itself
-# goes through cpal.
+# Audio goes through cpal, but scheduling does not: registering a callback
+# thread with MMCSS is a Win32 call with no portable equivalent.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_System_Threading"]
+
+# The session-inspection example needs rather more of Win32 than the engine
+# itself does.
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.62"
 features = [

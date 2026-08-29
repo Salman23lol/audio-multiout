@@ -99,6 +99,10 @@ impl Mixer {
                 let level = Arc::clone(&level);
                 let running = Arc::clone(&running);
                 move || {
+                    // This thread feeds a room's ring buffer on the capture's
+                    // clock, so it is an audio thread in everything but name:
+                    // starve it and the far end hears the gap.
+                    multiout_engine::pro_audio();
                     mix(
                         system, system_rx, changes_rx, prod, rate, channels, level, running,
                     )
