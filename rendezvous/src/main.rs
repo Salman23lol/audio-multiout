@@ -58,6 +58,16 @@ struct Room {
     /// Bytes forwarded, for the rate limit and for the log.
     relayed_bytes: u64,
     opened: Instant,
+    /// True for a room this server minted for one pair. A pair room never
+    /// mints another — that way lies rooms begetting rooms for ever.
+    is_pair: bool,
+    /// Whether the guest here said it can migrate to a pair room. Recorded at
+    /// its hello, because keepalives do not repeat it.
+    guest_pairs: bool,
+    /// The pair room minted for the couple currently here, until the guest
+    /// leaves for it. Repeated in every introduction so a lost datagram costs
+    /// a retry, not the feature.
+    pair: Option<RoomId>,
 }
 
 impl Room {
@@ -68,6 +78,16 @@ impl Room {
             relaying: false,
             relayed_bytes: 0,
             opened: Instant::now(),
+            is_pair: false,
+            guest_pairs: false,
+            pair: None,
+        }
+    }
+
+    fn pair_room() -> Self {
+        Self {
+            is_pair: true,
+            ..Self::new()
         }
     }
 
@@ -168,6 +188,7 @@ fn handle(
             room,
             role,
             private,
+            pairing,
         } => {
             if !rooms.contains_key(&room) && rooms.len() >= cfg.max_rooms {
                 let _ = reply(
@@ -186,11 +207,20 @@ fn handle(
                 private,
                 last_seen: Instant::now(),
             });
+            if role == Role::Guest {
+                entry.guest_pairs = pairing;
+                // A fresh guest is a fresh couple. Whatever was minted for
+                // the one before is not theirs to be sent to.
+                entry.pair = None;
+            }
 
             // Always answer with what we saw. This is the job a STUN server
             // would otherwise be doing, and the packet is already here.
             let _ = reply(socket, from, &FromServer::Seen { public: from });
-            introduce(socket, entry, role);
+            pair_up(rooms, &room, cfg);
+            if let Some(entry) = rooms.get(&room) {
+                introduce(socket, entry, role);
+            }
         }
 
         ToServer::Keepalive { room, role } => {
@@ -212,7 +242,10 @@ fn handle(
                 // handing the other side an address that has stopped working.
                 peer.public = from;
             }
-            introduce(socket, entry, role);
+            pair_up(rooms, &room, cfg);
+            if let Some(entry) = rooms.get(&room) {
+                introduce(socket, entry, role);
+            }
         }
 
         ToServer::NeedRelay { room, role } => {
@@ -238,11 +271,56 @@ fn handle(
         ToServer::Bye { room, role } => {
             if let Some(entry) = rooms.get_mut(&room) {
                 *entry.slot(role) = None;
-                if entry.is_empty() {
+                if role == Role::Guest {
+                    // Gone to its pair room, or gone entirely. Either way the
+                    // next guest gets a mint of its own.
+                    entry.pair = None;
+                    entry.guest_pairs = false;
+                }
+                if entry.is_empty() && !entry.is_pair {
                     rooms.remove(&room);
                 }
             }
         }
+    }
+}
+
+/// Send a couple that has met in a lobby off to a room of their own.
+///
+/// Minted once per couple and repeated in every introduction until the guest
+/// leaves for it. Only when the guest said it can follow — an older guest is
+/// simply served in the lobby, one at a time, as every guest once was — and
+/// never inside a pair room, which is what stops rooms minting rooms.
+fn pair_up(rooms: &mut HashMap<RoomId, Room>, id: &RoomId, cfg: &Config) {
+    let Some(room) = rooms.get_mut(id) else { return };
+    if room.is_pair
+        || !room.guest_pairs
+        || room.pair.is_some()
+        || room.host.is_none()
+        || room.guest.is_none()
+    {
+        return;
+    }
+    if rooms.len() >= cfg.max_rooms {
+        return; // full is full; the lobby still works the old way
+    }
+
+    static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let minted = RoomId::mint(
+        *id,
+        nanos,
+        MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    );
+
+    rooms.insert(minted, Room::pair_room());
+    // The borrow was given up to insert; the lobby is still where it was.
+    if let Some(room) = rooms.get_mut(id) {
+        room.pair = Some(minted);
+        println!("room {} paired off into {}", id.to_hex(), minted.to_hex());
     }
 }
 
@@ -269,6 +347,7 @@ fn introduce(socket: &UdpSocket, room: &Room, asking: Role) {
                 role,
                 public: about.public,
                 private: about.private.clone(),
+                pair: room.pair,
             },
         );
     }
@@ -341,9 +420,18 @@ fn sweep(rooms: &mut HashMap<RoomId, Room>) {
                 .is_some_and(|p| p.last_seen.elapsed() > FORGET_AFTER);
             if gone {
                 *room.slot(who) = None;
+                if who == Role::Guest {
+                    room.pair = None;
+                    room.guest_pairs = false;
+                }
             }
         }
         if room.is_empty() {
+            // A pair room is created empty and arrived at moments later;
+            // sweeping it before anyone could reach it would undo the mint.
+            if room.is_pair && room.opened.elapsed() < FORGET_AFTER {
+                return true;
+            }
             println!("room {} closed", id.to_hex());
             return false;
         }

@@ -68,6 +68,10 @@ pub struct Peer {
     pub role: Role,
     pub public: SocketAddr,
     pub private: Vec<SocketAddr>,
+    /// The private room the server minted for the two of you, when it did.
+    /// `None` from an older server, or when the other side is too old to
+    /// migrate — either way the meeting simply finishes where it started.
+    pub pair: Option<RoomId>,
 }
 
 impl Peer {
@@ -164,6 +168,9 @@ impl Rendezvous {
             room,
             role,
             private: private.clone(),
+            // Only a guest is ever sent to a pair room; a host advertising the
+            // ability would mean nothing.
+            pairing: role == Role::Guest,
         };
         send(&socket, server, &hello);
 
@@ -402,6 +409,7 @@ fn read_loop(
                     room,
                     role,
                     private: private.clone(),
+                    pairing: role == Role::Guest,
                 }
             } else {
                 ToServer::Keepalive { room, role }
@@ -471,11 +479,13 @@ fn handle(shared: &Shared, message: FromServer) {
             role,
             public,
             private,
+            pair,
         } => {
             let found = Status::Found(Peer {
                 role,
                 public,
                 private,
+                pair,
             });
             let mut status = shared.status.lock().unwrap();
             // A repeated introduction is normal — it comes with every keepalive

@@ -77,6 +77,7 @@ fn messages_survive_the_round_trip() {
             "192.168.1.20:45778".parse().unwrap(),
             "10.0.0.5:45778".parse().unwrap(),
         ],
+        pairing: true,
     };
 
     let wire = encode(&hello).unwrap();
@@ -85,10 +86,12 @@ fn messages_survive_the_round_trip() {
             room,
             role,
             private,
+            pairing,
         } => {
             assert_eq!(room, id);
             assert_eq!(role, Role::Host);
             assert_eq!(private.len(), 2);
+            assert!(pairing, "the flag must survive the trip");
         }
         other => panic!("came back as {other:?}"),
     }

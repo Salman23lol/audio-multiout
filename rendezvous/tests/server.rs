@@ -95,6 +95,20 @@ impl Peer {
                 room,
                 role: self.role,
                 private: vec![self.address()],
+                pairing: false,
+            },
+        );
+    }
+
+    /// A hello from a guest new enough to be sent to a pair room.
+    fn hello_pairing(&self, server: &Server, room: RoomId) {
+        self.send(
+            server,
+            &ToServer::Hello {
+                room,
+                role: self.role,
+                private: vec![self.address()],
+                pairing: true,
             },
         );
     }
@@ -178,6 +192,14 @@ fn public(message: FromServer) -> Option<SocketAddr> {
 fn peer(message: FromServer) -> Option<(Role, SocketAddr)> {
     match message {
         FromServer::Peer { role, public, .. } => Some((role, public)),
+        _ => None,
+    }
+}
+
+/// The introduction with whatever pair room it carries, minted or not.
+fn peer_pair(message: FromServer) -> Option<Option<RoomId>> {
+    match message {
+        FromServer::Peer { pair, .. } => Some(pair),
         _ => None,
     }
 }
@@ -490,4 +512,103 @@ fn the_number_of_rooms_is_capped() {
         }
     }
     assert!(refusals > 0, "the server took every room it was offered");
+}
+
+/* ------------------------------------------------------------- pair rooms -- */
+
+#[test]
+fn a_pairing_couple_is_sent_to_a_room_of_their_own() {
+    let server = Server::start();
+    let room = a_room();
+    let host = Peer::new("host", Role::Host);
+    let guest = Peer::new("guest", Role::Guest);
+
+    host.hello(&server, room);
+    guest.hello_pairing(&server, room);
+
+    let told_guest = guest.expect("a pair room", peer_pair);
+    let told_host = host.expect("a pair room", peer_pair);
+    let minted = told_guest.expect("the guest should be sent to a pair room");
+    assert_eq!(
+        told_host,
+        Some(minted),
+        "both sides must be sent to the same room, or neither arrives anywhere"
+    );
+    assert_ne!(minted, room, "the pair room must not be the lobby itself");
+}
+
+#[test]
+fn an_old_guest_is_served_where_it_stands() {
+    // A guest from before pair rooms existed never says it can follow, so it
+    // must never be sent anywhere: the meeting finishes in the lobby, exactly
+    // as it always did.
+    let server = Server::start();
+    let room = a_room();
+    let host = Peer::new("host", Role::Host);
+    let guest = Peer::new("guest", Role::Guest);
+
+    host.hello(&server, room);
+    guest.hello(&server, room);
+
+    assert_eq!(guest.expect("an introduction", peer_pair), None);
+    assert_eq!(host.expect("an introduction", peer_pair), None);
+}
+
+#[test]
+fn the_lobby_frees_up_and_the_next_guest_gets_a_room_of_its_own() {
+    let server = Server::start();
+    let room = a_room();
+    let host = Peer::new("host", Role::Host);
+
+    let first = Peer::new("first", Role::Guest);
+    host.hello(&server, room);
+    first.hello_pairing(&server, room);
+    let first_pair = first
+        .expect("a pair room", peer_pair)
+        .expect("the first guest should be sent off");
+
+    // The guest moves: hello in its pair room, goodbye to the lobby.
+    first.hello_pairing(&server, first_pair);
+    first.send(
+        &server,
+        &ToServer::Bye {
+            room,
+            role: Role::Guest,
+        },
+    );
+
+    let second = Peer::new("second", Role::Guest);
+    second.hello_pairing(&server, room);
+    let second_pair = second
+        .expect("a pair room of its own", peer_pair)
+        .expect("the second guest should be sent off too");
+    assert_ne!(
+        second_pair, first_pair,
+        "two couples in one room is the problem, not the feature"
+    );
+}
+
+#[test]
+fn a_pair_room_never_mints_another() {
+    // Both sides arrive in the minted room saying they could migrate again.
+    // If the server obliged, rooms would beget rooms for ever and nobody
+    // would ever finish meeting.
+    let server = Server::start();
+    let room = a_room();
+    let host = Peer::new("host", Role::Host);
+    let guest = Peer::new("guest", Role::Guest);
+
+    host.hello(&server, room);
+    guest.hello_pairing(&server, room);
+    let minted = guest
+        .expect("a pair room", peer_pair)
+        .expect("a mint in the lobby");
+
+    host.hello(&server, minted);
+    guest.hello_pairing(&server, minted);
+    assert_eq!(
+        guest.expect("an introduction in the pair room", peer_pair),
+        None,
+        "a pair room minted a further pair room"
+    );
 }

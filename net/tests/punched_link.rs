@@ -147,6 +147,7 @@ impl Server {
             room: RoomId::of(&a_key()),
             role: Role::Host,
             private: vec![],
+            pairing: false,
         })
         .unwrap();
 

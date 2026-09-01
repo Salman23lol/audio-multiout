@@ -157,10 +157,14 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
             continue;
         };
         match message {
+            // This little server plays the part of one from before pair rooms
+            // existed: whatever a peer says it can do, it is introduced the
+            // old way, in the room it arrived in.
             ToServer::Hello {
                 room,
                 role,
                 private,
+                pairing: _,
             } => {
                 let seats = rooms.entry(room.0).or_default();
                 *seats.of(role) = Some(Seat {
@@ -205,6 +209,7 @@ fn introduce(socket: &UdpSocket, seats: &Seats) {
                     role: Role::Guest,
                     public: guest.address,
                     private: guest.private.clone(),
+                    pair: None,
                 },
             );
             say(
@@ -214,6 +219,7 @@ fn introduce(socket: &UdpSocket, seats: &Seats) {
                     role: Role::Host,
                     public: host.address,
                     private: host.private.clone(),
+                    pair: None,
                 },
             );
         }

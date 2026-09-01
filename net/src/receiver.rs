@@ -696,6 +696,13 @@ fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
 
 /* --------------------------------------------------------------- remote -- */
 
+/// How long to wait in a minted pair room for the host to arrive there.
+///
+/// It learned the address in the same introduction we did and has no lid to
+/// open; if it has not turned up in this long, it is a host from before pair
+/// rooms existed and the lobby is where the meeting finishes.
+const PAIR_ARRIVAL: Duration = Duration::from_secs(8);
+
 /// How long one punching burst is given before settling for the relay.
 ///
 /// Short on purpose: the probes only work while both sides are sending them,
@@ -762,7 +769,7 @@ fn connect_remote(
             RoomId::of(key),
             Role::Guest,
             PunchToken::of(key),
-            private,
+            private.clone(),
             sink,
         )
         .map_err(|e| unreachable(e.into()))?,
@@ -779,6 +786,67 @@ fn connect_remote(
         // say — is retryable here even though the server thinks otherwise:
         // the keepalive re-introduces us, and the host does the same.
         Err(why) => return Err(unreachable(anyhow::anyhow!(why))),
+    };
+
+    // The server may have minted the two of us a room of our own, so the one
+    // we met in is free for the next guest — that is what lets one host carry
+    // several of us. Same socket, so every mapping already opened stays
+    // open; only the registration moves. A host too old to follow will
+    // never arrive there, so a quiet pair room falls back to the lobby and
+    // the meeting finishes the old way.
+    let (rendezvous, inbox, peer) = if let Some(pair) = peer.pair {
+        drop(inbox);
+        if let Ok(mut lobby) = Arc::try_unwrap(rendezvous) {
+            lobby.stop(); // says goodbye, which is what frees the lobby slot
+        }
+        let (sink, pair_inbox) = wire::inbox();
+        let paired = Arc::new(
+            nat::Rendezvous::start(
+                Arc::clone(&socket),
+                server,
+                pair,
+                Role::Guest,
+                PunchToken::of(key),
+                private.clone(),
+                sink,
+            )
+            .map_err(|e| unreachable(e.into()))?,
+        );
+        let wait = PAIR_ARRIVAL.min(deadline.saturating_duration_since(Instant::now()));
+        match paired.wait_for_peer(wait) {
+            Ok(Some(peer)) => (paired, pair_inbox, peer),
+            _ => {
+                // Back to the lobby, as an old-fashioned guest.
+                drop(pair_inbox);
+                if let Ok(mut r) = Arc::try_unwrap(paired) {
+                    r.stop();
+                }
+                let (sink, lobby_inbox) = wire::inbox();
+                let lobby = Arc::new(
+                    nat::Rendezvous::start(
+                        Arc::clone(&socket),
+                        server,
+                        RoomId::of(key),
+                        Role::Guest,
+                        PunchToken::of(key),
+                        private.clone(),
+                        sink,
+                    )
+                    .map_err(|e| unreachable(e.into()))?,
+                );
+                let left = deadline.saturating_duration_since(Instant::now());
+                match lobby.wait_for_peer(left) {
+                    Ok(Some(peer)) => (lobby, lobby_inbox, peer),
+                    _ => {
+                        return Err(unreachable(anyhow::anyhow!(
+                            "the host never met us in the room the server chose"
+                        )));
+                    }
+                }
+            }
+        }
+    } else {
+        (rendezvous, inbox, peer)
     };
 
     // Try for a direct path, but do not insist on one: `punch` asks the

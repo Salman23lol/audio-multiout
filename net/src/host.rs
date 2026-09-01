@@ -410,6 +410,7 @@ impl Room {
         *self.remote.state.lock().unwrap() = "registering".into();
         *self.remote.peer.lock().unwrap() = None;
         *self.remote.evicted.lock().unwrap() = None;
+        *self.remote.server.lock().unwrap() = Some(server);
 
         let thread = std::thread::Builder::new()
             .name("room-remote".into())
@@ -448,6 +449,11 @@ impl Room {
 
         if let Some(thread) = thread {
             let _ = thread.join();
+        }
+        // Every guest being served in a pair room watches the same stop flag;
+        // each thread's registration says its own goodbye as it drops.
+        for (_, guest) in self.remote.guests.lock().unwrap().drain(..) {
+            let _ = guest.join();
         }
         if let Some(registration) = registration {
             // Say goodbye rather than simply going quiet, so the server can
@@ -1002,6 +1008,14 @@ struct Remote {
     /// it first and hold it while they decide.
     rendezvous: Mutex<Option<Arc<Rendezvous>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Where the lobby registered, kept for the pair threads: each guest sent
+    /// to a room of its own is met there over a socket of its own, and that
+    /// socket has to know which server to say hello to.
+    server: Mutex<Option<SocketAddr>>,
+    /// One thread per guest being served in a pair room, with the room it is
+    /// serving, so the lobby can tell a guest it has already sent off from
+    /// one still waiting to be.
+    guests: Mutex<Vec<(RoomId, JoinHandle<()>)>>,
     state: Mutex<String>,
     peer: Mutex<Option<String>>,
     /// Asks the thread to finish at its next slice.
@@ -1019,11 +1033,34 @@ impl Remote {
         Self {
             rendezvous: Mutex::new(None),
             thread: Mutex::new(None),
+            server: Mutex::new(None),
+            guests: Mutex::new(Vec::new()),
             state: Mutex::new("off".into()),
             peer: Mutex::new(None),
             stop: AtomicBool::new(false),
             evicted: Mutex::new(None),
         }
+    }
+
+    /// True while a guest sent to this pair room is still being served.
+    ///
+    /// Pruning here keeps the list honest without a caretaker: a finished
+    /// thread's room is a room the lobby may serve again, and the lobby asks
+    /// this on every introduction it sees.
+    fn pair_busy(&self, pair: RoomId) -> bool {
+        let mut guests = self.guests.lock().unwrap();
+        guests.retain(|(_, handle)| !handle.is_finished());
+        guests.iter().any(|(p, _)| *p == pair)
+    }
+
+    /// True while any guest is being served in a pair room. The lobby keeps
+    /// its commentary to itself then: its own status is for ever "waiting",
+    /// which is true, and would trample the "connected" a guest's thread has
+    /// just reported to whoever is watching the page.
+    fn pairs_active(&self) -> bool {
+        let mut guests = self.guests.lock().unwrap();
+        guests.retain(|(_, handle)| !handle.is_finished());
+        !guests.is_empty()
     }
 
     /// Whether the rendezvous thread should still be going. Either the room
@@ -1080,6 +1117,12 @@ impl Remote {
 /// One receiver at a time, because a punched mapping has exactly one peer at
 /// the far end of it. A second remote listener would need a second socket, and
 /// a second socket is precisely what NAT traversal cannot give us.
+/// How long a pair thread waits for its guest to arrive in the minted room.
+///
+/// The guest was told the room in the same introduction we were, and has one
+/// hop to make; twenty seconds is a laptop lid opening slowly, not a network.
+const PAIR_ARRIVAL: Duration = Duration::from_secs(20);
+
 fn drive_remote(
     shared: Arc<Shared>,
     remote: Arc<Remote>,
@@ -1087,7 +1130,9 @@ fn drive_remote(
     inbox: wire::Inbox,
 ) {
     while remote.open(&shared) {
-        remote.follow(&rendezvous);
+        if !remote.pairs_active() {
+            remote.follow(&rendezvous);
+        }
 
         let peer = match rendezvous.wait_for_peer(REMOTE_SLICE) {
             Ok(Some(peer)) => peer,
@@ -1102,26 +1147,114 @@ fn drive_remote(
             }
         };
 
+        if let Some(pair) = peer.pair {
+            // The server has sent this guest to a room of its own. Meet it
+            // there over a socket of its own, and stay here: this socket's
+            // whole job is now the *next* guest, which is what makes the room
+            // hold more than one. Introductions repeat with every keepalive
+            // until the guest moves, so one spawn per pair is the difference
+            // between a room and a fork bomb.
+            if !remote.pair_busy(pair) {
+                let server = remote.server.lock().unwrap().unwrap_or(
+                    // Impossible in practice — open_remote set it before this
+                    // thread existed — but a wrong address beats a panic on a
+                    // thread nothing restarts.
+                    (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                );
+                let spawned = std::thread::Builder::new()
+                    .name("room-remote-pair".into())
+                    .spawn({
+                        let shared = Arc::clone(&shared);
+                        let remote = Arc::clone(&remote);
+                        move || serve_pair(&shared, &remote, server, pair)
+                    });
+                if let Ok(handle) = spawned {
+                    remote.guests.lock().unwrap().push((pair, handle));
+                }
+            }
+            // Found is sticky until the guest leaves the lobby, so pace the
+            // loop rather than spin on it.
+            std::thread::sleep(REMOTE_SLICE);
+            continue;
+        }
+
+        // No pair room: an older server, or an older guest. Serve it on this
+        // socket exactly as every guest was served when there could only be
+        // one.
         remote.say("punching");
         // `None` means no direct path opened and the server has been asked to
         // carry the packets instead. That is a slower path, not a dead one, so
         // the conversation goes on either way.
         rendezvous.punch(&peer, PUNCH_PATIENCE);
+        converse(&shared, &remote, &rendezvous, &inbox);
+    }
+}
 
-        // Everything below is one receiver. A handshake arriving part way
-        // through means that receiver restarted with new keys, so it begins
-        // again from here rather than from the server: the path punched for it
-        // is still perfectly good.
-        while remote.open(&shared) {
-            let Some(session) = answer_handshake(&shared, &remote, &rendezvous, &inbox) else {
-                break;
-            };
-            let link = Arc::new(wire::Link::new(Arc::clone(&rendezvous), session));
-            if !serve_remote(&shared, &remote, &link, &inbox) {
-                break;
-            }
+/// Serve whoever is on the other end of `rendezvous`, handshake after
+/// handshake, until they leave or the room closes.
+///
+/// A handshake arriving part way through means that receiver restarted with
+/// new keys, so it begins again from here rather than from the server: the
+/// path punched for it is still perfectly good.
+fn converse(
+    shared: &Arc<Shared>,
+    remote: &Remote,
+    rendezvous: &Arc<Rendezvous>,
+    inbox: &wire::Inbox,
+) {
+    while remote.open(shared) {
+        let Some(session) = answer_handshake(shared, remote, rendezvous, inbox) else {
+            break;
+        };
+        let link = Arc::new(wire::Link::new(Arc::clone(rendezvous), session));
+        if !serve_remote(shared, remote, &link, inbox) {
+            break;
         }
     }
+}
+
+/// One guest's whole stay, in the room the server minted for it.
+///
+/// A socket of its own, because the mapping a router opens belongs to the
+/// socket that opened it — the reason the lobby socket cannot simply be
+/// shared. Everything after the meeting is exactly the single-guest path:
+/// punch, handshake, serve, and the registration's own goodbye at the end,
+/// which is what lets the server forget the pair room promptly.
+fn serve_pair(shared: &Arc<Shared>, remote: &Arc<Remote>, server: SocketAddr, pair: RoomId) {
+    let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)) else {
+        return;
+    };
+    let private = nat::private_addresses(&socket, server);
+    let socket = Arc::new(socket);
+    let (sink, inbox) = wire::inbox();
+    let Ok(rendezvous) = Rendezvous::start(
+        Arc::clone(&socket),
+        server,
+        pair,
+        Role::Host,
+        PunchToken::of(&shared.cfg.key),
+        private,
+        sink,
+    ) else {
+        return;
+    };
+    let rendezvous = Arc::new(rendezvous);
+
+    let deadline = Instant::now() + PAIR_ARRIVAL;
+    let peer = loop {
+        if !remote.open(shared) || Instant::now() >= deadline {
+            return; // the guest never made the one hop it was asked to
+        }
+        match rendezvous.wait_for_peer(REMOTE_SLICE) {
+            Ok(Some(peer)) => break peer,
+            Ok(None) => continue,
+            Err(_) => std::thread::sleep(REMOTE_SLICE),
+        }
+    };
+
+    remote.say("punching");
+    rendezvous.punch(&peer, PUNCH_PATIENCE);
+    converse(shared, remote, &rendezvous, &inbox);
 }
 
 /// Answer handshakes until one completes, or until it is time to ask the server
