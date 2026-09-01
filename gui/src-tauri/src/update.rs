@@ -100,6 +100,10 @@ pub struct Asset {
     /// for checking, because half an installer is worse than none and the
     /// difference between the two is not visible in megabytes.
     pub size: u64,
+    /// The asset's SHA-256 as GitHub reports it, lowercase hex without the
+    /// "sha256:" prefix. What makes the downloaded bytes provably the
+    /// published bytes, whatever the connection did on the way.
+    pub sha256: Option<String>,
 }
 
 /// The outcome of one check, which is what the page draws from.
@@ -171,6 +175,11 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
         "--fail",
         "--silent",
         "--show-error",
+        // Validate the certificate, but do not fail because the CA's
+        // *revocation* server cannot be reached: schannel treats that as
+        // fatal, no browser does, and on a flaky network it turns every
+        // check into CRYPT_E_REVOCATION_OFFLINE.
+        "--ssl-revoke-best-effort",
         "--max-time",
         TIMEOUT_SECS,
         "-H",
@@ -226,11 +235,17 @@ fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
         lower.ends_with(".msi") || lower.ends_with(".exe")
     })?;
     let size = pick.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+    let sha256 = pick
+        .get("digest")
+        .and_then(|d| d.as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase);
     Some(Asset {
         name: pick.get("name")?.as_str()?.to_string(),
         url: pick.get("browser_download_url")?.as_str()?.to_string(),
         size_mb: size as f32 / (1024.0 * 1024.0),
         size,
+        sha256,
     })
 }
 
@@ -466,6 +481,18 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
             asset.size
         ));
     }
+    if let Some(want) = &asset.sha256 {
+        // GitHub's API states each asset's SHA-256, and this download is
+        // about to be *run*. Matching the hash proves the bytes on disk are
+        // the bytes that were published — a stronger claim than anything the
+        // transport can make, and one that stays true however the connection
+        // was reached.
+        let have = sha256_of(&file)?;
+        if !have.eq_ignore_ascii_case(want) {
+            let _ = std::fs::remove_file(&file);
+            return Err("the download does not match the published checksum".into());
+        }
+    }
 
     app.state::<crate::appinfo::AppInfo>().record(
         "app",
@@ -495,6 +522,11 @@ fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
         "--fail",
         "--silent",
         "--show-error",
+        // As in `fetch`: an unreachable revocation server must not fail the
+        // download. What it can no longer vouch for, the SHA-256 check below
+        // proves outright -- the hash comes from GitHub's API answer, so the
+        // bytes on disk are the published bytes or they are refused.
+        "--ssl-revoke-best-effort",
         "--max-time",
         "600",
         "-A",
@@ -521,6 +553,36 @@ fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
     } else {
         format!("the download failed: {err}")
     })
+}
+
+/// A file's SHA-256, lowercase hex, from the `certutil` Windows ships —
+/// chosen the way `curl` and `tar` were: one hash of one file does not earn
+/// a crypto crate in the dependency tree.
+fn sha256_of(path: &std::path::Path) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("certutil");
+    cmd.arg("-hashfile").arg(path).arg("SHA256");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not run certutil to check the download: {e}"))?;
+    if !out.status.success() {
+        return Err("could not compute the download's checksum".into());
+    }
+    // Line one names the file, line two is the hash. Older certutils put
+    // spaces between the byte pairs, so whitespace is stripped rather than
+    // trusted to be absent.
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .map(|l| l.split_whitespace().collect::<String>().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "certutil gave back something that is not a checksum".into())
 }
 
 /// Start the installer and return without waiting for it.
@@ -613,7 +675,7 @@ fn open(_target: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOTES_MAX, is_our_download, newer_than, to_release};
+    use super::{NOTES_MAX, is_our_download, newer_than, sha256_of, to_release};
 
 
     #[test]
@@ -666,7 +728,8 @@ mod tests {
                 { "name": "checksums.txt", "browser_download_url": "https://x/checksums.txt", "size": 210 },
                 { "name": "AudioMultiOut_0.2.0_x64_en-US.msi",
                   "browser_download_url": "https://x/AudioMultiOut_0.2.0_x64_en-US.msi",
-                  "size": 7_340_032 }
+                  "size": 7_340_032,
+                  "digest": "sha256:B923F091B65FAF9D3DA9DE652EF5D78C1AC71F0D3441D4FD00A55AEE16998344" }
             ]
         })
     }
@@ -756,6 +819,42 @@ mod tests {
         ] {
             assert!(!is_our_download(url), "accepted {url}");
         }
+    }
+
+    #[test]
+    fn the_published_digest_travels_with_the_asset_in_lowercase() {
+        // GitHub reports it uppercase or lower as it pleases; comparisons
+        // are made in one case so the report's mood cannot fail a download.
+        let asset = to_release(&sample()).unwrap().download.expect("an installer");
+        assert_eq!(
+            asset.sha256.as_deref(),
+            Some("b923f091b65faf9d3da9de652ef5d78c1ac71f0d3441d4fd00a55aee16998344")
+        );
+    }
+
+    #[test]
+    fn a_release_without_a_digest_still_offers_its_download() {
+        let mut v = sample();
+        v["assets"][1].as_object_mut().unwrap().remove("digest");
+        let asset = to_release(&v).unwrap().download.expect("an installer");
+        assert_eq!(asset.sha256, None);
+    }
+
+    #[test]
+    fn certutil_hashes_a_file_to_the_answer_everyone_agrees_on() {
+        // The one hash every SHA-256 implementation is tested against. If
+        // this passes, the certutil plumbing -- spawning, parsing, case --
+        // is right end to end, on the machine the app actually runs on.
+        let dir = std::env::temp_dir().join("multiout-sha-test");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let f = dir.join("abc.bin");
+        std::fs::write(&f, b"abc").expect("write");
+        let got = sha256_of(&f).expect("certutil should be on any Windows");
+        assert_eq!(
+            got,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
