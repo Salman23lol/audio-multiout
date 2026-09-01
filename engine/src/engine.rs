@@ -81,6 +81,12 @@ pub(crate) struct TargetShared {
     /// identically to their bit patterns, so `fetch_max` on u32 is correct.
     pub(crate) peak: AtomicU32,
     pub(crate) underruns: AtomicU64,
+    /// A voicing waiting to be picked up by this device's own callback —
+    /// per-device EQ, on top of the master chain every output shares.
+    /// `try_lock` on the audio side, exactly as the capture callback treats
+    /// the master curve: a missed block means the change lands a few
+    /// milliseconds later, never that the callback waits.
+    pub(crate) pending_eq: Mutex<Option<EqSettings>>,
 }
 
 impl TargetShared {
@@ -89,6 +95,7 @@ impl TargetShared {
             name,
             peak: AtomicU32::new(0),
             underruns: AtomicU64::new(0),
+            pending_eq: Mutex::new(None),
         }
     }
 
@@ -433,6 +440,23 @@ impl Engine {
     /// capture callback on its next block.
     pub fn set_eq(&self, eq: EqSettings) {
         *self.shared.pending_eq.lock().unwrap() = Some(eq);
+    }
+
+    /// Give one output a voicing of its own, on top of the chain everything
+    /// shares. A flat or disabled curve is how a device goes back to hearing
+    /// only the master chain — the processor it builds bypasses itself.
+    ///
+    /// No worker round-trip: the settings go into the target's shared slot
+    /// and its own callback collects them on the next block, exactly as the
+    /// master curve reaches the capture.
+    pub fn set_target_eq(&self, name: &str, eq: EqSettings) -> Result<()> {
+        let targets = self.shared.targets.lock().unwrap();
+        let t = targets
+            .iter()
+            .find(|t| t.info.name == name)
+            .ok_or_else(|| anyhow!("\"{name}\" is not one of the outputs"))?;
+        *t.shared.pending_eq.lock().unwrap() = Some(eq);
+        Ok(())
     }
 
     /// Read the counters. Peak levels are reset by this call, so each snapshot
@@ -888,24 +912,38 @@ pub(crate) fn build_output(
 ) -> Result<Stream> {
     let mut config = supported.config();
     config.buffer_size = BufferSize::Default;
+    let out_rate = config.sample_rate;
+    let out_ch = config.channels as usize;
     let err = |e| eprintln!("output stream error: {e}");
 
     // The player is only ever touched from this device's audio callback; the
     // Mutex is there to satisfy Send and is never contended.
     let player = Mutex::new(player);
 
+    // This device's own voicing, after the rendered audio and before the
+    // meter, so what the meter shows is what the speaker gets. None until a
+    // curve arrives; a flat one that arrives bypasses itself per block.
+    // Built at the device's rate and width, because that is what the samples
+    // are by the time they get here.
     macro_rules! output {
         ($t:ty) => {{
             let mut scratch: Vec<f32> = Vec::new();
+            let mut voicing: Option<Equalizer> = None;
             device.build_output_stream::<$t, _, _>(
                 config,
                 move |data: &mut [$t], _| {
                     crate::realtime::pro_audio();
                     scratch.clear();
                     scratch.resize(data.len(), 0.0);
-                    let mut p = player.lock().unwrap();
-                    p.render(&mut scratch);
-                    shared.underruns.store(p.underruns(), Ordering::Relaxed);
+                    {
+                        let mut p = player.lock().unwrap();
+                        p.render(&mut scratch);
+                        shared.underruns.store(p.underruns(), Ordering::Relaxed);
+                    }
+                    refresh_voicing(&mut voicing, &shared, out_rate, out_ch);
+                    if let Some(v) = voicing.as_mut() {
+                        v.process(&mut scratch);
+                    }
                     note_peak(&scratch, &shared.peak);
                     for (o, s) in data.iter_mut().zip(&scratch) {
                         *o = s.to_sample::<$t>();
@@ -918,18 +956,27 @@ pub(crate) fn build_output(
     }
 
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
-            config,
-            move |data: &mut [f32], _| {
-                crate::realtime::pro_audio();
-                let mut p = player.lock().unwrap();
-                p.render(data);
-                shared.underruns.store(p.underruns(), Ordering::Relaxed);
-                note_peak(data, &shared.peak);
-            },
-            err,
-            None,
-        )?,
+        SampleFormat::F32 => {
+            let mut voicing: Option<Equalizer> = None;
+            device.build_output_stream::<f32, _, _>(
+                config,
+                move |data: &mut [f32], _| {
+                    crate::realtime::pro_audio();
+                    {
+                        let mut p = player.lock().unwrap();
+                        p.render(data);
+                        shared.underruns.store(p.underruns(), Ordering::Relaxed);
+                    }
+                    refresh_voicing(&mut voicing, &shared, out_rate, out_ch);
+                    if let Some(v) = voicing.as_mut() {
+                        v.process(data);
+                    }
+                    note_peak(data, &shared.peak);
+                },
+                err,
+                None,
+            )?
+        }
         SampleFormat::I16 => output!(i16),
         SampleFormat::I32 => output!(i32),
         SampleFormat::U16 => output!(u16),
@@ -938,6 +985,21 @@ pub(crate) fn build_output(
         other => bail!("unsupported output sample format {other:?}"),
     };
     Ok(stream)
+}
+
+/// Take a per-device curve if one is waiting. Never blocks, and never touches
+/// the slot in the steady state beyond one uncontended try_lock.
+fn refresh_voicing(
+    voicing: &mut Option<Equalizer>,
+    shared: &TargetShared,
+    rate: u32,
+    channels: usize,
+) {
+    if let Ok(mut slot) = shared.pending_eq.try_lock()
+        && let Some(settings) = slot.take()
+    {
+        *voicing = Some(Equalizer::new(&settings, rate, channels));
+    }
 }
 
 /// Record the loudest sample in a rendered block.

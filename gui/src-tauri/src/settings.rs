@@ -104,6 +104,11 @@ pub struct TargetSetting {
     pub muted: bool,
     /// Extra delay, for lining a device up against a slower one.
     pub delay_ms: u32,
+    /// This device's own voicing, on top of the chain every output shares.
+    /// `None` is the common case — the device hears the master chain alone —
+    /// and costs nothing in the file or the callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq: Option<multiout_engine::EqSettings>,
 }
 
 impl Default for TargetSetting {
@@ -112,6 +117,7 @@ impl Default for TargetSetting {
             gain: 1.0,
             muted: false,
             delay_ms: 0,
+            eq: None,
         }
     }
 }

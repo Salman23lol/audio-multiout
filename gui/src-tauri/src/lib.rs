@@ -342,6 +342,9 @@ fn apply_target_setting(state: &tauri::State<'_, AppState>, name: &str) {
             Some(setting.muted),
             Some(setting.delay_ms),
         );
+        if let Some(eq) = setting.eq {
+            let _ = engine.set_target_eq(name, eq);
+        }
     }
 }
 
@@ -558,8 +561,24 @@ fn apply_eq_preset(
 /// Computed by the same code that filters the audio, so the drawing cannot
 /// drift away from what is actually being heard.
 #[tauri::command]
-fn eq_response(state: tauri::State<'_, AppState>, points: usize) -> Vec<[f32; 2]> {
-    let eq = state.settings.lock().unwrap().eq.clone();
+fn eq_response(
+    state: tauri::State<'_, AppState>,
+    points: usize,
+    device: Option<String>,
+) -> Vec<[f32; 2]> {
+    let eq = {
+        let s = state.settings.lock().unwrap();
+        match &device {
+            // A device with no curve of its own draws flat, which is the
+            // truth: it adds nothing to the master chain.
+            Some(name) => s
+                .target_settings
+                .get(name)
+                .and_then(|t| t.eq.clone())
+                .unwrap_or_default(),
+            None => s.eq.clone(),
+        }
+    };
     let rate = {
         let slot = state.engine.lock().unwrap();
         slot.as_ref().map(|e| e.source_rate()).unwrap_or(48_000)
@@ -844,6 +863,32 @@ fn set_shortcut(
         },
     );
     Ok(s.clone())
+}
+
+/// Give one output a voicing of its own, or take it away, and remember it.
+///
+/// `None` clears: the engine is handed a default (disabled, flat) chain,
+/// which its callback builds and immediately bypasses, and the file simply
+/// stops carrying a curve for the device.
+#[tauri::command]
+fn set_target_eq(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+    eq: Option<multiout_engine::EqSettings>,
+) -> Result<(), String> {
+    {
+        let slot = state.engine.lock().unwrap();
+        if let Some(engine) = slot.as_ref() {
+            let applied = eq.clone().unwrap_or_default();
+            // A device not currently routed is not an error: the curve is
+            // being written for the next time it is.
+            let _ = engine.set_target_eq(&name, applied);
+        }
+    }
+    let mut s = state.settings.lock().unwrap();
+    s.target_settings.entry(name).or_default().eq = eq;
+    settings::save(&app, &s)
 }
 
 /// The version this launch replaced, if this is the first launch since an
@@ -1142,6 +1187,7 @@ pub fn run() {
             set_settings,
             set_onboarded,
             set_shortcut,
+            set_target_eq,
             updated_from,
             setup::setup_status,
             setup::setup_apply,

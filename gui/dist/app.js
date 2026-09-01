@@ -71,6 +71,9 @@ const S = {
   update: null,
   // Which step of downloading-and-running the installer is in force, or null.
   installStage: null,
+  // Which chain the Equaliser page edits: null for the master chain, or an
+  // output device's name for its own voicing.
+  eqTarget: null,
   // The version this launch replaced, on the first launch after an update.
   // Cleared when the banner is dismissed; gone on its own by the next launch.
   updatedFrom: null,
@@ -378,8 +381,10 @@ async function refresh(force = true) {
     // the old one and then save *that*. Anything still on its way out stays
     // ours.
     const pendingEq = eqDirty ? S.settings.eq : null;
+    const pendingTargets = eqDirty ? S.settings.target_settings : null;
     S.settings = settings;
     if (pendingEq) S.settings.eq = pendingEq;
+    if (pendingTargets) S.settings.target_settings = pendingTargets;
 
     const [devices, keys, log] = await Promise.all([
       invoke("list_devices").catch(() => S.devices),
@@ -2054,12 +2059,47 @@ function viewEqualizer() {
   ));
 
   const page = h("div", "audio-page");
+  page.append(eqChainPicker());
   page.append(eqHero());
   page.append(eqPresetPanel());
   page.append(eqPanel());
   page.append(eqAdvancedPanel());
   v.append(page);
   return v;
+}
+
+/// Which chain the page edits: the master chain every output shares, or one
+/// device's own voicing layered on top of it. The devices offered are the
+/// outputs currently routed plus any that already carry a saved voicing —
+/// a curve for a headset that is unplugged today is still somebody's work.
+function eqChainPicker() {
+  const body = h("div", "panel-body");
+  const row = h("div", "eq-presets");
+
+  const names = new Set();
+  for (const lvl of S.audio.levels) names.add(lvl.name);
+  for (const [name, t] of Object.entries(S.settings.target_settings || {})) {
+    if (t && t.eq) names.add(name);
+  }
+
+  row.append(btn(`chip${S.eqTarget ? "" : " active"}`, "Master — every output", () => {
+    S.eqTarget = null;
+    render();
+  }, null, 0, "The chain everything hears: outputs and network rooms alike."));
+  for (const name of names) {
+    const voiced = Boolean(S.settings.target_settings?.[name]?.eq?.enabled);
+    row.append(btn(`chip${S.eqTarget === name ? " active" : ""}`, voiced ? `${name} ●` : name, () => {
+      S.eqTarget = name;
+      render();
+    }, null, 0, `A voicing for ${name} alone, on top of the master chain.`));
+  }
+  body.append(row);
+  if (S.eqTarget) {
+    body.append(h("p", "hint",
+      `Editing ${S.eqTarget}'s own voicing. It is applied after the master chain, `
+      + "in this device's output alone — network rooms and other outputs are untouched."));
+  }
+  return panel("WHICH CHAIN", "resample", [], body);
 }
 
 /// The three things somebody wants to know before touching a slider: is the
@@ -2141,6 +2181,12 @@ function eqPresetPanel() {
       const active = eq.enabled && sameChain(eq, chain);
       const wrap = h("div", `chip-pair${active ? " active" : ""}`);
       wrap.append(btn("chip", name, async () => {
+        if (S.eqTarget) {
+          // Into the device's own chain, through the same route its sliders
+          // take. The master chain is not touched.
+          applyChain({ ...chain });
+          return;
+        }
         try {
           const applied = await invoke("apply_eq_preset", { name });
           S.settings.eq = applied;
@@ -2168,6 +2214,11 @@ function eqPresetPanel() {
   }
 
   // ---- saving the current sound
+  if (S.eqTarget) {
+    body.append(h("p", "hint",
+      "Named presets are saved from the master chain. Switch to it to save this as one."));
+    return panel("PRESETS", "layers", [], body);
+  }
   const row = h("div", "row-wrap");
   const nameF = h("div", "field grow");
   nameF.append(h("label", null, "Save the current chain as"));
@@ -2219,9 +2270,18 @@ async function savePreset() {
   render();
 }
 
-/// Put a whole chain in force, live.
+/// Put a whole chain in force, live — into whichever chain the page is
+/// editing.
 function applyChain(chain) {
-  S.settings.eq = { ...chain };
+  if (S.eqTarget) {
+    if (!S.settings.target_settings) S.settings.target_settings = {};
+    if (!S.settings.target_settings[S.eqTarget]) {
+      S.settings.target_settings[S.eqTarget] = { gain: 1, muted: false, delay_ms: 0 };
+    }
+    S.settings.target_settings[S.eqTarget].eq = { ...chain };
+  } else {
+    S.settings.eq = { ...chain };
+  }
   saveEq();
   render();
 }
@@ -2274,9 +2334,15 @@ function eqLabel(hz) {
 function saveEq() {
   eqDirty = true;
   clearTimeout(saveTimer);
+  // Which chain to send is decided when the timer fires, from the page's
+  // state at that moment — the same rule every slider already follows.
   saveTimer = setTimeout(async () => {
     try {
-      await invoke("set_eq", { eq: S.settings.eq });
+      if (S.eqTarget) {
+        await invoke("set_target_eq", { name: S.eqTarget, eq: ensureEq() });
+      } else {
+        await invoke("set_eq", { eq: S.settings.eq });
+      }
       S.message = null;
     } catch (e) {
       S.message = String(e);
@@ -2286,23 +2352,42 @@ function saveEq() {
   }, 120);
 }
 
+/// The chain the Equaliser page is editing: the master chain, or one
+/// device's own voicing when a device chip is active.
 function ensureEq() {
+  if (S.eqTarget) {
+    if (!S.settings.target_settings) S.settings.target_settings = {};
+    const ts = S.settings.target_settings;
+    if (!ts[S.eqTarget]) ts[S.eqTarget] = { gain: 1, muted: false, delay_ms: 0 };
+    if (!ts[S.eqTarget].eq) {
+      ts[S.eqTarget].eq = { enabled: false, preamp_db: 0, gains_db: EQ_BANDS.map(() => 0) };
+    }
+    return normalizeChain(ts[S.eqTarget].eq);
+  }
+  return ensureMasterEq();
+}
+
+/// The master chain alone — what the Audio page summarises, whatever chip the
+/// Equaliser page happens to have active.
+function ensureMasterEq() {
   if (!S.settings.eq) {
     S.settings.eq = { enabled: false, preamp_db: 0, gains_db: EQ_BANDS.map(() => 0) };
   }
+  return normalizeChain(S.settings.eq);
+}
+
+function normalizeChain(eq) {
   // Absent in a settings file written before the switch existed, and absent
   // means on: that is what the engine's own default says, and a chain that
   // quietly stopped making room for its boosts would start clipping.
-  if (typeof S.settings.eq.auto_headroom !== "boolean") {
-    S.settings.eq.auto_headroom = true;
-  }
-  if (!Array.isArray(S.settings.eq.gains_db) || S.settings.eq.gains_db.length !== EQ_BANDS.length) {
-    S.settings.eq.gains_db = EQ_BANDS.map(() => 0);
+  if (typeof eq.auto_headroom !== "boolean") eq.auto_headroom = true;
+  if (!Array.isArray(eq.gains_db) || eq.gains_db.length !== EQ_BANDS.length) {
+    eq.gains_db = EQ_BANDS.map(() => 0);
   }
   for (const [key] of EQ_EFFECTS) {
-    if (typeof S.settings.eq[key] !== "number") S.settings.eq[key] = 0;
+    if (typeof eq[key] !== "number") eq[key] = 0;
   }
-  return S.settings.eq;
+  return eq;
 }
 
 /// Ask the engine for the real magnitude response and draw it.
@@ -2315,7 +2400,7 @@ async function drawEqCurve() {
   if (!svg) return;
   let points;
   try {
-    points = await invoke("eq_response", { points: 160 });
+    points = await invoke("eq_response", { device: S.eqTarget, points: 160 });
   } catch {
     return;
   }
@@ -2484,7 +2569,7 @@ function eqPanel() {
 /// A summary rather than a link alone: somebody on this page wants to know
 /// whether the sound is being shaped before they go looking for why it is.
 function eqLinkPanel() {
-  const eq = ensureEq();
+  const eq = ensureMasterEq();
   const body = h("div", "panel-body");
 
   const row = h("div", "row-wrap");
