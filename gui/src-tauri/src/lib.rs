@@ -770,6 +770,7 @@ fn set_settings(
     auto_mirror: bool,
     start_hidden: bool,
     check_updates: bool,
+    auto_attach: bool,
 ) -> Result<Settings, String> {
     // Register with Windows first: if that fails, don't record a lie on disk.
     // `start_hidden` is passed too, because it changes the command line that
@@ -782,6 +783,7 @@ fn set_settings(
     s.auto_mirror = auto_mirror;
     s.start_hidden = start_hidden;
     s.check_updates = check_updates;
+    s.auto_attach = auto_attach;
     settings::save(&app, &s)?;
     Ok(s.clone())
 }
@@ -901,6 +903,88 @@ pub(crate) fn toggle_window(app: &tauri::AppHandle) {
         mini::sync(app);
     } else {
         show_window(app);
+    }
+}
+
+/// Attach devices that appear while audio is routing, when asked to.
+///
+/// Every few seconds is enough: plugging in a headset is a human act, and
+/// enumeration walks each device's property store, so this deliberately runs
+/// at the same unhurried cadence the page itself reads the device list at.
+///
+/// The first successful enumeration only sets the baseline. Everything
+/// already present when the app started is not "newly attached", however
+/// recently it arrived — attaching a machine's whole device list because the
+/// app launched is the bug, not the feature.
+fn watch_for_new_devices(app: &tauri::AppHandle) {
+    let mut known: Option<Vec<String>> = None;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let Ok(entries) = devices::output_devices() else {
+            continue;
+        };
+        let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+        let Some(before) = known.replace(names.clone()) else {
+            continue; // the baseline, nothing to compare against yet
+        };
+        let fresh: Vec<&String> = names.iter().filter(|n| !before.contains(n)).collect();
+        if fresh.is_empty() {
+            continue;
+        }
+
+        let state = app.state::<AppState>();
+        if !state.settings.lock().unwrap().auto_attach {
+            continue; // still tracked, so flipping the switch on later is clean
+        }
+
+        for name in fresh {
+            // The saved per-device volume applies from the first sample: a
+            // headset somebody had at 40% must not come back at full blast.
+            let setting = state
+                .settings
+                .lock()
+                .unwrap()
+                .target_settings
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+
+            let attached = {
+                let slot = state.engine.lock().unwrap();
+                let Some(engine) = slot.as_ref() else { break };
+                engine.add_target(name, setting.gain).map(|_| {
+                    let _ = engine.configure_target(
+                        name,
+                        None,
+                        Some(setting.muted),
+                        Some(setting.delay_ms),
+                    );
+                })
+            };
+
+            let info = app.state::<appinfo::AppInfo>();
+            match attached {
+                Ok(()) => {
+                    info.record("audio", format!("{name} was plugged in and joined the outputs"));
+                    // Remembered by name, so the next manual start includes it.
+                    let mut s = state.settings.lock().unwrap();
+                    if !s.targets.iter().any(|t| t == name) {
+                        s.targets.push(name.clone());
+                        let _ = settings::save(app, &s);
+                    }
+                    refresh_tray(app);
+                }
+                // "Already sending" and "that is the source" are not news:
+                // the device came back to a graph that already carries it.
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    if !why.contains("already") && !why.contains("source device") {
+                        info.record("audio", format!("{name} appeared but could not join: {why}"));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1109,6 +1193,18 @@ pub fn run() {
                 app.state::<appinfo::AppInfo>()
                     .record("app", format!("The {label} shortcut is off: {why}"));
             }
+
+            // Watch for devices arriving, so one plugged in mid-session can
+            // join the running outputs without anybody opening the window.
+            // A thread rather than the page's poll, because the page stops
+            // polling the moment the window is hidden — which is exactly when
+            // audio is most likely to be left running.
+            std::thread::Builder::new()
+                .name("device-watch".into())
+                .spawn({
+                    let handle = handle.clone();
+                    move || watch_for_new_devices(&handle)
+                })?;
 
             build_tray(&handle)?;
 

@@ -3337,6 +3337,25 @@ function viewSettings() {
     body.append(row);
   }
   v.append(panel("STARTUP", "power", [], body));
+
+  // --- what routing does on its own, without the window open
+  const routing = h("div", "panel-body");
+  {
+    const row = h("div", "row-wrap");
+    row.style.padding = "8px 0";
+    const sw = h("button", `switch${S.settings.auto_attach ? " on" : ""}`);
+    sw.addEventListener("click", () => saveSettings("auto_attach", !S.settings.auto_attach));
+    row.append(sw);
+    const t = h("div");
+    t.append(h("div", null, "Attach new devices automatically"));
+    t.append(h("div", "empty",
+      "A device that appears while audio is routing joins the outputs by itself, "
+      + "at its remembered volume, and is remembered for next time. Devices already "
+      + "present when routing starts are picked on the Audio page as before."));
+    row.append(t);
+    routing.append(row);
+  }
+  v.append(panel("ROUTING", "speaker", [], routing));
   v.append(shortcutPanel());
 
   // --- first run, and everything the app registers with Windows
@@ -4909,6 +4928,7 @@ async function saveSettings(key, value) {
       autoMirror: next.auto_mirror,
       startHidden: next.start_hidden,
       checkUpdates: next.check_updates,
+      autoAttach: next.auto_attach,
     });
     S.message = null;
   } catch (e) {

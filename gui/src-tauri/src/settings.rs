@@ -61,6 +61,14 @@ pub struct Settings {
     /// nothing here ever touches the network unless a button was pressed.
     #[serde(default = "yes")]
     pub check_updates: bool,
+    /// Add a device to the running outputs the moment Windows publishes it.
+    ///
+    /// Off unless asked for: a headset plugged in to take a call should not
+    /// find itself playing the room's music because it arrived. When it is
+    /// on, the device also lands in the remembered targets, so the next
+    /// manual start includes it — attached is attached.
+    #[serde(default)]
+    pub auto_attach: bool,
     /// Global shortcut that shows or hides the window, e.g. "Ctrl+Alt+M".
     /// Empty means none. Absent from an older settings file, the default
     /// applies -- the shortcut is how a tray-hidden app is reached, so having
@@ -118,6 +126,7 @@ impl Default for Settings {
             target_settings: BTreeMap::new(),
             rendezvous_server: String::new(),
             check_updates: yes(),
+            auto_attach: false,
             toggle_hotkey: default_toggle_hotkey(),
             page_hotkeys: BTreeMap::new(),
             mini_x: None,
