@@ -50,6 +50,8 @@ features = [
   # and waiting on it needs the registry types too.
   "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
+  # RegisterHotKey, for the global show/hide shortcut.
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_Devices_FunctionDiscovery",
   # Drawing a cursor into an off-screen bitmap, to preview it in the page.
   "Win32_Graphics_Gdi",

@@ -3198,6 +3198,95 @@ function viewActivity() {
   return v;
 }
 
+/// The global show/hide shortcut: a recorder rather than a text field,
+/// because nobody should have to know that this app spells Control "Ctrl".
+/// Click, press the combination, done. Esc cancels, Backspace turns it off.
+function shortcutPanel() {
+  const body = h("div", "panel-body");
+  const row = h("div", "row-wrap");
+  row.style.padding = "8px 0";
+
+  const current = S.settings.toggle_hotkey || "";
+  const rec = h("button", "btn shortcut-rec", current || "None");
+  let recording = false;
+
+  rec.addEventListener("click", () => {
+    if (recording) return;
+    recording = true;
+    rec.textContent = "Press the new shortcut…";
+    rec.classList.add("recording");
+    rec.focus();
+  });
+  rec.addEventListener("blur", () => {
+    if (!recording) return;
+    recording = false;
+    render();
+  });
+  rec.addEventListener("keydown", async (e) => {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") { recording = false; render(); return; }
+    if (e.key === "Backspace" || e.key === "Delete") {
+      recording = false;
+      await applyShortcut("");
+      return;
+    }
+    const main = shortcutKeyName(e);
+    if (!main) return; // a modifier alone: keep waiting for the main key
+    const parts = [];
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.altKey) parts.push("Alt");
+    if (e.shiftKey) parts.push("Shift");
+    if (e.metaKey) parts.push("Win");
+    if (parts.length === 0) {
+      rec.textContent = "Add Ctrl, Alt, Shift or Win…";
+      return; // a bare key would eat that key system-wide
+    }
+    parts.push(main);
+    recording = false;
+    await applyShortcut(parts.join("+"));
+  });
+
+  row.append(rec);
+  const t = h("div");
+  t.append(h("div", null, "Show or hide the window"));
+  t.append(h("div", "empty",
+    "Works from anywhere, even with the window in the tray. "
+    + "Click, press a combination; Backspace while recording turns it off."));
+  row.append(t);
+  body.append(row);
+  return panel("SHORTCUT", "keyboard", [], body);
+}
+
+/// Ask the backend to hold the combination. It registers with Windows first
+/// and keeps the old one if the new one is refused, so this only ever shows
+/// the refusal.
+async function applyShortcut(combo) {
+  try {
+    S.settings = await invoke("set_toggle_hotkey", { combo });
+    say(combo ? `Shortcut set to ${combo}.` : "Shortcut turned off.", true);
+  } catch (e) {
+    say(String(e));
+  }
+  render();
+}
+
+/// The pressed key in the names the backend parses, or null for a bare
+/// modifier. Letters, digits, and function keys are the sensible pool for a
+/// global shortcut; the exotic keys stay for the remapper.
+function shortcutKeyName(e) {
+  const c = e.code || "";
+  if (/^Key[A-Z]$/.test(c)) return c.slice(3);
+  if (/^Digit[0-9]$/.test(c)) return c.slice(5);
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(c)) return c;
+  const extras = {
+    Space: "Space", Home: "Home", End: "End", PageUp: "PageUp",
+    PageDown: "PageDown", Insert: "Insert", Backquote: "Backtick",
+  };
+  return extras[c] || null;
+}
+
 function viewSettings() {
   const v = document.createDocumentFragment();
   v.append(pageHead("Settings", "Appearance, startup and background behaviour"));
@@ -3222,6 +3311,7 @@ function viewSettings() {
     body.append(row);
   }
   v.append(panel("STARTUP", "power", [], body));
+  v.append(shortcutPanel());
 
   // --- first run, and everything the app registers with Windows
   const setup = h("div", "panel-body");

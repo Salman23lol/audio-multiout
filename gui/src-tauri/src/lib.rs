@@ -10,6 +10,7 @@
 
 mod appinfo;
 mod cursors;
+mod hotkey;
 #[cfg(windows)]
 mod apps;
 mod keyboard;
@@ -785,6 +786,37 @@ fn set_settings(
     Ok(s.clone())
 }
 
+/// Change the global show/hide shortcut. Empty turns it off.
+///
+/// Registered with Windows first and saved only if that works, so the file
+/// never records a shortcut that is not actually in force. A refusal restores
+/// the previous combination rather than leaving none: mis-typing a new
+/// shortcut must not cost the one that worked.
+#[tauri::command]
+fn set_toggle_hotkey(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    combo: String,
+) -> Result<Settings, String> {
+    let previous = state.settings.lock().unwrap().toggle_hotkey.clone();
+    if let Err(e) = hotkey::apply(&app, &combo) {
+        let _ = hotkey::apply(&app, &previous);
+        return Err(e);
+    }
+    let mut s = state.settings.lock().unwrap();
+    s.toggle_hotkey = combo.trim().to_string();
+    settings::save(&app, &s)?;
+    app.state::<appinfo::AppInfo>().record(
+        "app",
+        if s.toggle_hotkey.is_empty() {
+            "Show/hide shortcut turned off".to_string()
+        } else {
+            format!("Show/hide shortcut set to {}", s.toggle_hotkey)
+        },
+    );
+    Ok(s.clone())
+}
+
 /// Record that the first-run walkthrough is finished — or that it should be
 /// shown again, which is how "Run the walkthrough" on the Settings page works.
 #[tauri::command]
@@ -828,6 +860,26 @@ fn show_window(app: &tauri::AppHandle) {
         let _ = w.set_focus();
         announce_visibility(app, true);
         mini::sync(app);
+    }
+}
+
+/// What the global shortcut does: a visible window goes to the tray, a hidden
+/// or minimised one comes back focused.
+///
+/// Minimised counts as away. Somebody pressing the shortcut at a minimised
+/// window wants it in front of them, and "press it twice" is not an answer
+/// anyone should need to discover.
+pub(crate) fn toggle_window(app: &tauri::AppHandle) {
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let visible = w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false);
+    if visible {
+        announce_visibility(app, false);
+        let _ = w.hide();
+        mini::sync(app);
+    } else {
+        show_window(app);
     }
 }
 
@@ -906,6 +958,7 @@ pub fn run() {
         .manage(keyboard::KeyboardState::default())
         .manage(appinfo::AppInfo::default())
         .manage(update::Updates::default())
+        .manage(hotkey::Hotkeys::default())
         .invoke_handler(tauri::generate_handler![
             list_devices,
             start,
@@ -916,6 +969,7 @@ pub fn run() {
             get_settings,
             set_settings,
             set_onboarded,
+            set_toggle_hotkey,
             setup::setup_status,
             setup::setup_apply,
             setup::reveal_path,
@@ -1025,6 +1079,15 @@ pub fn run() {
                         }
                     }
                 })?;
+
+            // The show/hide shortcut. A combination another program holds
+            // is a log line, not a failed launch: the tray still opens the
+            // window, and the Settings page will show the same error if a new
+            // combination is refused there.
+            if let Err(e) = hotkey::apply(&handle, &saved.toggle_hotkey) {
+                app.state::<appinfo::AppInfo>()
+                    .record("app", format!("The show/hide shortcut is off: {e}"));
+            }
 
             build_tray(&handle)?;
 

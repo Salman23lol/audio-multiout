@@ -61,6 +61,12 @@ pub struct Settings {
     /// nothing here ever touches the network unless a button was pressed.
     #[serde(default = "yes")]
     pub check_updates: bool,
+    /// Global shortcut that shows or hides the window, e.g. "Ctrl+Alt+M".
+    /// Empty means none. Absent from an older settings file, the default
+    /// applies -- the shortcut is how a tray-hidden app is reached, so having
+    /// one out of the box is the point of it.
+    #[serde(default = "default_toggle_hotkey")]
+    pub toggle_hotkey: String,
     /// Where the floating room panel was last left, in logical pixels. Absent
     /// until somebody moves it, which is what leaves "the corner" as the
     /// answer for everybody who never does.
@@ -106,10 +112,15 @@ impl Default for Settings {
             target_settings: BTreeMap::new(),
             rendezvous_server: String::new(),
             check_updates: yes(),
+            toggle_hotkey: default_toggle_hotkey(),
             mini_x: None,
             mini_y: None,
         }
     }
+}
+
+fn default_toggle_hotkey() -> String {
+    crate::hotkey::DEFAULT_COMBO.to_string()
 }
 
 fn default_theme() -> String {
