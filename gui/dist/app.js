@@ -3198,15 +3198,50 @@ function viewActivity() {
   return v;
 }
 
-/// The global show/hide shortcut: a recorder rather than a text field,
-/// because nobody should have to know that this app spells Control "Ctrl".
-/// Click, press the combination, done. Esc cancels, Backspace turns it off.
+/// Global shortcuts: the window toggle and one per page, each with a
+/// recorder rather than a text field — nobody should have to know that this
+/// app spells Control "Ctrl". Click, press the combination, done. Esc
+/// cancels, Backspace turns one off.
+const SHORTCUT_TARGETS = [
+  ["toggle", "Show or hide the window", "Works from anywhere, even with the window in the tray."],
+  ["dashboard", "Open Dashboard", null],
+  ["audio", "Open Audio", null],
+  ["equalizer", "Open Equaliser", null],
+  ["apps", "Open Apps", null],
+  ["rooms", "Open Network Rooms", null],
+  ["keyboard", "Open Keyboard", null],
+  ["cursors", "Open Cursors", null],
+  ["profiles", "Open Profiles", null],
+  ["activity", "Open Activity Log", null],
+  ["settings", "Open Settings", null],
+];
+
 function shortcutPanel() {
   const body = h("div", "panel-body");
-  const row = h("div", "row-wrap");
-  row.style.padding = "8px 0";
+  body.append(h("p", "hint",
+    "Click a button, press a combination. A page shortcut brings the window "
+    + "up and lands on that page. Backspace while recording turns one off; "
+    + "a combination another program already holds is refused with its name."));
 
-  const current = S.settings.toggle_hotkey || "";
+  for (const [what, label, note] of SHORTCUT_TARGETS) {
+    const row = h("div", "row-wrap");
+    row.style.padding = "6px 0";
+    const current = what === "toggle"
+      ? (S.settings.toggle_hotkey || "")
+      : ((S.settings.page_hotkeys || {})[what] || "");
+    row.append(shortcutRecorder(current, (combo) => applyShortcut(what, combo)));
+    const t = h("div");
+    t.append(h("div", null, label));
+    if (note) t.append(h("div", "empty", note));
+    row.append(t);
+    body.append(row);
+  }
+  return panel("SHORTCUTS", "keyboard", [], body);
+}
+
+/// The capture button itself: idle it reads as the shortcut it holds, armed
+/// it reads as a prompt. Shared by every row so they can never drift apart.
+function shortcutRecorder(current, onSet) {
   const rec = h("button", "btn shortcut-rec", current || "None");
   let recording = false;
 
@@ -3222,14 +3257,14 @@ function shortcutPanel() {
     recording = false;
     render();
   });
-  rec.addEventListener("keydown", async (e) => {
+  rec.addEventListener("keydown", (e) => {
     if (!recording) return;
     e.preventDefault();
     e.stopPropagation();
     if (e.key === "Escape") { recording = false; render(); return; }
     if (e.key === "Backspace" || e.key === "Delete") {
       recording = false;
-      await applyShortcut("");
+      onSet("");
       return;
     }
     const main = shortcutKeyName(e);
@@ -3245,26 +3280,17 @@ function shortcutPanel() {
     }
     parts.push(main);
     recording = false;
-    await applyShortcut(parts.join("+"));
+    onSet(parts.join("+"));
   });
-
-  row.append(rec);
-  const t = h("div");
-  t.append(h("div", null, "Show or hide the window"));
-  t.append(h("div", "empty",
-    "Works from anywhere, even with the window in the tray. "
-    + "Click, press a combination; Backspace while recording turns it off."));
-  row.append(t);
-  body.append(row);
-  return panel("SHORTCUT", "keyboard", [], body);
+  return rec;
 }
 
 /// Ask the backend to hold the combination. It registers with Windows first
-/// and keeps the old one if the new one is refused, so this only ever shows
-/// the refusal.
-async function applyShortcut(combo) {
+/// and keeps what was there if the new one is refused, so this only ever
+/// shows the refusal.
+async function applyShortcut(what, combo) {
   try {
-    S.settings = await invoke("set_toggle_hotkey", { combo });
+    S.settings = await invoke("set_shortcut", { what, combo });
     say(combo ? `Shortcut set to ${combo}.` : "Shortcut turned off.", true);
   } catch (e) {
     say(String(e));

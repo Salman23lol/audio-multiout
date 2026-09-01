@@ -67,6 +67,12 @@ pub struct Settings {
     /// one out of the box is the point of it.
     #[serde(default = "default_toggle_hotkey")]
     pub toggle_hotkey: String,
+    /// Global shortcuts that open one page each, keyed by the page id the
+    /// interface routes on ("equalizer", "keyboard", ...). Only ids the build
+    /// knows are acted on, so a file from another version cannot conjure a
+    /// page.
+    #[serde(default)]
+    pub page_hotkeys: BTreeMap<String, String>,
     /// Where the floating room panel was last left, in logical pixels. Absent
     /// until somebody moves it, which is what leaves "the corner" as the
     /// answer for everybody who never does.
@@ -113,6 +119,7 @@ impl Default for Settings {
             rendezvous_server: String::new(),
             check_updates: yes(),
             toggle_hotkey: default_toggle_hotkey(),
+            page_hotkeys: BTreeMap::new(),
             mini_x: None,
             mini_y: None,
         }

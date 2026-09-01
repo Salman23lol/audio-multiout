@@ -1,4 +1,5 @@
-//! The global show/hide shortcut, through `RegisterHotKey`.
+//! Global shortcuts, through `RegisterHotKey`: one that shows or hides the
+//! window, and any number that jump straight to a page.
 //!
 //! Not through the app's own keyboard hook, although one is right there: the
 //! hook dies whenever somebody flips "Disable keyboard mapping" in the tray,
@@ -8,26 +9,56 @@
 //! already holds is refused with an error this app can show, rather than two
 //! programs both acting on one keystroke.
 //!
-//! A hotkey is delivered as a message to the thread that registered it, so a
-//! worker thread owns the registration and pumps messages for its whole life —
-//! the same shape as the keyboard hook's thread, for the same reason.
+//! A hotkey is delivered as a message to the thread that registered it, so one
+//! worker thread owns every registration and pumps messages for its whole life
+//! — the same shape as the keyboard hook's thread, for the same reason.
 
 use std::sync::Mutex;
 use std::sync::mpsc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
-/// The combination applied when nothing has been chosen yet.
+/// The show/hide combination applied when nothing has been chosen yet.
 pub const DEFAULT_COMBO: &str = "Ctrl+Alt+M";
 
-/// Identifies our one registration to Windows; any fixed value works.
-const HOTKEY_ID: i32 = 1;
-
-/// Owns the worker thread holding the registration.
+/// The pages a shortcut may open, by the ids the interface routes on.
 ///
-/// One live registration at a time: applying a new combination stops the old
-/// thread first, so there is never a moment with two hotkeys both meaning
-/// "toggle the window".
+/// A fixed list rather than whatever the settings file says: the id is
+/// emitted to the page and stored in the file, and neither place should be
+/// able to invent one.
+pub const PAGES: &[&str] = &[
+    "dashboard",
+    "audio",
+    "equalizer",
+    "apps",
+    "rooms",
+    "keyboard",
+    "cursors",
+    "profiles",
+    "activity",
+    "settings",
+];
+
+/// What one registered combination does when pressed.
+enum Act {
+    ToggleWindow,
+    OpenPage(String),
+}
+
+/// One combination, parsed and ready to register.
+struct Binding {
+    mods: u32,
+    key: u32,
+    act: Act,
+    /// What the failure report calls it — the page id, or "show/hide".
+    label: String,
+}
+
+/// Owns the worker thread holding every registration.
+///
+/// One live thread at a time: applying new settings stops the old thread
+/// first, and Windows frees a thread's hotkeys when it ends, so ending the
+/// thread is the unregister.
 #[derive(Default)]
 pub struct Hotkeys {
     worker: Mutex<Option<Worker>>,
@@ -72,24 +103,79 @@ fn parse(combo: &str) -> Result<(u32, u32), String> {
     let key = key.ok_or("a shortcut needs a main key, not only modifiers")?;
     if mods.0 == 0 {
         // A bare F13 on a macro pad would be legitimate; a bare M is a
-        // keyboard that can no longer type the letter M, system-wide. Requiring
-        // a modifier costs the macro pad little and saves everyone else.
+        // keyboard that can no longer type the letter M, system-wide.
+        // Requiring a modifier costs the macro pad little and saves everyone
+        // else.
         return Err("a shortcut needs at least one of Ctrl, Alt, Shift or Win".into());
     }
     // Fire once per press, not repeatedly while held.
     Ok(((mods | MOD_NOREPEAT).0, key))
 }
 
-/// Put a combination in force, replacing whatever was registered before.
+/// Rebuild every registration from the settings.
 ///
-/// An empty string means none, which is a setting rather than an error: it is
-/// how the shortcut is turned off. Errors are Windows refusing the
-/// registration — almost always because another program holds it.
-pub fn apply(app: &tauri::AppHandle, combo: &str) -> Result<(), String> {
+/// Returns what could not be put in force, each with why, while everything
+/// else stands: a stale page shortcut some other program now owns must not
+/// cost the show/hide shortcut at startup. An empty list means everything the
+/// settings ask for is registered.
+pub fn apply_settings(
+    app: &tauri::AppHandle,
+    s: &crate::settings::Settings,
+) -> Vec<(String, String)> {
+    let mut failures = Vec::new();
+    let mut bindings = Vec::new();
+
+    let mut add = |combo: &str, act: Act, label: String| match parse(combo) {
+        Ok((mods, key)) => bindings.push(Binding {
+            mods,
+            key,
+            act,
+            label,
+        }),
+        Err(e) => failures.push((label, e)),
+    };
+
+    if !s.toggle_hotkey.trim().is_empty() {
+        add(&s.toggle_hotkey, Act::ToggleWindow, "show/hide".into());
+    }
+    for (page, combo) in &s.page_hotkeys {
+        if combo.trim().is_empty() {
+            continue;
+        }
+        if !PAGES.contains(&page.as_str()) {
+            // A settings file from a build that had a page this one does not.
+            // Not worth failing over; it simply cannot be opened here.
+            continue;
+        }
+        add(combo, Act::OpenPage(page.clone()), page.clone());
+    }
+
+    // Two shortcuts on one combination would race at Windows' arbitration and
+    // one of them would lose with a confusing "another program holds it".
+    // Catch it here, where it can be said plainly.
+    for i in 0..bindings.len() {
+        for j in (i + 1)..bindings.len() {
+            if bindings[i].mods == bindings[j].mods && bindings[i].key == bindings[j].key {
+                failures.push((
+                    bindings[j].label.clone(),
+                    format!("that shortcut is already used for {}", bindings[i].label),
+                ));
+            }
+        }
+    }
+    failures
+        .iter()
+        .for_each(|(l, _)| bindings.retain(|b| &b.label != l));
+
+    failures.extend(swap_worker(app, bindings));
+    failures
+}
+
+/// Stop the old worker and start one holding `bindings`. Returns the
+/// registrations Windows refused.
+fn swap_worker(app: &tauri::AppHandle, bindings: Vec<Binding>) -> Vec<(String, String)> {
     let state = app.state::<Hotkeys>();
 
-    // Stop the old registration first. Windows frees a hotkey when the thread
-    // that registered it ends, so ending the thread is the unregister.
     if let Some(w) = state.worker.lock().unwrap().take() {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
@@ -98,47 +184,50 @@ pub fn apply(app: &tauri::AppHandle, combo: &str) -> Result<(), String> {
         }
         let _ = w.handle.join();
     }
-
-    let combo = combo.trim();
-    if combo.is_empty() {
-        return Ok(());
+    if bindings.is_empty() {
+        return Vec::new();
     }
-    let (mods, key) = parse(combo)?;
 
-    // The registration happens on the worker, because the hotkey is delivered
-    // to whichever thread registered it. The result comes back over a channel
-    // so a refused combination is an error here, where it can be shown, rather
-    // than a log line nobody reads.
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+    // Registration happens on the worker, because the hotkey is delivered to
+    // whichever thread registered it. What was refused comes back over a
+    // channel so it can be shown, rather than becoming a log line nobody
+    // reads.
+    let (ready_tx, ready_rx) = mpsc::channel::<(u32, Vec<(String, String)>)>();
     let handle = {
         let app = app.clone();
         std::thread::Builder::new()
             .name("multiout-hotkey".into())
-            .spawn(move || hotkey_thread(&app, mods, key, &ready_tx))
-            .map_err(|e| format!("could not start the shortcut thread: {e}"))?
+            .spawn(move || hotkey_thread(&app, bindings, &ready_tx))
+    };
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            return vec![(
+                "shortcuts".into(),
+                format!("could not start the shortcut thread: {e}"),
+            )];
+        }
     };
 
     match ready_rx.recv() {
-        Ok(Ok(thread_id)) => {
+        Ok((thread_id, refused)) => {
             *state.worker.lock().unwrap() = Some(Worker { thread_id, handle });
-            Ok(())
-        }
-        Ok(Err(e)) => {
-            let _ = handle.join();
-            Err(e)
+            refused
         }
         Err(_) => {
             let _ = handle.join();
-            Err("the shortcut thread stopped before it started".into())
+            vec![(
+                "shortcuts".into(),
+                "the shortcut thread stopped before it started".into(),
+            )]
         }
     }
 }
 
 fn hotkey_thread(
     app: &tauri::AppHandle,
-    mods: u32,
-    key: u32,
-    ready: &mpsc::Sender<Result<u32, String>>,
+    bindings: Vec<Binding>,
+    ready: &mpsc::Sender<(u32, Vec<(String, String)>)>,
 ) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
@@ -147,34 +236,61 @@ fn hotkey_thread(
 
     let thread_id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
 
-    let registered = unsafe { RegisterHotKey(None, HOTKEY_ID, HOT_KEY_MODIFIERS(mods), key) };
-    if let Err(e) = registered {
-        // 0x581 is ERROR_HOTKEY_ALREADY_REGISTERED, the refusal worth words
-        // of its own: the combination is fine, somebody else got there first.
-        let msg = if e.code().0 as u32 & 0xFFFF == 0x581 {
-            "another program is already using that shortcut".to_string()
-        } else {
-            format!("Windows refused the shortcut: {e}")
-        };
-        let _ = ready.send(Err(msg));
-        return;
+    let mut held: Vec<(i32, &Binding)> = Vec::new();
+    let mut refused = Vec::new();
+    for (i, b) in bindings.iter().enumerate() {
+        let id = i as i32 + 1;
+        let ok = unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(b.mods), b.key) };
+        match ok {
+            Ok(()) => held.push((id, b)),
+            Err(e) => {
+                // 0x581 is ERROR_HOTKEY_ALREADY_REGISTERED, the refusal worth
+                // words of its own: the combination is fine, somebody else got
+                // there first.
+                let why = if e.code().0 as u32 & 0xFFFF == 0x581 {
+                    "another program is already using that shortcut".to_string()
+                } else {
+                    format!("Windows refused the shortcut: {e}")
+                };
+                refused.push((b.label.clone(), why));
+            }
+        }
     }
-    if ready.send(Ok(thread_id)).is_err() {
-        unsafe {
-            let _ = UnregisterHotKey(None, HOTKEY_ID);
+
+    if ready.send((thread_id, refused)).is_err() || held.is_empty() {
+        for (id, _) in &held {
+            unsafe {
+                let _ = UnregisterHotKey(None, *id);
+            }
         }
         return;
     }
 
     let mut msg = MSG::default();
-    // GetMessage answers 0 for WM_QUIT, which is how `apply` ends this thread.
+    // GetMessage answers 0 for WM_QUIT, which is how the worker is ended.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        if msg.message == WM_HOTKEY {
-            crate::toggle_window(app);
+        if msg.message != WM_HOTKEY {
+            continue;
+        }
+        let id = msg.wParam.0 as i32;
+        let Some((_, b)) = held.iter().find(|(held_id, _)| *held_id == id) else {
+            continue;
+        };
+        match &b.act {
+            Act::ToggleWindow => crate::toggle_window(app),
+            Act::OpenPage(page) => {
+                // The window first, then the page: the event only means
+                // something to a page that is on screen to receive it, and
+                // the interface validates the id against its own routes.
+                crate::show_window(app);
+                let _ = app.emit("show-view", page.clone());
+            }
         }
     }
-    unsafe {
-        let _ = UnregisterHotKey(None, HOTKEY_ID);
+    for (id, _) in &held {
+        unsafe {
+            let _ = UnregisterHotKey(None, *id);
+        }
     }
 }
 

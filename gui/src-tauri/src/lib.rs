@@ -786,32 +786,53 @@ fn set_settings(
     Ok(s.clone())
 }
 
-/// Change the global show/hide shortcut. Empty turns it off.
+/// Change one global shortcut — the window toggle, or a page — and put the
+/// whole set back in force. Empty turns that one off.
 ///
-/// Registered with Windows first and saved only if that works, so the file
-/// never records a shortcut that is not actually in force. A refusal restores
-/// the previous combination rather than leaving none: mis-typing a new
-/// shortcut must not cost the one that worked.
+/// Registered with Windows first and saved only if the changed one took, so
+/// the file never records a shortcut that is not actually in force. A refusal
+/// restores what was there before rather than leaving nothing: mis-typing a
+/// new shortcut must not cost the one that worked.
 #[tauri::command]
-fn set_toggle_hotkey(
+fn set_shortcut(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    what: String,
     combo: String,
 ) -> Result<Settings, String> {
-    let previous = state.settings.lock().unwrap().toggle_hotkey.clone();
-    if let Err(e) = hotkey::apply(&app, &combo) {
-        let _ = hotkey::apply(&app, &previous);
-        return Err(e);
+    let label = if what == "toggle" { "show/hide" } else { what.as_str() };
+    if what != "toggle" && !hotkey::PAGES.contains(&what.as_str()) {
+        return Err(format!("no page called {what}"));
     }
+
+    let previous = state.settings.lock().unwrap().clone();
+    let mut next = previous.clone();
+    if what == "toggle" {
+        next.toggle_hotkey = combo.trim().to_string();
+    } else if combo.trim().is_empty() {
+        next.page_hotkeys.remove(&what);
+    } else {
+        next.page_hotkeys.insert(what.clone(), combo.trim().to_string());
+    }
+
+    // Only a refusal of the shortcut being changed is this call's failure.
+    // Some *other* stale one failing (it was already off) must not block it.
+    let failures = hotkey::apply_settings(&app, &next);
+    if let Some((_, why)) = failures.iter().find(|(l, _)| l == label) {
+        let why = why.clone();
+        let _ = hotkey::apply_settings(&app, &previous);
+        return Err(why);
+    }
+
     let mut s = state.settings.lock().unwrap();
-    s.toggle_hotkey = combo.trim().to_string();
+    *s = next;
     settings::save(&app, &s)?;
     app.state::<appinfo::AppInfo>().record(
         "app",
-        if s.toggle_hotkey.is_empty() {
-            "Show/hide shortcut turned off".to_string()
+        if combo.trim().is_empty() {
+            format!("The {label} shortcut was turned off")
         } else {
-            format!("Show/hide shortcut set to {}", s.toggle_hotkey)
+            format!("The {label} shortcut is now {}", combo.trim())
         },
     );
     Ok(s.clone())
@@ -969,7 +990,7 @@ pub fn run() {
             get_settings,
             set_settings,
             set_onboarded,
-            set_toggle_hotkey,
+            set_shortcut,
             setup::setup_status,
             setup::setup_apply,
             setup::reveal_path,
@@ -1080,13 +1101,13 @@ pub fn run() {
                     }
                 })?;
 
-            // The show/hide shortcut. A combination another program holds
-            // is a log line, not a failed launch: the tray still opens the
-            // window, and the Settings page will show the same error if a new
-            // combination is refused there.
-            if let Err(e) = hotkey::apply(&handle, &saved.toggle_hotkey) {
+            // The global shortcuts. A combination another program holds is
+            // a log line, not a failed launch: the tray still opens the
+            // window, and the Settings page shows the same refusal if a new
+            // combination is set there.
+            for (label, why) in hotkey::apply_settings(&handle, &saved) {
                 app.state::<appinfo::AppInfo>()
-                    .record("app", format!("The show/hide shortcut is off: {e}"));
+                    .record("app", format!("The {label} shortcut is off: {why}"));
             }
 
             build_tray(&handle)?;
