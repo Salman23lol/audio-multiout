@@ -2623,6 +2623,10 @@ body.mini { background: var(--panel); }
   min-width: 150px;
   justify-content: center;
 }
+/* The once-after-an-update banner: one line, two buttons, gone when told. */
+.whats-new { display: flex; align-items: center; gap: 10px; }
+.whats-new span { flex: 1; }
+
 .shortcut-rec.recording {
   border-color: var(--blue);
   color: var(--blue-bright);

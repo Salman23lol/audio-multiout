@@ -36,6 +36,9 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 #[derive(Default)]
 struct AppState {
+    /// The version this launch replaced, present only on the first launch
+    /// after an update. What the "what changed" banner is built from.
+    updated_from: Mutex<Option<String>>,
     engine: Mutex<Option<Engine>>,
     settings: Mutex<Settings>,
     /// Network rooms: hosting, listening, and what is on the network.
@@ -803,8 +806,11 @@ fn set_shortcut(
     combo: String,
 ) -> Result<Settings, String> {
     let label = if what == "toggle" { "show/hide" } else { what.as_str() };
-    if what != "toggle" && !hotkey::PAGES.contains(&what.as_str()) {
-        return Err(format!("no page called {what}"));
+    if what != "toggle"
+        && !hotkey::PAGES.contains(&what.as_str())
+        && !hotkey::ACTIONS.contains(&what.as_str())
+    {
+        return Err(format!("no shortcut target called {what}"));
     }
 
     let previous = state.settings.lock().unwrap().clone();
@@ -838,6 +844,14 @@ fn set_shortcut(
         },
     );
     Ok(s.clone())
+}
+
+/// The version this launch replaced, if this is the first launch since an
+/// update. Read once by the page to offer "what changed"; launches that did
+/// not follow an update answer nothing.
+#[tauri::command]
+fn updated_from(state: tauri::State<'_, AppState>) -> Option<String> {
+    state.updated_from.lock().unwrap().clone()
 }
 
 /// Record that the first-run walkthrough is finished — or that it should be
@@ -904,6 +918,54 @@ pub(crate) fn toggle_window(app: &tauri::AppHandle) {
     } else {
         show_window(app);
     }
+}
+
+/// Step every output's volume by `delta`, remembering the result.
+///
+/// Every output rather than one: the shortcut is "the room, louder", and a
+/// keystroke cannot name a device. Each output moves by the same absolute
+/// step, so their balance — set on the Audio page — is preserved rather than
+/// stretched.
+pub(crate) fn nudge_outputs(app: &tauri::AppHandle, delta: f32) {
+    let state = app.state::<AppState>();
+    let slot = state.engine.lock().unwrap();
+    let Some(engine) = slot.as_ref() else { return };
+
+    for t in engine.targets() {
+        let gain = (t.gain + delta).clamp(0.0, 2.0);
+        if let Ok(info) = engine.configure_target(&t.name, Some(gain), None, None) {
+            let mut s = state.settings.lock().unwrap();
+            s.target_settings.entry(t.name).or_default().gain = info.gain;
+        }
+    }
+    drop(slot);
+    let s = state.settings.lock().unwrap().clone();
+    let _ = settings::save(app, &s);
+}
+
+/// One keystroke for silence: if anything is audible, mute everything; if
+/// all of it is muted, bring it all back. The half-and-half case reads as
+/// "some sound is on", and the press means "make it stop".
+pub(crate) fn toggle_mute_all(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let slot = state.engine.lock().unwrap();
+    let Some(engine) = slot.as_ref() else { return };
+
+    let targets = engine.targets();
+    let mute = targets.iter().any(|t| !t.muted);
+    for t in &targets {
+        if engine.configure_target(&t.name, None, Some(mute), None).is_ok() {
+            let mut s = state.settings.lock().unwrap();
+            s.target_settings.entry(t.name.clone()).or_default().muted = mute;
+        }
+    }
+    drop(slot);
+    let s = state.settings.lock().unwrap().clone();
+    let _ = settings::save(app, &s);
+    app.state::<appinfo::AppInfo>().record(
+        "audio",
+        if mute { "Outputs muted by shortcut" } else { "Outputs unmuted by shortcut" },
+    );
 }
 
 /// Attach devices that appear while audio is routing, when asked to.
@@ -993,7 +1055,7 @@ const APP_NAME: &str = "Audio MultiOut";
 
 /// Keep the tray tooltip describing what is actually happening, so the app is
 /// legible while its window is hidden.
-fn refresh_tray(app: &tauri::AppHandle) {
+pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
     let audio = {
         let slot = state.engine.lock().unwrap();
@@ -1010,6 +1072,11 @@ fn refresh_tray(app: &tauri::AppHandle) {
         None => parts.push("audio off".to_string()),
     }
     parts.push(if keys_on { "keys on" } else { "keys off" }.to_string());
+    // News belongs where somebody hovering the tray will read it; the page
+    // says the same thing in more words when it is open.
+    if let Some(v) = update::pending(app) {
+        parts.push(format!("v{v} available"));
+    }
     let text = format!("{APP_NAME} — {}", parts.join(", "));
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(&text));
@@ -1075,6 +1142,7 @@ pub fn run() {
             set_settings,
             set_onboarded,
             set_shortcut,
+            updated_from,
             setup::setup_status,
             setup::setup_apply,
             setup::reveal_path,
@@ -1165,8 +1233,28 @@ pub fn run() {
             multiout_engine::boost_process();
 
             let handle = app.handle().clone();
-            let saved = settings::load(&handle);
+            let mut saved = settings::load(&handle);
+
+            // The first launch after an update knows what it updated from,
+            // for exactly one launch: the stamp is rewritten immediately, so
+            // a crash later cannot make the banner a permanent fixture.
+            let current_version = env!("CARGO_PKG_VERSION");
+            let updated_from = (!saved.last_run_version.is_empty()
+                && saved.last_run_version != current_version)
+                .then(|| saved.last_run_version.clone());
+            if saved.last_run_version != current_version {
+                saved.last_run_version = current_version.to_string();
+                let _ = settings::save(&handle, &saved);
+            }
+            *app.state::<AppState>().updated_from.lock().unwrap() = updated_from;
+
             *app.state::<AppState>().settings.lock().unwrap() = saved.clone();
+
+            // The copy that lives in the tray still hears about releases.
+            std::thread::Builder::new().name("update-watch".into()).spawn({
+                let handle = handle.clone();
+                move || update::watch_for_updates(handle)
+            })?;
 
             // A room's jitter buffer is upstream of the speaker's own, and the
             // drift correction can only steer on what it can see. This is what

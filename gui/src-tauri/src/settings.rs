@@ -61,6 +61,12 @@ pub struct Settings {
     /// nothing here ever touches the network unless a button was pressed.
     #[serde(default = "yes")]
     pub check_updates: bool,
+    /// The version that wrote this file last, so the first launch after an
+    /// update can say what changed. Empty in a file from before the field
+    /// existed — indistinguishable from a fresh install, which errs the right
+    /// way: no banner rather than a wrong one.
+    #[serde(default)]
+    pub last_run_version: String,
     /// Add a device to the running outputs the moment Windows publishes it.
     ///
     /// Off unless asked for: a headset plugged in to take a call should not
@@ -127,6 +133,7 @@ impl Default for Settings {
             rendezvous_server: String::new(),
             check_updates: yes(),
             auto_attach: false,
+            last_run_version: String::new(),
             toggle_hotkey: default_toggle_hotkey(),
             page_hotkeys: BTreeMap::new(),
             mini_x: None,

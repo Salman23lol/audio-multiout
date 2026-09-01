@@ -71,6 +71,9 @@ const S = {
   update: null,
   // Which step of downloading-and-running the installer is in force, or null.
   installStage: null,
+  // The version this launch replaced, on the first launch after an update.
+  // Cleared when the banner is dismissed; gone on its own by the next launch.
+  updatedFrom: null,
   updateBusy: false,
   updateError: null,
   profileIndex: 0,
@@ -1059,6 +1062,26 @@ function keyDetail() {
 
 function viewDashboard() {
   const v = document.createDocumentFragment();
+
+  // The one launch that follows an update says so, once, dismissibly. The
+  // notes themselves live on the About page, which already knows how to
+  // fetch and show them.
+  if (S.updatedFrom) {
+    const bar = h("div", "msg ok whats-new");
+    bar.append(h("span", null,
+      `Updated: ${S.updatedFrom} → ${S.stats.version || "this version"}.`));
+    bar.append(btn("btn sm", "What changed", () => {
+      S.updatedFrom = null;
+      S.view = "about";
+      checkUpdates(true);
+      render();
+    }, "cloud", 13));
+    bar.append(btn("btn sm", "Dismiss", () => {
+      S.updatedFrom = null;
+      render();
+    }));
+    v.append(bar);
+  }
 
   const head = h("div", "page-head");
   head.append(h("h1", null, "Dashboard"));
@@ -3204,6 +3227,9 @@ function viewActivity() {
 /// cancels, Backspace turns one off.
 const SHORTCUT_TARGETS = [
   ["toggle", "Show or hide the window", "Works from anywhere, even with the window in the tray."],
+  ["volume-up", "Outputs louder", "Every routed output up 5%, keeping their balance."],
+  ["volume-down", "Outputs quieter", null],
+  ["mute", "Mute or unmute all outputs", null],
   ["dashboard", "Open Dashboard", null],
   ["audio", "Open Audio", null],
   ["equalizer", "Open Equaliser", null],
@@ -6339,6 +6365,11 @@ async function boot() {
     checkUpdates(true).catch(() => {});
   }
 
+  // First launch since an update: the dashboard offers "what changed" once.
+  invoke("updated_from").then((v) => {
+    if (v) { S.updatedFrom = `v${v}`; render(); }
+  }).catch(() => {});
+
   const ev = window.__TAURI__ && window.__TAURI__.event;
   if (ev) {
     await ev.listen("window-visible", (e) => setWindowVisible(!!e.payload));
@@ -6361,6 +6392,15 @@ async function boot() {
     await ev.listen("update-stage", (e) => {
       S.installStage = String(e.payload || "") || null;
       render();
+    });
+    // The backend checks on a timer for the copy that lives in the tray;
+    // when it finds one and this window happens to be open, the sidebar dot
+    // and status bar should not wait for the next manual check to agree.
+    await ev.listen("update-found", (e) => {
+      if (e.payload && typeof e.payload === "object") {
+        S.update = e.payload;
+        render();
+      }
     });
   }
 }

@@ -39,10 +39,20 @@ pub const PAGES: &[&str] = &[
     "settings",
 ];
 
+/// Things a shortcut can do that are not opening a page.
+///
+/// Volume from the keyboard is the reason this app has global shortcuts at
+/// all for half its users: the media keys already talk to the *player*, and
+/// nothing talked to the outputs.
+pub const ACTIONS: &[&str] = &["volume-up", "volume-down", "mute"];
+
 /// What one registered combination does when pressed.
 enum Act {
     ToggleWindow,
     OpenPage(String),
+    VolumeUp,
+    VolumeDown,
+    MuteAll,
 }
 
 /// One combination, parsed and ready to register.
@@ -142,12 +152,16 @@ pub fn apply_settings(
         if combo.trim().is_empty() {
             continue;
         }
-        if !PAGES.contains(&page.as_str()) {
-            // A settings file from a build that had a page this one does not.
-            // Not worth failing over; it simply cannot be opened here.
-            continue;
-        }
-        add(combo, Act::OpenPage(page.clone()), page.clone());
+        let act = match page.as_str() {
+            "volume-up" => Act::VolumeUp,
+            "volume-down" => Act::VolumeDown,
+            "mute" => Act::MuteAll,
+            p if PAGES.contains(&p) => Act::OpenPage(page.clone()),
+            // A settings file from a build that had a target this one does
+            // not. Not worth failing over; it simply cannot act here.
+            _ => continue,
+        };
+        add(combo, act, page.clone());
     }
 
     // Two shortcuts on one combination would race at Windows' arbitration and
@@ -285,6 +299,11 @@ fn hotkey_thread(
                 crate::show_window(app);
                 let _ = app.emit("show-view", page.clone());
             }
+            // Five percent a press: small enough to land on a level, large
+            // enough that holding the combination gets somewhere.
+            Act::VolumeUp => crate::nudge_outputs(app, 0.05),
+            Act::VolumeDown => crate::nudge_outputs(app, -0.05),
+            Act::MuteAll => crate::toggle_mute_all(app),
         }
     }
     for (id, _) in &held {
