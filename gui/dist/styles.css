@@ -3007,3 +3007,19 @@ body.mini { background: var(--panel); }
   letter-spacing: 0.1em;
   color: var(--text-faint);
 }
+
+/* ------------------------------------------------------------- polish
+   Same look, a little calmer: softer edges, more breathing room, and quick
+   hover feedback. Nothing here changes layout or colour choices. */
+:root { --radius: 12px; --radius-sm: 8px; }
+.main { padding: 30px 36px 36px; }
+.page-head { margin-bottom: 22px; }
+.panel { border-color: var(--line-soft); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02) inset; }
+.panel-head { padding: 14px 18px; }
+.panel-body { padding: 16px 18px; }
+.nav-item { padding: 9px 12px; transition: background-color 0.12s, color 0.12s; }
+.nav-item svg { transition: color 0.12s; }
+.btn, .chip, .icon-btn, .switch { transition: background-color 0.12s, border-color 0.12s, color 0.12s; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition: none !important; }
+}

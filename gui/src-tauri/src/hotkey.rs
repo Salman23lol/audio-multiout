@@ -19,7 +19,10 @@ use std::sync::mpsc;
 use tauri::{Emitter, Manager};
 
 /// The show/hide combination applied when nothing has been chosen yet.
-pub const DEFAULT_COMBO: &str = "Ctrl+Alt+M";
+pub const DEFAULT_COMBO: &str = "Alt+W";
+
+/// The default before Alt+W; a settings file still holding it is moved over.
+pub const OLD_DEFAULT_COMBO: &str = "Ctrl+Alt+M";
 
 /// The pages a shortcut may open, by the ids the interface routes on.
 ///

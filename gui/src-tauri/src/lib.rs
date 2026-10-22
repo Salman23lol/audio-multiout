@@ -1041,9 +1041,27 @@ fn watch_for_new_devices(app: &tauri::AppHandle) {
         }
 
         let state = app.state::<AppState>();
-        if !state.settings.lock().unwrap().auto_attach {
-            continue; // still tracked, so flipping the switch on later is clean
+        let (auto_attach, auto_mirror, saved_targets) = {
+            let s = state.settings.lock().unwrap();
+            (s.auto_attach, s.auto_mirror, s.targets.clone())
+        };
+
+        // Nothing routing yet — typically a headset that connected after the
+        // app launched at boot. Start the saved setup now that it is here.
+        if state.engine.lock().unwrap().is_none() {
+            if auto_mirror && fresh.iter().any(|n| saved_targets.contains(n)) {
+                let s = state.settings.lock().unwrap().clone();
+                auto_start(app, &s);
+            }
+            continue;
         }
+
+        // A device the user already chose always comes back; an unknown one
+        // only joins when auto-attach is on.
+        let fresh: Vec<&String> = fresh
+            .into_iter()
+            .filter(|n| auto_attach || saved_targets.contains(n))
+            .collect();
 
         for name in fresh {
             // The saved per-device volume applies from the first sample: a
@@ -1131,6 +1149,9 @@ pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
 /// Resume the saved setup at launch. Best effort: if a remembered device is
 /// gone, mirror to whatever is left rather than failing to start at all.
 fn auto_start(app: &tauri::AppHandle, s: &Settings) {
+    if app.state::<AppState>().engine.lock().unwrap().is_some() {
+        return;
+    }
     let Ok(entries) = devices::output_devices() else {
         return;
     };
@@ -1349,8 +1370,21 @@ pub fn run() {
                 show_window(&handle);
             }
 
+            // At boot, Bluetooth and USB headsets often appear seconds after
+            // the app does. Keep trying for two minutes rather than giving up
+            // on the first enumeration.
             if saved.auto_mirror {
-                auto_start(&handle, &saved);
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        let s = handle.state::<AppState>().settings.lock().unwrap().clone();
+                        auto_start(&handle, &s);
+                        if handle.state::<AppState>().engine.lock().unwrap().is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    }
+                });
             }
 
             // The keyboard mapper is independent of the audio module: it

@@ -201,7 +201,12 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
     let Ok(text) = std::fs::read_to_string(&p) else {
         return Settings::default();
     };
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
+    let mut s: Settings =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    if s.toggle_hotkey == crate::hotkey::OLD_DEFAULT_COMBO {
+        s.toggle_hotkey = crate::hotkey::DEFAULT_COMBO.to_string();
+    }
+    s
 }
 
 pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {

@@ -56,6 +56,9 @@ pub struct EqSettings {
     /// Low shelf under the bass.
     #[serde(default)]
     pub bass_boost: f32,
+    /// 8D: the sound circles slowly around the listener's head.
+    #[serde(default)]
+    pub rotation: f32,
 
     /// Automatically pull the level down by the largest boost in the chain.
     ///
@@ -85,6 +88,7 @@ impl Default for EqSettings {
             surround: 0.0,
             dynamic_boost: 0.0,
             bass_boost: 0.0,
+            rotation: 0.0,
             auto_headroom: true,
         }
     }
@@ -102,13 +106,14 @@ impl EqSettings {
             && self.effects().iter().all(|e| *e < 0.01)
     }
 
-    fn effects(&self) -> [f32; 5] {
+    fn effects(&self) -> [f32; 6] {
         [
             self.clarity,
             self.ambience,
             self.surround,
             self.dynamic_boost,
             self.bass_boost,
+            self.rotation,
         ]
     }
 
@@ -130,6 +135,7 @@ impl EqSettings {
             surround: clamp_effect(self.surround),
             dynamic_boost: clamp_effect(self.dynamic_boost),
             bass_boost: clamp_effect(self.bass_boost),
+            rotation: clamp_effect(self.rotation),
             auto_headroom: self.auto_headroom,
         }
     }
@@ -621,6 +627,10 @@ pub struct Processor {
     /// Side-signal multiplier: 1.0 leaves the image alone.
     width: f32,
     preamp: f32,
+    /// 8D depth, 0..1, and where in its circle the sound is.
+    rotation: f32,
+    phase: f32,
+    phase_step: f32,
     channels: usize,
     bypass: bool,
 }
@@ -671,6 +681,10 @@ impl Processor {
             },
             // The user's preamp, plus whatever headroom the boosts need.
             preamp: 10f32.powf((s.preamp_db + s.headroom_db()) / 20.0),
+            rotation: if channels == 2 { s.rotation / MAX_EFFECT } else { 0.0 },
+            phase: 0.0,
+            // One trip around the head every eight seconds.
+            phase_step: std::f32::consts::TAU / (8.0 * fs.max(1.0)),
             channels,
             bypass,
         }
@@ -727,6 +741,23 @@ impl Processor {
                 let side = (l - r) * 0.5 * self.width;
                 frame[0] = mid + side;
                 frame[1] = mid - side;
+            }
+
+            // 4b. 8D: pan the centre of the mix around the head with an
+            //     equal-power law, keeping the side signal where it was.
+            if frame.len() == 2 && self.rotation > 0.0 {
+                let (l, r) = (frame[0], frame[1]);
+                let mid = (l + r) * 0.5;
+                let side = (l - r) * 0.5;
+                let pan = self.rotation * self.phase.sin();
+                let a = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                let s2 = std::f32::consts::SQRT_2;
+                frame[0] = mid * a.cos() * s2 + side;
+                frame[1] = mid * a.sin() * s2 - side;
+                self.phase += self.phase_step;
+                if self.phase > std::f32::consts::TAU {
+                    self.phase -= std::f32::consts::TAU;
+                }
             }
 
             // 5. Anything above can overshoot. Duck it smoothly rather than

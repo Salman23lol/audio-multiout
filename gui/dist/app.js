@@ -615,12 +615,8 @@ const NAV = [
   { id: "audio", label: "Audio", icon: "speaker" },
   { id: "equalizer", label: "Equaliser", icon: "sliders" },
   { id: "apps", label: "Apps", icon: "apps" },
-  { id: "rooms", label: "Network Rooms", icon: "monitor" },
   { id: "keyboard", label: "Keyboard", icon: "keyboard" },
   { id: "cursors", label: "Cursors", icon: "pointer" },
-  { sep: true },
-  { id: "profiles", label: "Profiles", icon: "profiles" },
-  { id: "activity", label: "Activity Log", icon: "log" },
   { sep: true },
   { id: "settings", label: "Settings", icon: "gear" },
   { id: "setup", label: "Setup", icon: "install" },
@@ -2010,6 +2006,9 @@ const EQ_LIBRARY = {
                   gains: [3, 2, 1, 0, 0, 0, 1, 2, 3, 3], ambience: 3 },
   Rock:         { why: "Drums and cymbals, with the mids stepped back.",
                   gains: [5, 4, 2, 0, -1, 0, 2, 4, 4, 3], dynamic_boost: 3 },
+  "8D":         { why: "The music circles around your head. Use headphones.",
+                  gains: [3, 2, 0, 0, 0, 0, 1, 2, 2, 1],
+                  rotation: 8, ambience: 4, surround: 3 },
 };
 
 /// Turn a library entry into a complete `EqSettings`, so nothing is inherited
@@ -2043,6 +2042,7 @@ const EQ_EFFECTS = [
   ["surround", "Surround Sound", "Widens the stereo image. Needs stereo material — centred or mono audio has nothing to widen."],
   ["dynamic_boost", "Dynamic Boost", "Brings quiet passages up toward the loud."],
   ["bass_boost", "Bass Boost", "A shelf under the low end."],
+  ["rotation", "8D Audio", "Circles the sound slowly around your head. Best on headphones."],
 ];
 
 /* ============================================ the Equaliser page ========= */
@@ -6215,7 +6215,6 @@ const VIEWS = {
   mixer: viewAudio,
   device: viewAudio,
   apps: viewApps,
-  rooms: viewRooms,
   keyboard: viewKeyboard,
   // Mapper, Macros, Layers and Tap & Hold are one page now; old links still
   // land on it rather than falling through to the dashboard.
@@ -6223,8 +6222,6 @@ const VIEWS = {
   macros: viewKeyboard,
   layers: viewKeyboard,
   taphold: viewKeyboard,
-  profiles: viewProfiles,
-  activity: viewActivity,
   settings: viewSettings,
   setup: viewSetup,
   uninstall: viewUninstall,
