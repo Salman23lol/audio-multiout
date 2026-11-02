@@ -1,6 +1,6 @@
 # Audio MultiOut — rebuild plan
 
-Written 2026-10-31. Status: **Phase 0 done, Phase 1 code done — reboot checklist pending.**
+Written 2026-10-31. Status: **Phases 0–2 done (0.6.0). Phase 1 reboot checklist still to confirm on real restarts.**
 
 ## Progress
 
@@ -55,6 +55,14 @@ The saved setup on the dev machine is `CABLE Input (VB-Audio Virtual Cable)` →
 | 4 | **The device watcher only resumes for known names**, and only by polling every 3 s. | `lib.rs` `watch_for_new_devices` |
 | 5 | **No persistent log.** Failures at boot leave no trace to diagnose. | `appinfo.rs` (in-memory only) |
 | 6 | **A second app competes for the same job.** `D:\Random\MultiAudio` (the earlier C++ port) is also registered in `HKCU\...\Run` with the same source and target. | registry |
+
+**2026-11-02 · 0.6.0** — Phase 2 done: new interface in `gui/web` (React +
+TypeScript + Vite + Tailwind + Motion). One theme with light/dark, font choice
+Metrophobic or Red Hat Display. Pages: Home, Audio, Equaliser, Keyboard (full
+100% board), Cursors (with preview), Settings, About, welcome, mini panel.
+Apps, Network Rooms, Setup and Uninstall screens dropped at the user's request
+(their Rust commands remain). Releases publish to Prod Cloud via
+`scripts/release.ps1`.
 
 ## Decision: target stack
 

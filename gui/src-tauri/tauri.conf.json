@@ -1,20 +1,30 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Audio MultiOut",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "identifier": "com.audiomultiout.app",
   "build": {
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../web",
+      "wait": false
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../web"
+    }
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "title": "Audio MultiOut",
-        "width": 1520,
-        "height": 950,
-        "minWidth": 1040,
-        "minHeight": 680,
+        "width": 1280,
+        "height": 820,
+        "minWidth": 980,
+        "minHeight": 640,
         "resizable": true,
         "visible": false,
         "decorations": false,
@@ -27,7 +37,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["msi", "nsis"],
+    "targets": [
+      "msi",
+      "nsis"
+    ],
     "icon": [
       "icons/multiout-32.png",
       "icons/multiout-128.png",

@@ -1,0 +1,137 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+/* Shapes returned by the Rust commands (gui/src-tauri/src). */
+
+export type Device = { index: number; name: string; is_default: boolean; detail: string; is_cable: boolean };
+export type Level = {
+  name: string; gain_pct: number; muted: boolean; delay_ms: number; detail: string;
+  gain: number; peak: number; db: number | null; underruns: number; rate_converted: boolean;
+};
+export type Status = {
+  running: boolean; source_name: string | null; source_detail: string | null; latency_ms: number | null;
+  source_peak: number; source_db: number | null; fault: string | null; state: string; wanted: boolean;
+  dropped: number; gaps: number; levels: Level[];
+};
+export type Eq = {
+  enabled: boolean; preamp_db: number; gains_db: number[];
+  clarity: number; ambience: number; surround: number; dynamic_boost: number; bass_boost: number; rotation: number;
+  auto_headroom: boolean;
+};
+export type TargetSetting = { gain: number; muted: boolean; delay_ms: number; eq?: Eq };
+export type Settings = {
+  source: string | null; targets: string[]; latency_ms: number;
+  start_with_windows: boolean; auto_mirror: boolean; start_hidden: boolean;
+  theme: string; eq: Eq; eq_presets: Record<string, Eq>; onboarded: boolean;
+  target_settings: Record<string, TargetSetting>; check_updates: boolean; auto_attach: boolean;
+  toggle_hotkey: string; page_hotkeys: Record<string, string>;
+};
+export type Stats = { uptime: string; memory_mb: number; cpu_percent: number; version: string };
+export type LogEvent = { at: string; kind: string; text: string };
+
+export type Action =
+  | { kind: "key"; key: string; ctrl?: boolean; shift?: boolean; alt?: boolean; win?: boolean }
+  | { kind: "text"; text: string }
+  | { kind: "block" };
+export type Remap = { from: string; to: Action; on_double: Action | null; enabled: boolean };
+export type Layer = { name: string; trigger: string; tap_sends_original: boolean; tap_action: Action | null; remaps: Remap[]; enabled: boolean };
+export type Profile = { name: string; apps: string[]; remaps: Remap[]; layers: Layer[]; enabled: boolean };
+export type KeyConfig = { enabled: boolean; profiles: Profile[]; double_tap_ms: number };
+export type KeysStatus = {
+  running: boolean; foreground: string | null; profile: string | null; layers: string[];
+  remapped: number; pressed: string[]; seen: number; rehooks: number;
+};
+
+export type CursorRole = { key: string; name: string; detail: string; path: string; file: string; available: boolean };
+export type CursorScheme = {
+  name: string; source: "user" | "windows"; active: boolean; defined: number; available: number;
+  missing: string[]; healthy: boolean; roles: CursorRole[];
+};
+export type CursorLibrary = { active: string; schemes: CursorScheme[]; snapshots: number; snapshot_dir: string };
+
+export type Asset = { name: string; url: string; size_mb: number; size: number; sha256: string | null };
+export type Release = { tag: string; version: string; name: string; url: string; published: string; download: Asset | null };
+export type UpdateCheck = { current: string; latest: Release | null; newer: boolean; at: string };
+
+export type RoomsState = {
+  can_host: boolean;
+  hosting: { room: string; receivers: unknown[] } | null;
+  listening: { room: string; state: string; muted: boolean; device: string } | null;
+};
+
+/* Commands. Argument names are camelCase on this side; Tauri maps them. */
+
+const call = <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
+
+export const api = {
+  listDevices: () => call<Device[]>("list_devices"),
+  status: () => call<Status>("status"),
+  start: (source: string, targets: { name: string; gain: number }[], latencyMs: number) =>
+    call("start", { req: { source, targets, latency_ms: latencyMs } }),
+  stop: () => call<void>("stop"),
+  addTarget: (name: string) => call("add_target", { name }),
+  removeTarget: (name: string) => call<void>("remove_target", { name }),
+  setTargetConfig: (name: string, c: { gain?: number; muted?: boolean; delayMs?: number }) =>
+    call<void>("set_target_config", { name, gain: c.gain ?? null, muted: c.muted ?? null, delayMs: c.delayMs ?? null }),
+
+  getSettings: () => call<Settings>("get_settings"),
+  setSettings: (s: Pick<Settings, "start_with_windows" | "auto_mirror" | "start_hidden" | "check_updates" | "auto_attach">) =>
+    call<Settings>("set_settings", {
+      startWithWindows: s.start_with_windows, autoMirror: s.auto_mirror, startHidden: s.start_hidden,
+      checkUpdates: s.check_updates, autoAttach: s.auto_attach,
+    }),
+  setTheme: (theme: string) => call<void>("set_theme", { theme }),
+  setLatency: (ms: number) => call<Settings>("set_latency", { ms }),
+  setShortcut: (what: string, combo: string) => call<Settings>("set_shortcut", { what, combo }),
+  setOnboarded: (done: boolean) => call<Settings>("set_onboarded", { done }),
+
+  setEq: (eq: Eq) => call<void>("set_eq", { eq }),
+  eqResponse: (points: number, device: string | null) => call<[number, number][]>("eq_response", { points, device }),
+  saveEqPreset: (name: string) => call<string[]>("save_eq_preset", { name }),
+  deleteEqPreset: (name: string) => call<string[]>("delete_eq_preset", { name }),
+  applyEqPreset: (name: string) => call<Eq>("apply_eq_preset", { name }),
+  setTargetEq: (name: string, eq: Eq | null) => call<void>("set_target_eq", { name, eq }),
+
+  keysConfig: () => call<KeyConfig>("keys_config"),
+  keysSave: (config: KeyConfig) => call<void>("keys_save", { config }),
+  keysStatus: () => call<KeysStatus>("keys_status"),
+  keysAvailable: () => call<string[]>("keys_available"),
+
+  cursorSchemes: () => call<CursorLibrary>("cursor_schemes"),
+  cursorActivate: (name: string) => call<string>("cursor_activate", { name }),
+  cursorReset: () => call<string>("cursor_reset"),
+  cursorRestore: () => call<string>("cursor_restore"),
+  cursorPreview: (path: string, size: number) => call<string>("cursor_preview", { path, size }),
+
+  appStats: () => call<Stats>("app_stats"),
+  activityLog: () => call<LogEvent[]>("activity_log"),
+  openAudioLog: () => call<void>("open_audio_log"),
+
+  checkUpdate: () => call<UpdateCheck>("check_update"),
+  lastUpdateCheck: () => call<UpdateCheck | null>("last_update_check"),
+  installUpdate: () => call<void>("install_update"),
+  openRelease: () => call<void>("open_release"),
+  openLink: (what: string) => call<void>("open_link", { what }),
+  updatedFrom: () => call<string | null>("updated_from"),
+
+  roomsState: () => call<RoomsState>("rooms_state"),
+  openMainWindow: (view: string | null) => call<void>("open_main_window", { view }),
+  setMiniPosition: (x: number, y: number) => call<void>("set_mini_position", { x, y }),
+  stopHosting: () => call<void>("stop_hosting"),
+  leaveRoom: () => call<void>("leave_room"),
+  setRoomVolume: (gain: number | null, muted: boolean | null) => call<void>("set_room_volume", { gain, muted }),
+
+  winMinimize: () => call<void>("win_minimize"),
+  winToggleMaximize: () => call<void>("win_toggle_maximize"),
+  winHide: () => call<void>("win_hide"),
+  quit: () => call<void>("quit"),
+};
+
+export function on<T>(event: string, fn: (payload: T) => void): () => void {
+  let un: UnlistenFn | null = null;
+  let dead = false;
+  listen<T>(event, (e) => fn(e.payload)).then((u) => (dead ? u() : (un = u)));
+  return () => { dead = true; un?.(); };
+}
+
+export const errText = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : String(e));

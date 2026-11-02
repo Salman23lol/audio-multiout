@@ -48,7 +48,7 @@ function Get-Version {
 function Invoke-ProdCloud([string]$Path, $Body, [string]$Token) {
     $json = $Body | ConvertTo-Json -Depth 6 -Compress
     try {
-        return Invoke-RestMethod -Method Post -Uri "$Base$Path" -ContentType 'application/json' `
+        return Invoke-RestMethod -Method Post -Uri "$Base$Path" -ContentType 'application/json' -TimeoutSec 60 `
             -Headers @{ authorization = "Bearer $Token" } -Body ([Text.Encoding]::UTF8.GetBytes($json))
     } catch {
         $msg = $_.ErrorDetails.Message
@@ -88,7 +88,8 @@ foreach ($f in $files) {
 
 # ---- publish to Prod Cloud ---------------------------------------------------
 $token = Get-Token
-$who = Invoke-RestMethod -Uri "$Base/api/apps/whoami" -Headers @{ authorization = "Bearer $token" }
+Write-Host 'Checking the Prod Cloud account'
+$who = Invoke-RestMethod -Uri "$Base/api/apps/whoami" -Headers @{ authorization = "Bearer $token" } -TimeoutSec 60
 if (-not $who.googleConnected) {
     throw "Google is not connected for '$($who.username)'. Open $Base/cloud and press 'Connect Google account', then run this again."
 }
@@ -104,7 +105,7 @@ foreach ($f in $files) {
 
     # Raw bytes straight to Google. curl sets content-length from the file.
     $answer = & curl.exe --silent --show-error --fail-with-body --ssl-revoke-best-effort `
-        -X PUT --upload-file $path -H "content-length: $size" $session.uploadUrl
+        --max-time 900 -X PUT --upload-file $path -H "content-length: $size" $session.uploadUrl
     if ($LASTEXITCODE -ne 0) { throw "upload of $($f.To) to Google failed: $answer" }
     $id = ($answer | Out-String | ConvertFrom-Json).id
     if (-not $id) { throw "Google did not return a file id for $($f.To)" }
@@ -112,11 +113,19 @@ foreach ($f in $files) {
     $published += @{ id = $id; name = $f.To; size = $size; sha256 = $sha }
 }
 
+Write-Host 'Publishing the release'
 $result = Invoke-ProdCloud '/api/apps/release' @{ app = $Slug; version = $version; files = $published } $token
 if (-not $result.ok) { throw "release was not accepted: $($result | ConvertTo-Json -Compress)" }
 
-# Read it back the way the app does.
-$latest = Invoke-RestMethod "$Base/api/apps/get/$($who.username)/$Slug/latest"
+# Read it back the way the app does. The feed is cached at the edge, so a
+# read straight after publishing can still show the previous version; ask
+# with a cache-busting query for up to two minutes.
+$latest = $null
+for ($i = 0; $i -lt 12; $i++) {
+    $latest = Invoke-RestMethod "$Base/api/apps/get/$($who.username)/$Slug/latest?t=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())" -TimeoutSec 60
+    if ($latest.version -eq $version) { break }
+    Start-Sleep -Seconds 10
+}
 Write-Host "Published $Slug $($latest.version):"
 $latest.files | ForEach-Object { Write-Host ("  {0}  {1} bytes  {2}" -f $_.name, $_.size, $_.sha256) }
 if ($latest.version -ne $version) { throw "feed reports $($latest.version), expected $version" }

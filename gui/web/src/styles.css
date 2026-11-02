@@ -1,0 +1,139 @@
+/* Hallmark · macrostructure: app shell (rail + stage) · tone: bold-playful, calm
+ * genre: playful · theme: custom "warm studio" · anchor hue: 28 (coral) · secondary: 265 (violet)
+ * fonts: Metrophobic | Red Hat Display (user choice) + JetBrains Mono for numbers
+ */
+@import "tailwindcss";
+@import "@fontsource/metrophobic/400.css";
+@import "@fontsource-variable/red-hat-display/wght.css";
+@import "@fontsource-variable/jetbrains-mono/wght.css";
+
+@custom-variant dark (&:where([data-mode="dark"], [data-mode="dark"] *));
+
+/* One theme, two modes. Every colour in the app is one of these. */
+:root {
+  --paper: oklch(97.6% 0.012 75);
+  --paper-2: oklch(94.6% 0.016 70);
+  --card: oklch(99.4% 0.005 75);
+  --sunk: oklch(92.4% 0.018 70);
+  --ink: oklch(24% 0.03 285);
+  --ink-2: oklch(45% 0.025 285);
+  --ink-3: oklch(60% 0.02 285);
+  --rule: oklch(89% 0.016 70);
+  --accent: oklch(66% 0.19 28);
+  --accent-2: oklch(58% 0.19 285);
+  --accent-ink: oklch(99% 0.01 28);
+  --accent-soft: oklch(93% 0.05 30);
+  --violet-soft: oklch(93% 0.04 285);
+  --good: oklch(64% 0.15 152);
+  --good-soft: oklch(94% 0.05 152);
+  --warn: oklch(74% 0.15 75);
+  --warn-soft: oklch(95% 0.06 80);
+  --bad: oklch(58% 0.2 25);
+  --bad-soft: oklch(94% 0.04 25);
+  --focus: oklch(58% 0.19 285);
+  --shadow: 0 1px 0 oklch(30% 0.03 285 / 0.04), 0 8px 24px -12px oklch(30% 0.05 285 / 0.18);
+  --shadow-lift: 0 2px 0 oklch(30% 0.03 285 / 0.05), 0 18px 40px -16px oklch(30% 0.06 285 / 0.28);
+  --font-display: "Metrophobic", "Red Hat Display Variable", system-ui, sans-serif;
+  --font-body: "Metrophobic", "Red Hat Display Variable", system-ui, sans-serif;
+  color-scheme: light;
+}
+:root[data-font="redhat"] {
+  --font-display: "Red Hat Display Variable", system-ui, sans-serif;
+  --font-body: "Red Hat Display Variable", system-ui, sans-serif;
+}
+:root[data-mode="dark"] {
+  --paper: oklch(19% 0.022 285);
+  --paper-2: oklch(22.5% 0.026 285);
+  --card: oklch(25% 0.028 285);
+  --sunk: oklch(16.5% 0.02 285);
+  --ink: oklch(95% 0.012 75);
+  --ink-2: oklch(76% 0.02 285);
+  --ink-3: oklch(60% 0.022 285);
+  --rule: oklch(32% 0.028 285);
+  --accent: oklch(72% 0.17 32);
+  --accent-2: oklch(72% 0.15 285);
+  --accent-ink: oklch(20% 0.03 285);
+  --accent-soft: oklch(33% 0.07 30);
+  --violet-soft: oklch(32% 0.06 285);
+  --good: oklch(74% 0.15 152);
+  --good-soft: oklch(31% 0.06 152);
+  --warn: oklch(80% 0.14 80);
+  --warn-soft: oklch(33% 0.06 80);
+  --bad: oklch(70% 0.17 25);
+  --bad-soft: oklch(32% 0.07 25);
+  --focus: oklch(74% 0.15 285);
+  --shadow: 0 1px 0 oklch(0% 0 0 / 0.25), 0 10px 28px -14px oklch(0% 0 0 / 0.6);
+  --shadow-lift: 0 2px 0 oklch(0% 0 0 / 0.3), 0 20px 44px -16px oklch(0% 0 0 / 0.7);
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-paper-2: var(--paper-2);
+  --color-card: var(--card);
+  --color-sunk: var(--sunk);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-rule: var(--rule);
+  --color-accent: var(--accent);
+  --color-accent-2: var(--accent-2);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-soft: var(--accent-soft);
+  --color-violet-soft: var(--violet-soft);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-focus: var(--focus);
+  --font-display: var(--font-display);
+  --font-sans: var(--font-body);
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+  --radius-card: 22px;
+  --radius-pill: 999px;
+  --shadow-card: var(--shadow);
+  --shadow-lift: var(--shadow-lift);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+html, body, #root { height: 100%; }
+html, body { overflow-x: clip; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  transition: background-color 240ms var(--ease-out), color 240ms var(--ease-out);
+}
+h1, h2, h3 { font-family: var(--font-display); font-style: normal; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+:root:not([data-font="redhat"]) h1, :root:not([data-font="redhat"]) h2, :root:not([data-font="redhat"]) h3 { font-weight: 400; }
+input, select, textarea, button { font: inherit; color: inherit; }
+input, textarea { user-select: text; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.tnum { font-variant-numeric: tabular-nums; }
+.drag { app-region: drag; -webkit-app-region: drag; }
+.no-drag { app-region: no-drag; -webkit-app-region: no-drag; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--rule); border-radius: 10px; border: 3px solid var(--paper); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* The live dot: one pulse ring, no glow. */
+@keyframes ping { 0% { transform: scale(1); opacity: .55 } 80%, 100% { transform: scale(2.6); opacity: 0 } }
+.ping::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: currentColor; animation: ping 1.8s var(--ease-out) infinite; }
+
+/* Slow drifting blobs behind the hero cards. */
+@keyframes drift { 0%,100% { transform: translate(0,0) scale(1) } 50% { transform: translate(6%, -8%) scale(1.08) } }
+.blob { position: absolute; border-radius: 50%; filter: blur(40px); opacity: .5; animation: drift 14s var(--ease-in-out) infinite; pointer-events: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 120ms !important; }
+}
+
+/* Mini panel window: transparent around a floating pill. */
+body.mini { background: transparent; }

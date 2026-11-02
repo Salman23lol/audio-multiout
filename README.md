@@ -439,18 +439,20 @@ number is not an emergency.
 
 ## Appearance
 
-Four themes, each carrying its own palette *and* its own motion — how fast
-things move, how they ease, how much they glow — plus one signature: Graphite
-squares every corner and takes no time at all, Daylight lifts surfaces under
-the pointer, Synthwave runs a scanline across the window. Midnight is the
-default.
+One theme, in light and dark. It follows Windows by default; the sun/moon
+button in the title bar or **Settings → Look** overrides it. The typeface is a
+choice of two, **Metrophobic** (default) or **Red Hat Display**, with JetBrains
+Mono for numbers so meters and timings do not jitter. All three are bundled —
+the app can start before any network is up.
 
-There was a fifth. Nord frosted every panel with a `backdrop-filter` over a
-drifting aurora, which meant each panel, the sidebar, the title bar and the
-status bar re-blurred what was behind them on every frame — 57-77% of a core
-on an idle page, more than the rest of the app put together. It was removed
-rather than watered down; a settings file still naming it falls back to
-Midnight.
+Motion is there to say what is happening: the logo's bars move while audio
+plays, output icons pulse with their level, the equaliser curve morphs as a
+band is dragged, keys light up as they are pressed. With Windows' *reduce
+motion* on, all of it collapses to short fades.
+
+**Cursors** previews a pack before applying it: every pointer in the set,
+drawn large, and a set of tiles where your real pointer turns into that pack's
+cursor on hover. Nothing changes on the PC until **Use this pack**.
 
 Nothing is drawn while the window is in the tray. Hiding a window does not
 raise the web `visibilitychange` event, so the backend announces it instead and
@@ -584,11 +586,10 @@ only (a `cdylib` overflows the MinGW export table), and the linker warns about
 `.rsrc merge failure: multiple non-default manifests` because both rustc and
 `tauri-build` supply a manifest. The build succeeds; on MSVC neither applies.
 
-The UI ships **Space Grotesk** (SIL Open Font License) as two local variable
-`.woff2` files rather than linking Google Fonts — this app can start before any
-network is up, and a UI that needs the internet to draw its own text is a bad
-trade. Being variable files, every weight from 300 to 700 is one the designer
-drew, rather than something the renderer thickens by hand.
+The interface is a React + TypeScript app in `gui/web` (Vite, Tailwind,
+Motion). `cargo tauri dev` from `gui/src-tauri` starts its dev server on
+`127.0.0.1:1420` and reloads the window on every edit; `cargo tauri build`
+builds it into `gui/dist` first. Run `npm install` in `gui/web` once.
 
 ## Limits
 

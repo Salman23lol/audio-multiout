@@ -851,6 +851,16 @@ fn set_settings(
     Ok(s.clone())
 }
 
+/// Remember the buffer depth. Takes effect the next time audio starts; a
+/// running graph is not torn down for it, because that is an audible gap.
+#[tauri::command]
+fn set_latency(app: tauri::AppHandle, state: tauri::State<'_, AppState>, ms: u32) -> Result<Settings, String> {
+    let mut s = state.settings.lock().unwrap();
+    s.latency_ms = ms.clamp(10, 2000);
+    settings::save(&app, &s)?;
+    Ok(s.clone())
+}
+
 /// Change one global shortcut — the window toggle, or a page — and put the
 /// whole set back in force. Empty turns that one off.
 ///
@@ -1105,6 +1115,7 @@ pub fn run() {
             remove_target,
             get_settings,
             set_settings,
+            set_latency,
             set_onboarded,
             set_shortcut,
             set_target_eq,
