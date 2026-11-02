@@ -15,8 +15,8 @@ export function Home({ go }: { go: (v: View) => void }) {
 
   useEffect(() => {
     const tick = () => {
-      api.keysStatus().then(setKeys).catch(() => {});
-      api.activityLog().then(setLog).catch(() => {});
+      api.keysStatus().then((k) => setKeys((p) => (JSON.stringify(p) === JSON.stringify(k) ? p : k))).catch(() => {});
+      api.activityLog().then((l) => setLog((p) => (JSON.stringify(p) === JSON.stringify(l) ? p : l))).catch(() => {});
     };
     tick();
     const t = setInterval(tick, 2000);
@@ -67,7 +67,7 @@ export function Home({ go }: { go: (v: View) => void }) {
         </div>
 
         {playing && (
-          <div className="relative mt-7 grid gap-2.5">
+          <div className="relative z-10 mt-7 grid gap-2.5">
             {status!.levels.map((l) => (
               <div key={l.name} className="flex items-center gap-3">
                 <DeviceIcon name={l.name} className="text-ink-3 size-4" />
@@ -128,6 +128,8 @@ export function Home({ go }: { go: (v: View) => void }) {
 }
 
 function BigPower({ on, onClick, disabled }: { on: boolean; onClick: () => void; disabled?: boolean }) {
+  // Both states use the card and accent tokens only, so the label stays
+  // readable in light and dark alike.
   return (
     <motion.button
       onClick={onClick}
@@ -136,14 +138,14 @@ function BigPower({ on, onClick, disabled }: { on: boolean; onClick: () => void;
       whileTap={{ scale: 0.95 }}
       transition={{ type: "spring", stiffness: 400, damping: 22 }}
       className={cx(
-        "h-14 pl-3 pr-7 rounded-pill flex items-center gap-3 text-[17px] font-medium shadow-lift disabled:opacity-45",
-        on ? "bg-ink text-paper" : "bg-accent text-accent-ink",
+        "relative z-10 h-14 pl-2 pr-7 rounded-pill flex items-center gap-3 text-[17px] font-medium shadow-lift disabled:opacity-45 whitespace-nowrap",
+        on ? "bg-card text-ink border border-rule" : "bg-accent text-accent-ink",
       )}
     >
-      <span className={cx("size-10 rounded-pill grid place-items-center", on ? "bg-paper/15" : "bg-accent-ink/20")}>
+      <span className={cx("size-10 rounded-pill grid place-items-center shrink-0", on ? "bg-bad-soft text-bad" : "bg-card/25 text-accent-ink")}>
         {on ? <Power className="size-5" /> : <Play className="size-5 translate-x-px" fill="currentColor" />}
       </span>
-      {on ? "Stop audio" : "Start audio"}
+      <span>{on ? "Stop audio" : "Start audio"}</span>
     </motion.button>
   );
 }

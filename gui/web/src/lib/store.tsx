@@ -71,16 +71,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   // Status ten times a second (meters), devices and settings every few.
+  // Meters need ten readings a second, but only while there is something to
+  // meter. Idle, once a second is plenty to notice audio starting.
+  const playing = Boolean(status?.running);
+  useEffect(() => {
+    document.documentElement.classList.toggle("paused", !visible);
+    document.documentElement.classList.toggle("playing", playing && visible);
+  }, [visible, playing]);
   useEffect(() => {
     if (!visible) return;
     let alive = true;
-    const fast = setInterval(() => { api.status().then((s) => alive && setStatus(s)).catch(() => {}); }, 100);
+    // Only hand React a new object when something actually changed; an
+    // identical reading would still re-render every page once a second.
+    let last = "";
+    const fast = setInterval(() => {
+      api.status().then((s) => {
+        const sig = JSON.stringify(s);
+        if (alive && sig !== last) { last = sig; setStatus(s); }
+      }).catch(() => {});
+    }, playing ? 100 : 1000);
     const slow = setInterval(() => {
-      api.listDevices().then((d) => alive && setDevices(d)).catch(() => {});
-      api.getSettings().then((s) => alive && setSettings(s)).catch(() => {});
+      api.listDevices().then((d) => alive && setDevices((p) => (JSON.stringify(p) === JSON.stringify(d) ? p : d))).catch(() => {});
+      api.getSettings().then((s) => alive && setSettings((p) => (JSON.stringify(p) === JSON.stringify(s) ? p : s))).catch(() => {});
     }, 3000);
     return () => { alive = false; clearInterval(fast); clearInterval(slow); };
-  }, [visible]);
+  }, [visible, playing]);
 
   const value = useMemo(
     () => ({ devices, status, settings, update, setUpdate, refresh, setSettings, toast, toasts, run, visible }),

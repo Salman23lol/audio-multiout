@@ -87,6 +87,12 @@ export function App() {
   );
 }
 
+// Module-level so every render hands Motion the same objects: a fresh keyframe
+// array each render can restart the animation and keep the GPU busy.
+const WIGGLE = { rotate: [0, -12, 8, 0], scale: 1.08 };
+const REST = { rotate: 0, scale: 1 };
+const NAV_T = { duration: 0.5 };
+
 function NavItem({ item, active, onClick, badge }: { item: (typeof NAV)[number]; active: boolean; onClick: () => void; badge?: boolean }) {
   const Icon = item.icon;
   return (
@@ -99,7 +105,7 @@ function NavItem({ item, active, onClick, badge }: { item: (typeof NAV)[number];
       )}
     >
       {active && <motion.span layoutId="nav-pill" transition={spring} className="absolute inset-0 rounded-pill bg-card shadow-card" />}
-      <motion.span className="relative" animate={{ rotate: active ? [0, -12, 8, 0] : 0, scale: active ? 1.08 : 1 }} transition={{ duration: 0.5 }}>
+      <motion.span className="relative" animate={active ? WIGGLE : REST} transition={NAV_T}>
         <Icon className={cx("size-[19px]", active && "text-accent")} strokeWidth={2} />
       </motion.span>
       <span className="relative">{item.label}</span>
@@ -158,7 +164,12 @@ function IconBtn({ children, label, onClick, danger }: { children: React.ReactNo
 }
 
 /** The mark: three bars that dance while audio plays. */
-export function Logo({ playing, size = 30 }: { playing: boolean; size?: number }) {
+export function Logo({ playing: wantPlaying, size = 30 }: { playing: boolean; size?: number }) {
+  // A hidden window must not keep animating: polling stops while it is in the
+  // tray, so "playing" can be stale, and Motion runs on JavaScript frames that
+  // the CSS pause rule does not reach.
+  const { visible } = useStore();
+  const playing = wantPlaying && visible;
   const bars = [0.55, 1, 0.75];
   return (
     <span className="grid place-items-center rounded-[10px] bg-accent text-accent-ink" style={{ width: size, height: size }}>

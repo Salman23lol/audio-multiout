@@ -126,10 +126,17 @@ input, textarea { user-select: text; }
 /* The live dot: one pulse ring, no glow. */
 @keyframes ping { 0% { transform: scale(1); opacity: .55 } 80%, 100% { transform: scale(2.6); opacity: 0 } }
 .ping::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: currentColor; animation: ping 1.8s var(--ease-out) infinite; }
+/* Nothing animates while the window is in the tray. */
+.paused *, .paused *::before, .paused *::after { animation-play-state: paused !important; }
 
-/* Slow drifting blobs behind the hero cards. */
-@keyframes drift { 0%,100% { transform: translate(0,0) scale(1) } 50% { transform: translate(6%, -8%) scale(1.08) } }
-.blob { position: absolute; border-radius: 50%; filter: blur(40px); opacity: .5; animation: drift 14s var(--ease-in-out) infinite; pointer-events: none; }
+/* Soft colour behind the hero cards. A radial gradient, not a blurred
+ * element: a live blur over a large area is re-rasterised on every frame and
+ * was most of the app's idle CPU. Drifts only while audio is playing. */
+.blob { position: absolute; border-radius: 50%; opacity: .5; pointer-events: none;
+  background: radial-gradient(closest-side, currentColor, transparent) !important; }
+.blob.bg-accent { color: var(--accent); } .blob.bg-accent-2 { color: var(--accent-2); }
+/* The blobs stay still: moving a large soft gradient repaints the whole card
+ * on every frame, which was most of the GPU cost while audio played. */
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 120ms !important; }
