@@ -27,6 +27,8 @@ ringbuf.workspace = true
 # already in the tree by way of Tauri, so neither adds a build.
 png = "0.17"
 base64 = "0.22"
+# Add-on packages are zips; only extraction is needed.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 # Reading the uninstall list, to tell a bundled install from a loose exe.

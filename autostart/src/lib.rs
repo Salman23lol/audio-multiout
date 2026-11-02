@@ -17,7 +17,11 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Value name under `Run`. Also what Task Manager shows in its Startup tab.
-const VALUE_NAME: &str = "Audio MultiOut";
+const VALUE_NAME: &str = "Audio Chill";
+
+/// The value name before the rename, removed whenever startup is applied so
+/// an upgraded machine never launches the app twice.
+const OLD_VALUE_NAME: &str = "Audio MultiOut";
 
 /// The command Windows should run at login.
 fn command(hidden: bool) -> Result<String, String> {
@@ -34,6 +38,9 @@ fn command(hidden: bool) -> Result<String, String> {
 /// "start hidden" preference. Safe to call repeatedly with the same values.
 pub fn apply(enabled: bool, hidden: bool) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(run) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+        let _ = run.delete_value(OLD_VALUE_NAME);
+    }
 
     if enabled {
         // `create_subkey` opens the key or creates it if it is somehow absent,
@@ -61,10 +68,24 @@ pub fn apply(enabled: bool, hidden: bool) -> Result<(), String> {
 
 /// Whether Windows is currently set to launch the app at login.
 pub fn is_enabled() -> bool {
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(RUN_KEY, KEY_READ)
-        .and_then(|run| run.get_value::<String, _>(VALUE_NAME))
-        .is_ok()
+    let Ok(run) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_READ) else {
+        return false;
+    };
+    run.get_value::<String, _>(VALUE_NAME).is_ok() || run.get_value::<String, _>(OLD_VALUE_NAME).is_ok()
+}
+
+/// Move a startup entry written under the old name to the new one, pointing
+/// at this program. Called once at launch after the rename.
+pub fn migrate_name(hidden: bool) {
+    let Ok(run) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_SET_VALUE) else {
+        return;
+    };
+    if run.get_value::<String, _>(OLD_VALUE_NAME).is_ok() {
+        let _ = run.delete_value(OLD_VALUE_NAME);
+        if let Ok(cmd) = command(hidden) {
+            let _ = run.set_value(VALUE_NAME, &cmd);
+        }
+    }
 }
 
 #[cfg(test)]

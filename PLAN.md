@@ -64,6 +64,12 @@ Apps, Network Rooms, Setup and Uninstall screens dropped at the user's request
 (their Rust commands remain). Releases publish to Prod Cloud via
 `scripts/release.ps1`.
 
+**2026-11-02 · 0.7.0** — Renamed to Audio Chill (IDs unchanged). Keyboard
+Mapper and Cursor Manager moved out into downloadable add-ons on Prod Cloud
+(catalog + per-add-on apps, SHA-256 verified, child processes, framed UI).
+Existing remaps auto-migrate by installing the Keyboard add-on. Icy palette
+and the new logo. 0.6.1 shipped the idle-CPU fix (4% → 0.2%).
+
 ## Decision: target stack
 
 | Layer | Now | New |

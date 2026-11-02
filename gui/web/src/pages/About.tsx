@@ -41,12 +41,12 @@ export function About() {
           <div className="relative flex items-center gap-4">
             <Logo playing={Boolean(status?.running)} size={64} />
             <div>
-              <div className="font-display text-[32px] leading-tight">Audio MultiOut</div>
+              <div className="font-display text-[32px] leading-tight">Audio Chill</div>
               <div className="text-ink-2">Version {stats?.version ?? "…"}</div>
             </div>
           </div>
           <p className="relative mt-6 text-ink-2 max-w-[52ch]">
-            Plays one sound on every speaker you own, shapes it on the way, and gives your keyboard and pointer a few new tricks.
+            Plays one sound on every speaker you own and shapes it on the way. Add-ons bring the rest: keyboard remapping, cursor packs and whatever comes next.
             Made by Golden Salman at GS Minds.
           </p>
           <div className="relative flex flex-wrap gap-2 mt-6">

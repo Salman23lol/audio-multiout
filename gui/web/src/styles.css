@@ -1,5 +1,5 @@
 /* Hallmark · macrostructure: app shell (rail + stage) · tone: bold-playful, calm
- * genre: playful · theme: custom "warm studio" · anchor hue: 28 (coral) · secondary: 265 (violet)
+ * genre: playful · theme: custom "frost" · anchor hue: 220 (glacier cyan) · secondary: 265 (night indigo)
  * fonts: Metrophobic | Red Hat Display (user choice) + JetBrains Mono for numbers
  */
 @import "tailwindcss";
@@ -11,28 +11,29 @@
 
 /* One theme, two modes. Every colour in the app is one of these. */
 :root {
-  --paper: oklch(97.6% 0.012 75);
-  --paper-2: oklch(94.6% 0.016 70);
-  --card: oklch(99.4% 0.005 75);
-  --sunk: oklch(92.4% 0.018 70);
-  --ink: oklch(24% 0.03 285);
-  --ink-2: oklch(45% 0.025 285);
-  --ink-3: oklch(60% 0.02 285);
-  --rule: oklch(89% 0.016 70);
-  --accent: oklch(66% 0.19 28);
-  --accent-2: oklch(58% 0.19 285);
-  --accent-ink: oklch(99% 0.01 28);
-  --accent-soft: oklch(93% 0.05 30);
-  --violet-soft: oklch(93% 0.04 285);
-  --good: oklch(64% 0.15 152);
-  --good-soft: oklch(94% 0.05 152);
-  --warn: oklch(74% 0.15 75);
-  --warn-soft: oklch(95% 0.06 80);
-  --bad: oklch(58% 0.2 25);
-  --bad-soft: oklch(94% 0.04 25);
-  --focus: oklch(58% 0.19 285);
-  --shadow: 0 1px 0 oklch(30% 0.03 285 / 0.04), 0 8px 24px -12px oklch(30% 0.05 285 / 0.18);
-  --shadow-lift: 0 2px 0 oklch(30% 0.03 285 / 0.05), 0 18px 40px -16px oklch(30% 0.06 285 / 0.28);
+  /* Light: frost on glass. Cool near-whites, deep navy ink, glacier cyan. */
+  --paper: oklch(97.6% 0.008 230);
+  --paper-2: oklch(94.8% 0.014 228);
+  --card: oklch(99.5% 0.004 230);
+  --sunk: oklch(92.2% 0.018 228);
+  --ink: oklch(23% 0.045 262);
+  --ink-2: oklch(43% 0.04 255);
+  --ink-3: oklch(58% 0.03 250);
+  --rule: oklch(88.5% 0.02 230);
+  --accent: oklch(64% 0.15 222);
+  --accent-2: oklch(56% 0.16 265);
+  --accent-ink: oklch(99% 0.01 220);
+  --accent-soft: oklch(93% 0.045 220);
+  --violet-soft: oklch(93% 0.04 265);
+  --good: oklch(62% 0.14 165);
+  --good-soft: oklch(94% 0.045 165);
+  --warn: oklch(72% 0.14 75);
+  --warn-soft: oklch(95% 0.05 80);
+  --bad: oklch(58% 0.19 22);
+  --bad-soft: oklch(94% 0.04 22);
+  --focus: oklch(60% 0.16 222);
+  --shadow: 0 1px 0 oklch(30% 0.05 255 / 0.05), 0 8px 24px -12px oklch(30% 0.08 255 / 0.2);
+  --shadow-lift: 0 2px 0 oklch(30% 0.05 255 / 0.06), 0 18px 40px -16px oklch(30% 0.09 255 / 0.3);
   --font-display: "Metrophobic", "Red Hat Display Variable", system-ui, sans-serif;
   --font-body: "Metrophobic", "Red Hat Display Variable", system-ui, sans-serif;
   color-scheme: light;
@@ -42,28 +43,29 @@
   --font-body: "Red Hat Display Variable", system-ui, sans-serif;
 }
 :root[data-mode="dark"] {
-  --paper: oklch(19% 0.022 285);
-  --paper-2: oklch(22.5% 0.026 285);
-  --card: oklch(25% 0.028 285);
-  --sunk: oklch(16.5% 0.02 285);
-  --ink: oklch(95% 0.012 75);
-  --ink-2: oklch(76% 0.02 285);
-  --ink-3: oklch(60% 0.022 285);
-  --rule: oklch(32% 0.028 285);
-  --accent: oklch(72% 0.17 32);
-  --accent-2: oklch(72% 0.15 285);
-  --accent-ink: oklch(20% 0.03 285);
-  --accent-soft: oklch(33% 0.07 30);
-  --violet-soft: oklch(32% 0.06 285);
-  --good: oklch(74% 0.15 152);
-  --good-soft: oklch(31% 0.06 152);
-  --warn: oklch(80% 0.14 80);
+  /* Dark: the logo's night tile. Navy depths, ice-cyan light. */
+  --paper: oklch(16.5% 0.03 265);
+  --paper-2: oklch(20% 0.034 263);
+  --card: oklch(22.5% 0.036 262);
+  --sunk: oklch(14% 0.026 265);
+  --ink: oklch(95.5% 0.012 220);
+  --ink-2: oklch(78% 0.03 230);
+  --ink-3: oklch(62% 0.035 240);
+  --rule: oklch(30% 0.035 260);
+  --accent: oklch(82% 0.13 215);
+  --accent-2: oklch(74% 0.12 255);
+  --accent-ink: oklch(18% 0.04 255);
+  --accent-soft: oklch(32% 0.065 222);
+  --violet-soft: oklch(31% 0.06 262);
+  --good: oklch(78% 0.14 165);
+  --good-soft: oklch(31% 0.06 165);
+  --warn: oklch(82% 0.13 80);
   --warn-soft: oklch(33% 0.06 80);
-  --bad: oklch(70% 0.17 25);
-  --bad-soft: oklch(32% 0.07 25);
-  --focus: oklch(74% 0.15 285);
-  --shadow: 0 1px 0 oklch(0% 0 0 / 0.25), 0 10px 28px -14px oklch(0% 0 0 / 0.6);
-  --shadow-lift: 0 2px 0 oklch(0% 0 0 / 0.3), 0 20px 44px -16px oklch(0% 0 0 / 0.7);
+  --bad: oklch(72% 0.16 22);
+  --bad-soft: oklch(32% 0.07 22);
+  --focus: oklch(82% 0.13 215);
+  --shadow: 0 1px 0 oklch(0% 0 0 / 0.25), 0 10px 28px -14px oklch(0% 0 0 / 0.65);
+  --shadow-lift: 0 2px 0 oklch(0% 0 0 / 0.3), 0 20px 44px -16px oklch(0% 0 0 / 0.75);
   color-scheme: dark;
 }
 

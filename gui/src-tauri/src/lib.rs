@@ -8,8 +8,8 @@
 //! Devices are addressed by name, never by list position: indices shift the
 //! moment a headset is plugged in or unplugged.
 
+mod addons;
 mod appinfo;
-mod cursors;
 #[cfg(windows)]
 mod devnotify;
 mod diaglog;
@@ -17,7 +17,6 @@ mod supervisor;
 mod hotkey;
 #[cfg(windows)]
 mod apps;
-mod keyboard;
 mod mini;
 mod mixer;
 mod rooms;
@@ -983,7 +982,7 @@ pub(crate) fn announce_visibility(app: &tauri::AppHandle, visible: bool) {
 fn quit(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
     state.supervisor.set_wanted(false);
     *state.engine.lock().unwrap() = None;
-    keyboard::shutdown(&app.state::<keyboard::KeyboardState>());
+    app.state::<addons::Addons>().stop_all();
     app.exit(0);
 }
 
@@ -1066,7 +1065,7 @@ pub(crate) fn toggle_mute_all(app: &tauri::AppHandle) {
 }
 
 /// Shown in the tray tooltip and the startup registration.
-const APP_NAME: &str = "Audio MultiOut";
+const APP_NAME: &str = "Audio Chill";
 
 /// Keep the tray tooltip describing what is actually happening, so the app is
 /// legible while its window is hidden.
@@ -1076,7 +1075,7 @@ pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
         let slot = state.engine.lock().unwrap();
         slot.as_ref().map(|e| e.targets().len())
     };
-    let keys_on = keyboard::is_running(&app.state::<keyboard::KeyboardState>());
+    let keys_on = app.state::<addons::Addons>().is_running("keyboard");
 
     let mut parts = Vec::new();
     match audio {
@@ -1102,10 +1101,12 @@ pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
-        .manage(keyboard::KeyboardState::default())
+        .manage(addons::Addons::default())
         .manage(appinfo::AppInfo::default())
         .manage(update::Updates::default())
         .manage(hotkey::Hotkeys::default())
+        // Each add-on's own page, from its install folder.
+        .register_uri_scheme_protocol("addon", |ctx, request| addons::serve(ctx.app_handle(), &request))
         .invoke_handler(tauri::generate_handler![
             list_devices,
             start,
@@ -1133,10 +1134,12 @@ pub fn run() {
             set_theme,
             set_target_config,
             quit,
-            keyboard::keys_config,
-            keyboard::keys_save,
-            keyboard::keys_status,
-            keyboard::keys_available,
+            addons::addons_list,
+            addons::addons_refresh,
+            addons::addons_install,
+            addons::addons_remove,
+            addons::addons_set_enabled,
+            addons::addon_call,
             appinfo::app_stats,
             appinfo::activity_log,
             appinfo::win_minimize,
@@ -1166,11 +1169,6 @@ pub fn run() {
             uninstall_cable,
             open_cable_download,
             open_output_settings,
-            cursors::cursor_schemes,
-            cursors::cursor_activate,
-            cursors::cursor_reset,
-            cursors::cursor_restore,
-            cursors::cursor_preview,
             update::check_update,
             update::last_update_check,
             update::open_release,
@@ -1265,6 +1263,13 @@ pub fn run() {
             // fail — lives in the supervisor, which hears about device
             // changes from Windows itself.
             diaglog::init(&handle);
+            // The startup entry was "Audio MultiOut" before the rename.
+            autostart::migrate_name(saved.start_hidden);
+            // Settings say start with Windows but the entry is gone (an
+            // installer or a cleanup removed it): put it back.
+            if saved.start_with_windows && !autostart::is_enabled() {
+                let _ = autostart::apply(true, saved.start_hidden);
+            }
             diaglog::write("app", &format!("started v{current_version}, args {:?}", std::env::args().skip(1).collect::<Vec<_>>()));
             supervisor::spawn(&handle);
 
@@ -1283,37 +1288,18 @@ pub fn run() {
                 app.state::<AppState>().supervisor.set_wanted(true);
             }
 
-            // The keyboard mapper is independent of the audio module: it
-            // starts whenever its own config says it is enabled.
-            let keys_cfg = keyboard::load(&handle);
-            let keys_state = app.state::<keyboard::KeyboardState>();
-            keyboard::log(
-                &handle,
-                &format!(
-                    "startup: enabled={} profiles={}",
-                    keys_cfg.enabled,
-                    keys_cfg.profiles.len()
-                ),
-            );
-            let info = app.state::<appinfo::AppInfo>();
-            info.record("app", "Application started");
-            if keys_cfg.enabled {
-                info.record(
-                    "keys",
-                    format!(
-                        "Keyboard mapper enabled ({} profiles)",
-                        keys_cfg.profiles.len()
-                    ),
-                );
+            app.state::<appinfo::AppInfo>().record("app", "Application started");
+
+            // Add-ons are their own programs; start the installed, enabled ones
+            // off the main thread so a slow one cannot hold up the window.
+            {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    addons::migrate(&handle);
+                    handle.state::<addons::Addons>().start_enabled(&handle);
+                    refresh_tray(&handle);
+                });
             }
-            match keyboard::apply(&keys_state, &keys_cfg) {
-                Ok(()) => keyboard::log(
-                    &handle,
-                    &format!("hook installed = {}", keyboard::is_running(&keys_state)),
-                ),
-                Err(e) => keyboard::log(&handle, &format!("hook FAILED: {e}")),
-            }
-            keyboard::set_initial(&keys_state, keys_cfg);
 
             refresh_tray(&handle);
             Ok(())
@@ -1338,7 +1324,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
-        .tooltip("Audio MultiOut")
+        .tooltip("Audio Chill")
         .menu(&menu)
         // Left click opens the window; the menu stays on right click.
         .show_menu_on_left_click(false)
@@ -1350,17 +1336,14 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 refresh_tray(app);
             }
             "keys_off" => {
-                let state = app.state::<keyboard::KeyboardState>();
-                keyboard::disable(app, &state);
+                // The way out of a bad mapping must not need the keyboard.
+                let _ = app.state::<addons::Addons>().call(app, "keyboard", "disable", serde_json::Value::Null);
                 refresh_tray(app);
             }
             "quit" => {
                 app.state::<AppState>().supervisor.set_wanted(false);
                 *app.state::<AppState>().engine.lock().unwrap() = None;
-                // Drop the hook explicitly; otherwise exit() can take the
-                // process down with the keyboard still hooked.
-                let keys = app.state::<keyboard::KeyboardState>();
-                keyboard::shutdown(&keys);
+                app.state::<addons::Addons>().stop_all();
                 app.exit(0);
             }
             _ => {}

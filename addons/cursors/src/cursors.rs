@@ -24,11 +24,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
-use tauri::Manager;
 
 /// The seventeen values that make up the live configuration, and the schemes
 /// list stores its paths in exactly this order.
+/// Local time as HH:MM:SS, for naming snapshots and saying what was restored.
+fn clock_time() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let t = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
 const CURSOR_KEY: &str = r"Control Panel\Cursors";
 /// Schemes installed for the signed-in user.
 const USER_SCHEMES: &str = r"Control Panel\Cursors\Schemes";
@@ -308,10 +313,8 @@ fn active_scheme_name() -> String {
 
 /* ------------------------------------------------------------- snapshots */
 
-fn snapshot_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = crate::settings::config_dir(app)
-        .ok_or("no configuration folder")?
-        .join("cursors");
+fn snapshot_dir(data: &Path) -> Result<PathBuf, String> {
+    let dir = data.join("cursors");
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     Ok(dir)
 }
@@ -356,17 +359,17 @@ fn capture() -> Result<Snapshot, String> {
         scheme: key.get_value::<String, _>("").unwrap_or_default(),
         values,
         source: key.get_value::<u32, _>("Scheme Source").unwrap_or(1),
-        at: crate::appinfo::clock_time(),
+        at: clock_time(),
     })
 }
 
 #[cfg(windows)]
-fn save_snapshot(app: &tauri::AppHandle, snap: &Snapshot) -> Result<PathBuf, String> {
+fn save_snapshot(data: &Path, snap: &Snapshot) -> Result<PathBuf, String> {
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
     let _ = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(CURSOR_KEY, KEY_READ);
 
-    let dir = snapshot_dir(app)?;
+    let dir = snapshot_dir(data)?;
     // Counting up rather than stamping the clock: the file name has to sort in
     // the order the snapshots were taken, and two in the same second must not
     // collide.
@@ -607,9 +610,8 @@ fn render_rgba(path: &str, size: i32) -> Result<Vec<u8>, String> {
 /* -------------------------------------------------------------- commands */
 
 /// Every scheme this machine has, and which one is in use.
-#[tauri::command]
 #[cfg(windows)]
-pub fn cursor_schemes(app: tauri::AppHandle) -> Result<Library, String> {
+pub fn cursor_schemes(data: &Path) -> Result<Library, String> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let active = active_scheme_name();
@@ -638,7 +640,7 @@ pub fn cursor_schemes(app: tauri::AppHandle) -> Result<Library, String> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    let dir = snapshot_dir(&app).unwrap_or_default();
+    let dir = snapshot_dir(data).unwrap_or_default();
     Ok(Library {
         active,
         schemes,
@@ -651,10 +653,9 @@ pub fn cursor_schemes(app: tauri::AppHandle) -> Result<Library, String> {
 ///
 /// A failure puts the old values back before returning, so a rejected change
 /// never leaves the pointer in a state nobody asked for.
-#[tauri::command]
 #[cfg(windows)]
-pub fn cursor_activate(app: tauri::AppHandle, name: String) -> Result<String, String> {
-    let library = cursor_schemes(app.clone())?;
+pub fn cursor_activate(data: &Path, name: String) -> Result<String, String> {
+    let library = cursor_schemes(data)?;
     let scheme = library
         .schemes
         .iter()
@@ -674,7 +675,7 @@ pub fn cursor_activate(app: tauri::AppHandle, name: String) -> Result<String, St
     }
 
     let before = capture()?;
-    let saved = save_snapshot(&app, &before)?;
+    let saved = save_snapshot(data, &before)?;
 
     // The stored, unexpanded paths are what gets written; the expanded ones
     // were only ever for checking the files were there.
@@ -687,8 +688,7 @@ pub fn cursor_activate(app: tauri::AppHandle, name: String) -> Result<String, St
         ));
     }
 
-    app.state::<crate::appinfo::AppInfo>()
-        .record("cursors", format!("Cursor scheme set to {name}"));
+    chill_addon_sdk::log(&format!("Cursor scheme set to {name}"));
     Ok(format!(
         "{name} is now the pointer. The previous settings were saved to {}.",
         saved
@@ -719,10 +719,9 @@ fn raw_scheme_paths(name: &str) -> Result<Vec<String>, String> {
 }
 
 /// Put Windows' own cursors back.
-#[tauri::command]
 #[cfg(windows)]
-pub fn cursor_reset(app: tauri::AppHandle) -> Result<String, String> {
-    cursor_activate(app, WINDOWS_DEFAULT.to_string()).map_err(|e| {
+pub fn cursor_reset(data: &Path) -> Result<String, String> {
+    cursor_activate(data, WINDOWS_DEFAULT.to_string()).map_err(|e| {
         if e.contains("is not installed") {
             format!("This machine has no {WINDOWS_DEFAULT} scheme to go back to.")
         } else {
@@ -732,10 +731,9 @@ pub fn cursor_reset(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 /// Undo the last change, from the snapshot taken before it.
-#[tauri::command]
 #[cfg(windows)]
-pub fn cursor_restore(app: tauri::AppHandle) -> Result<String, String> {
-    let dir = snapshot_dir(&app)?;
+pub fn cursor_restore(data: &Path) -> Result<String, String> {
+    let dir = snapshot_dir(data)?;
     let files = snapshot_files(&dir);
     let newest = files
         .last()
@@ -757,62 +755,21 @@ pub fn cursor_restore(app: tauri::AppHandle) -> Result<String, String> {
     } else {
         snap.scheme.clone()
     };
-    app.state::<crate::appinfo::AppInfo>()
-        .record("cursors", format!("Cursors restored to {what}"));
+    chill_addon_sdk::log(&format!("Cursors restored to {what}"));
     Ok(format!("Put back {what}, as saved at {}.", snap.at))
 }
 
 /// A cursor file, drawn, as a PNG data URI the page can put in an `img`.
-#[tauri::command]
 #[cfg(windows)]
-pub async fn cursor_preview(path: String, size: Option<i32>) -> Result<String, String> {
-    // Drawing seventeen of these is seventeen file reads and seventeen GDI
-    // round trips, which is not work for the thread painting the window.
+pub fn cursor_preview(path: String, size: Option<i32>) -> Result<String, String> {
     let size = size.unwrap_or(64).clamp(16, 128);
-    let png = tauri::async_runtime::spawn_blocking(move || render(&path, size))
-        .await
-        .map_err(|e| format!("the preview did not finish: {e}"))??;
+    let png = render(&path, size)?;
 
     use base64::Engine;
     Ok(format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(png)
     ))
-}
-
-/* ---------------------------------------------------- everywhere else --- */
-//
-// The whole feature is registry and GDI. Off Windows the commands exist so the
-// page can be built, and say so rather than being missing.
-
-#[tauri::command]
-#[cfg(not(windows))]
-pub fn cursor_schemes(_app: tauri::AppHandle) -> Result<Library, String> {
-    Err("Cursor schemes are a Windows feature.".into())
-}
-
-#[tauri::command]
-#[cfg(not(windows))]
-pub fn cursor_activate(_app: tauri::AppHandle, _name: String) -> Result<String, String> {
-    Err("Cursor schemes are a Windows feature.".into())
-}
-
-#[tauri::command]
-#[cfg(not(windows))]
-pub fn cursor_reset(_app: tauri::AppHandle) -> Result<String, String> {
-    Err("Cursor schemes are a Windows feature.".into())
-}
-
-#[tauri::command]
-#[cfg(not(windows))]
-pub fn cursor_restore(_app: tauri::AppHandle) -> Result<String, String> {
-    Err("Cursor schemes are a Windows feature.".into())
-}
-
-#[tauri::command]
-#[cfg(not(windows))]
-pub async fn cursor_preview(_path: String, _size: Option<i32>) -> Result<String, String> {
-    Err("Cursor schemes are a Windows feature.".into())
 }
 
 #[cfg(test)]

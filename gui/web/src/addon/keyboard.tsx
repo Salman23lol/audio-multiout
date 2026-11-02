@@ -1,8 +1,16 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Ban, Keyboard as KeyboardIcon, Plus, Trash2, Type } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api, errText, type Action, type KeyConfig, type KeysStatus, type Profile, type Remap } from "../lib/api";
-import { useStore } from "../lib/store";
+import { errText, type Action, type KeyConfig, type KeysStatus, type Profile, type Remap } from "../lib/api";
+import { call, toast as hostToast } from "./bridge";
+
+const api = {
+  keysConfig: () => call<KeyConfig>("config"),
+  keysAvailable: () => call<string[]>("available"),
+  keysStatus: () => call<KeysStatus>("status"),
+  keysSave: (config: KeyConfig) => call<void>("save", { config }),
+};
+const useStore = () => ({ toast: hostToast });
 import { Button, Card, Empty, PageHead, Pill, Segmented, Select, Switch, cx } from "../ui/kit";
 
 /* A full-size (100%) board, laid out in key units: x, y, width, height.
@@ -307,5 +315,8 @@ function Editor({ keyName, remap, names, onChange, onClose }: {
     </Card>
   );
 }
+
+import { mount } from "./shell";
+mount(<Keys />);
 
 export { Plus };

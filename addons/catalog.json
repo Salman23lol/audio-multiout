@@ -1,0 +1,16 @@
+{
+  "addons": [
+    {
+      "id": "keyboard",
+      "name": "Keyboard Mapper",
+      "icon": "keyboard",
+      "description": "Make any key do something else: media controls, shortcuts, text you type a lot, or nothing at all. Layers and per-app profiles included."
+    },
+    {
+      "id": "cursors",
+      "name": "Cursor Manager",
+      "icon": "cursors",
+      "description": "Swap the whole pointer set in one click. Preview a pack before you use it, and undo any change."
+    }
+  ]
+}

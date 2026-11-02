@@ -1,0 +1,9 @@
+{
+  "id": "cursors",
+  "name": "Cursor Manager",
+  "version": "1.0.0",
+  "exe": "cursors.exe",
+  "ui": "ui/index.html",
+  "icon": "cursors",
+  "description": "Swap the whole pointer set in one click, preview a pack before you use it, and undo any change."
+}

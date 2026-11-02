@@ -1,8 +1,23 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Check, Eye, MousePointer2, RotateCcw, Undo2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, type CursorLibrary, type CursorScheme } from "../lib/api";
-import { useStore } from "../lib/store";
+import { errText, type CursorLibrary, type CursorScheme } from "../lib/api";
+import { call, toast } from "./bridge";
+
+const api = {
+  cursorSchemes: () => call<CursorLibrary>("schemes"),
+  cursorActivate: (name: string) => call<string>("activate", { name }),
+  cursorReset: () => call<string>("reset"),
+  cursorRestore: () => call<string>("restore"),
+  cursorPreview: (path: string, size: number) => call<string>("preview", { path, size }),
+};
+/* The host's run(): show the answer, or why it failed. */
+const useStore = () => ({
+  run: async <T,>(p: Promise<T>, ok?: string) => {
+    try { const v = await p; if (ok) toast(ok, "good"); else if (typeof v === "string" && v) toast(v, "good"); return v; }
+    catch (e) { toast(errText(e), "bad"); return undefined; }
+  },
+});
 import { Button, Card, Empty, PageHead, Pill, cx } from "../ui/kit";
 
 const art = new Map<string, Promise<string>>();
@@ -21,7 +36,7 @@ export function Cursors() {
   const load = () => api.cursorSchemes().then((l) => { setLib(l); setErr(null); }).catch((e) => setErr(String(e)));
   useEffect(() => { load(); }, []);
 
-  const act = async (p: Promise<string>) => { const msg = await run(p); if (msg) await run(Promise.resolve(), msg); load(); };
+  const act = async (p: Promise<string>) => { await run(p); load(); };
 
   const schemes = [...(lib?.schemes ?? [])].sort((a, b) => Number(b.active) - Number(a.active) || Number(b.source === "user") - Number(a.source === "user") || a.name.localeCompare(b.name));
 
@@ -194,3 +209,6 @@ function Art({ path, title, size = 32 }: { path: string; title: string; size?: n
     </span>
   );
 }
+
+import { mount } from "./shell";
+mount(<Cursors />);

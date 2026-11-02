@@ -7,9 +7,9 @@ import { useStore } from "../lib/store";
 import { Button } from "../ui/kit";
 
 const STEPS = [
-  { title: "One sound, every speaker.", body: "Windows plays to one device at a time. This app copies it to as many as you like — headphones and speakers together, in sync." },
+  { title: "Welcome to Audio Chill.", body: "Windows plays to one device at a time. Audio Chill copies it to as many as you like — headphones and speakers together, in sync." },
   { title: "Shape it on the way.", body: "An equaliser and a handful of effects sit between the source and your outputs. Turn them on when you want them." },
-  { title: "It keeps itself going.", body: "Plug things in, unplug them, restart the PC — the app waits for your devices and picks up where you left off." },
+  { title: "Add only what you want.", body: "Keyboard Mapper, Cursor Manager and more are add-ons. Get them from the Add-ons page, switch them off, or remove them any time." },
 ];
 
 export function Welcome() {

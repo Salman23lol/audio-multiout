@@ -53,6 +53,11 @@ export type Asset = { name: string; url: string; size_mb: number; size: number; 
 export type Release = { tag: string; version: string; name: string; url: string; published: string; download: Asset | null };
 export type UpdateCheck = { current: string; latest: Release | null; newer: boolean; at: string };
 
+export type AddonView = {
+  id: string; name: string; description: string; icon: string;
+  installed: string | null; latest: string | null; update: boolean; enabled: boolean; running: boolean; size_mb: number | null;
+};
+
 export type RoomsState = {
   can_host: boolean;
   hosting: { room: string; receivers: unknown[] } | null;
@@ -92,17 +97,6 @@ export const api = {
   applyEqPreset: (name: string) => call<Eq>("apply_eq_preset", { name }),
   setTargetEq: (name: string, eq: Eq | null) => call<void>("set_target_eq", { name, eq }),
 
-  keysConfig: () => call<KeyConfig>("keys_config"),
-  keysSave: (config: KeyConfig) => call<void>("keys_save", { config }),
-  keysStatus: () => call<KeysStatus>("keys_status"),
-  keysAvailable: () => call<string[]>("keys_available"),
-
-  cursorSchemes: () => call<CursorLibrary>("cursor_schemes"),
-  cursorActivate: (name: string) => call<string>("cursor_activate", { name }),
-  cursorReset: () => call<string>("cursor_reset"),
-  cursorRestore: () => call<string>("cursor_restore"),
-  cursorPreview: (path: string, size: number) => call<string>("cursor_preview", { path, size }),
-
   appStats: () => call<Stats>("app_stats"),
   activityLog: () => call<LogEvent[]>("activity_log"),
   openAudioLog: () => call<void>("open_audio_log"),
@@ -113,6 +107,13 @@ export const api = {
   openRelease: () => call<void>("open_release"),
   openLink: (what: string) => call<void>("open_link", { what }),
   updatedFrom: () => call<string | null>("updated_from"),
+
+  addonsList: () => call<AddonView[]>("addons_list"),
+  addonsRefresh: () => call<AddonView[]>("addons_refresh"),
+  addonsInstall: (id: string) => call<AddonView[]>("addons_install", { id }),
+  addonsRemove: (id: string) => call<AddonView[]>("addons_remove", { id }),
+  addonsSetEnabled: (id: string, on: boolean) => call<AddonView[]>("addons_set_enabled", { id, on }),
+  addonCall: <T = unknown>(id: string, method: string, params?: unknown) => call<T>("addon_call", { id, method, params: params ?? null }),
 
   roomsState: () => call<RoomsState>("rooms_state"),
   openMainWindow: (view: string | null) => call<void>("open_main_window", { view }),

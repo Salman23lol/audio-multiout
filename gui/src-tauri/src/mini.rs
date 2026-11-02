@@ -93,7 +93,7 @@ fn build(app: &AppHandle) {
     let (x, y) = placement(app, saved);
 
     let built = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("mini.html".into()))
-        .title("Audio MultiOut room")
+        .title("Audio Chill room")
         .inner_size(WIDTH, HEIGHT)
         .position(x, y)
         .decorations(false)

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build Audio MultiOut and publish the release to Prod Cloud.
+  Build Audio Chill and publish the release to Prod Cloud.
 
 .DESCRIPTION
   1. cargo tauri build (setup.exe + .msi) unless -SkipBuild.
@@ -61,7 +61,7 @@ function Invoke-ProdCloud([string]$Path, $Body, [string]$Token) {
 }
 
 $version = Get-Version
-Write-Host "Audio MultiOut $version"
+Write-Host "Audio Chill $version"
 
 if (-not $SkipBuild) {
     Push-Location (Join-Path $Root 'gui/src-tauri')
@@ -76,9 +76,9 @@ $release = Join-Path $Root 'target/release'
 $out = Join-Path $release "publish-$version"
 New-Item -ItemType Directory -Force $out | Out-Null
 $files = @(
-    @{ From = "bundle/nsis/Audio MultiOut_${version}_x64-setup.exe"; To = "Audio.MultiOut_${version}_x64-setup.exe" },
-    @{ From = "bundle/msi/Audio MultiOut_${version}_x64_en-US.msi";  To = "Audio.MultiOut_${version}_x64_en-US.msi" },
-    @{ From = 'audio-multiout-gui.exe';                               To = "AudioMultiOut_${version}_x64-portable.exe" }
+    @{ From = "bundle/nsis/Audio Chill_${version}_x64-setup.exe"; To = "Audio.Chill_${version}_x64-setup.exe" },
+    @{ From = "bundle/msi/Audio Chill_${version}_x64_en-US.msi";  To = "Audio.Chill_${version}_x64_en-US.msi" },
+    @{ From = 'audio-multiout-gui.exe';                            To = "AudioChill_${version}_x64-portable.exe" }
 )
 foreach ($f in $files) {
     $src = Join-Path $release $f.From

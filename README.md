@@ -1,4 +1,20 @@
-# Audio MultiOut
+# Audio Chill
+
+*Formerly Audio MultiOut.* The internal identifier (`com.audiomultiout.app`),
+settings folder and Prod Cloud app id (`audio-multiout`) are unchanged, so
+upgrades keep everything.
+
+## Add-ons
+
+Keyboard Mapper and Cursor Manager are **add-ons**: separate programs in
+`addons/<id>`, published to Prod Cloud as `chill-addon-<id>`, listed by the
+catalog app `chill-addons` (`addons/catalog.json`). The host downloads a
+zip, checks its SHA-256, unpacks it to `<settings>/addons/<id>`, starts it
+with `--addon --data-dir --addon-dir`, and talks JSON lines over stdio
+(`addons/sdk`). Its page is served at `http://addon.localhost/<id>/` and
+framed; calls go page → host → add-on process. Publish with
+`./scripts/publish-addons.ps1` (bump the add-on's version first).
+
 
 Windows plays to one output device at a time, and remaps nothing. This does
 both: it mirrors one device's audio to as many outputs as you like, processes

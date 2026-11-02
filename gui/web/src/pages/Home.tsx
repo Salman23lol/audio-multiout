@@ -1,8 +1,9 @@
 import { motion } from "motion/react";
-import { ArrowRight, AudioLines, Keyboard, Play, Power, SlidersHorizontal } from "lucide-react";
+import { ArrowRight, AudioLines, Play, Power, Puzzle, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { View } from "../App";
-import { api, type KeysStatus, type LogEvent } from "../lib/api";
+import { api, type LogEvent } from "../lib/api";
+import { useAddons } from "../lib/addons";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
 import { DeviceIcon } from "../ui/DeviceIcon";
@@ -10,12 +11,12 @@ import { Button, Card, Meter, Pill, cx } from "../ui/kit";
 
 export function Home({ go }: { go: (v: View) => void }) {
   const { status, settings, devices, run } = useStore();
-  const [keys, setKeys] = useState<KeysStatus | null>(null);
+  const { addons } = useAddons();
+  const mine = addons.filter((a) => a.installed);
   const [log, setLog] = useState<LogEvent[]>([]);
 
   useEffect(() => {
     const tick = () => {
-      api.keysStatus().then((k) => setKeys((p) => (JSON.stringify(p) === JSON.stringify(k) ? p : k))).catch(() => {});
       api.activityLog().then((l) => setLog((p) => (JSON.stringify(p) === JSON.stringify(l) ? p : l))).catch(() => {});
     };
     tick();
@@ -88,12 +89,12 @@ export function Home({ go }: { go: (v: View) => void }) {
         sub={eqOn ? "Tuned to your taste" : "Flat, untouched sound"}
       />
       <Tile
-        onClick={() => go("keyboard")}
-        icon={<Keyboard />}
+        onClick={() => go("addons")}
+        icon={<Puzzle />}
         tint="accent"
-        title="Keyboard"
-        value={keys?.running ? "Active" : "Off"}
-        sub={keys?.running ? `${keys.remapped.toLocaleString()} keys changed${keys.profile ? " · " + keys.profile : ""}` : "No keys remapped right now"}
+        title="Add-ons"
+        value={mine.length ? `${mine.length} installed` : "None yet"}
+        sub={mine.length ? mine.map((a) => a.name).join(" · ") : "Keyboard Mapper, Cursor Manager and more"}
       />
 
       <Card className="p-6 lg:col-span-2">

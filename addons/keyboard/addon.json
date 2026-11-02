@@ -1,0 +1,9 @@
+{
+  "id": "keyboard",
+  "name": "Keyboard Mapper",
+  "version": "1.0.0",
+  "exe": "keyboard.exe",
+  "ui": "ui/index.html",
+  "icon": "keyboard",
+  "description": "Make any key do something else: media keys, shortcuts, text, or nothing at all."
+}

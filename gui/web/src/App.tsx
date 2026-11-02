@@ -1,8 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
 import {
-  AudioLines, Cog, Info, Keyboard, LayoutDashboard, Minus, MousePointer2, Moon, Square, SlidersHorizontal, Sun, X, Monitor,
+  AudioLines, Cog, Info, LayoutDashboard, Minus, Moon, Puzzle, Square, SlidersHorizontal, Sun, X, Monitor,
 } from "lucide-react";
+import { iconFor, useAddons } from "./lib/addons";
 import { api, on } from "./lib/api";
 import { setPrefs, usePrefs } from "./lib/prefs";
 import { useStore } from "./lib/store";
@@ -11,22 +12,21 @@ import { Toasts } from "./ui/Toasts";
 import { Home } from "./pages/Home";
 import { Audio } from "./pages/Audio";
 import { Equalizer } from "./pages/Equalizer";
-import { Keys } from "./pages/Keys";
-import { Cursors } from "./pages/Cursors";
+import { Store } from "./pages/Store";
+import { AddonFrame } from "./pages/AddonFrame";
 import { SettingsPage } from "./pages/Settings";
 import { About } from "./pages/About";
 import { Welcome } from "./pages/Welcome";
 
-export type View = "dashboard" | "audio" | "equalizer" | "keyboard" | "cursors" | "settings" | "about";
+export type View = "dashboard" | "audio" | "equalizer" | "addons" | "settings" | "about" | `addon:${string}`;
 
 const NAV: { id: View; label: string; icon: typeof AudioLines }[] = [
   { id: "dashboard", label: "Home", icon: LayoutDashboard },
   { id: "audio", label: "Audio", icon: AudioLines },
   { id: "equalizer", label: "Equaliser", icon: SlidersHorizontal },
-  { id: "keyboard", label: "Keyboard", icon: Keyboard },
-  { id: "cursors", label: "Cursors", icon: MousePointer2 },
 ];
 const NAV_END: typeof NAV = [
+  { id: "addons", label: "Add-ons", icon: Puzzle },
   { id: "settings", label: "Settings", icon: Cog },
   { id: "about", label: "About", icon: Info },
 ];
@@ -34,21 +34,24 @@ const NAV_END: typeof NAV = [
 export function App() {
   const [view, setView] = useState<View>("dashboard");
   const { settings, update, status } = useStore();
+  const { addons } = useAddons();
+  const mine = addons.filter((a) => a.installed && a.enabled);
 
   useEffect(() => on<string>("show-view", (v) => {
     const known = [...NAV, ...NAV_END].some((n) => n.id === v);
-    setView(known ? (v as View) : v === "profiles" || v === "activity" ? "settings" : "dashboard");
+    setView(known ? (v as View) : v === "keyboard" || v === "cursors" ? (`addon:${v}` as View) : v === "profiles" || v === "activity" ? "settings" : "dashboard");
   }), []);
 
-  const page = {
-    dashboard: <Home go={setView} />,
-    audio: <Audio />,
-    equalizer: <Equalizer />,
-    keyboard: <Keys />,
-    cursors: <Cursors />,
-    settings: <SettingsPage />,
-    about: <About />,
-  }[view];
+  const page = view.startsWith("addon:")
+    ? <AddonFrame id={view.slice(6)} back={() => setView("addons")} />
+    : {
+        dashboard: <Home go={setView} />,
+        audio: <Audio />,
+        equalizer: <Equalizer />,
+        addons: <Store open={(id) => setView(`addon:${id}` as View)} />,
+        settings: <SettingsPage />,
+        about: <About />,
+      }[view as Exclude<View, `addon:${string}`>];
 
   const playing = Boolean(status?.running);
   const waiting = !playing && Boolean(status?.wanted);
@@ -59,6 +62,11 @@ export function App() {
       <div className="flex-1 min-h-0 flex">
         <nav className="w-[220px] shrink-0 flex flex-col px-3 pb-4 pt-2 gap-1" aria-label="Pages">
           {NAV.map((n) => <NavItem key={n.id} item={n} active={view === n.id} onClick={() => setView(n.id)} />)}
+          {mine.length > 0 && <div className="text-xs text-ink-3 px-3.5 pt-4 pb-1">Add-ons</div>}
+          {mine.map((a) => {
+            const id = `addon:${a.id}` as View;
+            return <NavItem key={id} item={{ id, label: a.name, icon: iconFor(a) }} active={view === id} onClick={() => setView(id)} />;
+          })}
           <div className="flex-1" />
           {NAV_END.map((n) => (
             <NavItem key={n.id} item={n} active={view === n.id} onClick={() => setView(n.id)} badge={n.id === "about" && Boolean(update?.newer)} />
@@ -121,7 +129,7 @@ function TitleBar({ playing, waiting, state }: { playing: boolean; waiting: bool
     <header className="drag h-14 shrink-0 flex items-center gap-3 pl-5 pr-2">
       <div className="flex items-center gap-2.5">
         <Logo playing={playing} />
-        <span className="font-display text-[17px] tracking-tight">Audio MultiOut</span>
+        <span className="font-display text-[17px] tracking-tight">Audio Chill</span>
       </div>
       <div className="flex-1" />
       <div className="no-drag flex items-center gap-1">
@@ -163,29 +171,27 @@ function IconBtn({ children, label, onClick, danger }: { children: React.ReactNo
   );
 }
 
-/** The mark: three bars that dance while audio plays. */
+/** The Audio Chill mark. It breathes softly while audio plays. */
 export function Logo({ playing: wantPlaying, size = 30 }: { playing: boolean; size?: number }) {
-  // A hidden window must not keep animating: polling stops while it is in the
-  // tray, so "playing" can be stale, and Motion runs on JavaScript frames that
-  // the CSS pause rule does not reach.
+  // Nothing animates in a hidden window (see store: polling stops there).
   const { visible } = useStore();
   const playing = wantPlaying && visible;
-  const bars = [0.55, 1, 0.75];
   return (
-    <span className="grid place-items-center rounded-[10px] bg-accent text-accent-ink" style={{ width: size, height: size }}>
-      <span className="flex items-end gap-[3px]" style={{ height: size * 0.5 }}>
-        {bars.map((h, i) => (
-          <motion.span
-            key={i}
-            className="w-[3px] rounded-pill bg-current"
-            style={{ height: `${h * 100}%`, originY: 1 }}
-            animate={playing ? { scaleY: [h, 0.35, 1, 0.5, h] } : { scaleY: 1 }}
-            transition={playing ? { duration: 1.1 + i * 0.17, repeat: Infinity, ease: "easeInOut" } : { duration: 0.3 }}
-          />
-        ))}
-      </span>
-    </span>
+    <motion.img
+      src="/chill-logo.png"
+      alt=""
+      draggable={false}
+      width={size}
+      height={size}
+      className="shrink-0 select-none"
+      style={{ width: size, height: size, borderRadius: size * 0.22 }}
+      animate={playing ? BREATHE : STILL}
+      transition={playing ? BREATHE_T : { duration: 0.3 }}
+    />
   );
 }
+const BREATHE = { scale: [1, 1.06, 1], rotate: [0, 4, 0] };
+const STILL = { scale: 1, rotate: 0 };
+const BREATHE_T = { duration: 3.2, repeat: Infinity, ease: "easeInOut" } as const;
 
 export { Monitor };

@@ -18,7 +18,7 @@ use serde::Serialize;
 use tauri::Manager;
 
 /// Shown in the Start menu, on the desktop, and in the uninstall list.
-const APP_NAME: &str = "Audio MultiOut";
+const APP_NAME: &str = "Audio Chill";
 
 /// One row on the setup screen.
 #[derive(Serialize)]
@@ -264,7 +264,7 @@ pub fn setup_status(app: tauri::AppHandle) -> SetupStatus {
         Err(e) => (0, format!("could not read the device list: {e:#}")),
     };
 
-    let keys_running = crate::keyboard::is_running(&app.state::<crate::keyboard::KeyboardState>());
+    let keys_running = app.state::<crate::addons::Addons>().is_running("keyboard");
 
     let checks = vec![
         Check::new(
@@ -494,7 +494,7 @@ pub fn uninstall(
         // Stop first: the audio engine and the keyboard hook both write their
         // state back, which would recreate the files being deleted here.
         *state.engine.lock().unwrap() = None;
-        crate::keyboard::disable(&app, &app.state::<crate::keyboard::KeyboardState>());
+        app.state::<crate::addons::Addons>().stop_all();
 
         let mut errors = Vec::new();
         match config_dir(&app) {
@@ -559,7 +559,7 @@ pub fn run_windows_uninstaller(
 
     // Release the devices and the hook before the files go away.
     *state.engine.lock().unwrap() = None;
-    crate::keyboard::shutdown(&app.state::<crate::keyboard::KeyboardState>());
+    app.state::<crate::addons::Addons>().stop_all();
     app.exit(0);
     Ok(())
 }

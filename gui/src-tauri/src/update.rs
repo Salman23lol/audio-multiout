@@ -49,13 +49,13 @@ const TIMEOUT_SECS: &str = "15";
 
 /// GitHub rejects a request without one, and a name is more useful in their
 /// logs than whatever curl calls itself.
-const USER_AGENT: &str = concat!("audio-multiout/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("audio-multiout/", env!("CARGO_PKG_VERSION"));
 
 /// Windows shows a console window for a spawned command-line program unless
 /// told not to, which on an update check means a black rectangle flashing over
 /// the app every time one starts.
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The last answer, so the page can be redrawn — and the release page opened —
 /// without asking GitHub again. A check is a deliberate act; a re-render is
@@ -140,7 +140,7 @@ fn parts(v: &str) -> Vec<u64> {
 /// Compared component by component as numbers, because `0.10.0` is newer than
 /// `0.9.0` and no string comparison agrees. A missing component counts as
 /// zero, so `1.2` and `1.2.0` are the same version.
-fn newer_than(candidate: &str, current: &str) -> bool {
+pub(crate) fn newer_than(candidate: &str, current: &str) -> bool {
     let (a, b) = (parts(candidate), parts(current));
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);
@@ -248,7 +248,7 @@ fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
 }
 
 /// Sixty-four hex digits, which is what a SHA-256 is written as.
-fn is_sha256(h: &str) -> bool {
+pub(crate) fn is_sha256(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -276,7 +276,7 @@ fn to_release(v: &serde_json::Value) -> Result<Release, String> {
         .to_string();
 
     Ok(Release {
-        name: format!("Audio MultiOut {version}"),
+        name: format!("Audio Chill {version}"),
         // The feed carries no changelog; the notes live on the release page,
         // which "Open the release page" still opens.
         notes: String::new(),
@@ -460,7 +460,7 @@ fn download_url(name: &str) -> String {
 
 /// Percent-encode one path segment. File names carry spaces and dots; nothing
 /// in one may be read as a separator.
-fn encode_segment(s: &str) -> String {
+pub(crate) fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -487,7 +487,7 @@ fn is_our_download(url: &str) -> bool {
 
 /// The `x-sha256` value from a dumped set of response headers. With `-L`
 /// curl writes one block per hop; the last statement of it wins.
-fn sha_header(headers: &str) -> Option<String> {
+pub(crate) fn sha_header(headers: &str) -> Option<String> {
     headers
         .lines()
         .filter_map(|l| {
@@ -597,7 +597,7 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Fetch one URL to one path with the `curl` Windows ships, as the rest of
 /// this app does, returning the `x-sha256` header the server sent with it.
-fn fetch_to(url: &str, to: &std::path::Path) -> Result<Option<String>, String> {
+pub(crate) fn fetch_to(url: &str, to: &std::path::Path) -> Result<Option<String>, String> {
     let headers = to.with_extension("headers");
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
@@ -644,7 +644,7 @@ fn fetch_to(url: &str, to: &std::path::Path) -> Result<Option<String>, String> {
 /// A file's SHA-256, lowercase hex, from the `certutil` Windows ships —
 /// chosen the way `curl` and `tar` were: one hash of one file does not earn
 /// a crypto crate in the dependency tree.
-fn sha256_of(path: &std::path::Path) -> Result<String, String> {
+pub(crate) fn sha256_of(path: &std::path::Path) -> Result<String, String> {
     let mut cmd = std::process::Command::new("certutil");
     cmd.arg("-hashfile").arg(path).arg("SHA256");
 
