@@ -374,66 +374,62 @@ The **About** page says who made this, what this particular build is, and
 whether there is a newer one. It is the only page that talks to the internet,
 and only about releases.
 
-A check is one request to `api.github.com` for the newest release of
-[Salman23lol/audio-multiout-releases](https://github.com/Salman23lol/audio-multiout-releases).
-It runs once at launch — the switch on the About page turns that off, and with it
-off nothing here reaches the network unless **Check now** is pressed. Nothing
-about you or the machine is sent: it is a `GET` of a public release list, over
-the `curl` Windows has shipped since 10/1803, which is also what fetches the
-virtual cable. An HTTP stack and a TLS root store are a lot to link in for one
-JSON document.
+A check is one request to Prod Cloud for the newest release —
+`GET https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/latest` —
+once at launch and every six hours after. The switch on the About page turns
+that off, and with it off nothing here reaches the network unless **Check now**
+is pressed. Nothing about you or the machine is sent: it is a `GET` of a public
+feed, over the `curl` Windows has shipped since 10/1803, which is also what
+fetches the virtual cable. No token is needed and none is in the app.
 
 Versions are compared as numbers, component by component, so `0.10.0` is newer
-than `0.9.0`. A pre-release tag counts as the version it precedes, so `1.0.0`
-is never offered `1.0.0-rc2` as an upgrade. Nothing published yet is an answer,
-not an error, and reads differently on the page from "GitHub could not be
-reached", which is also shown, with the reason.
+than `0.9.0`. A pre-release counts as the version it precedes, so `1.0.0` is
+never offered `1.0.0-rc2` as an upgrade. Nothing published yet (the feed's
+`404 unknown app`) is an answer, not an error, and reads differently on the
+page from "the update server could not be reached", which is also shown, with
+the reason.
 
-### Two repositories
+**Install** downloads the release's setup.exe (or its .msi, if a release has no
+setup.exe) from `…/audio-multiout/download/<file>` and runs it. That response
+carries an `x-sha256` header; the file is hashed on disk and **thrown away
+unless it matches exactly** — and unless it matches the hash the feed listed,
+when both are present. A download with no stated checksum is never run. The
+size is checked too, because half an installer still starts and still fails,
+later and less clearly.
 
-**The source repository is private. Releases are published from a second,
-public one**, and that public one is the only address the app knows.
+A program cannot replace the binary it is currently executing, so the app closes
+once the installer is up and the installer puts it back — nothing here
+overwrites anything itself, and the version already installed stays installed
+until the new one succeeds. The download address is built from the feed's file
+name and refused unless it is exactly `…/get/salman/audio-multiout/download/`
+followed by one path segment; otherwise an updater is a way to run an executable
+of somebody else's choosing.
 
-This is not a preference, it is what GitHub allows. A private repository
-answers `404` to anybody without access — the same answer it gives for a
-repository that does not exist — so an unauthenticated app cannot read its
-releases, cannot download its assets, and cannot link to its issues. Reading it
-would need a token, and a token shipped inside a desktop binary is a token
-every user has: `strings` on the executable is enough, and GitHub revokes
-credentials it finds leaked. There is no way to keep a secret in a program you
-hand to somebody.
+### Publishing a release
 
-So the split is:
+```powershell
+./scripts/release.ps1            # build, then publish
+./scripts/release.ps1 -SkipBuild # publish what is already built
+```
 
-| | |
-| --- | --- |
-| `audio-multiout` | private. Source, history, and the work in progress. |
-| `audio-multiout-releases` | public. Tags, release notes, installers, issues. No source. |
+Bump `version` in `Cargo.toml` and `gui/src-tauri/tauri.conf.json` first:
+every release must be a higher version. The script builds the setup.exe and
+.msi, stages them with the portable exe, and publishes all three to Prod Cloud
+(app id `audio-multiout`, publisher `salman`) the way
+[its guide](https://prod-cloud.vercel.app/api/apps/docs) describes: an upload
+session per file, the bytes PUT straight to Google Drive, then one release call
+with each file's size and SHA-256. It finishes by reading `/latest` back.
 
-Publishing a version means creating a release on the **public** repository and
-attaching the `.msi` or `.exe` the build produced. The app reads its tag, its
-notes, its date and its attached installer from there; `OWNER_REPO` in
-`gui/src-tauri/src/update.rs` is the single place that address is written down.
+It needs the publishing token as `PROD_CLOUD_TOKEN` — an environment variable,
+or a line `PROD_CLOUD_TOKEN=…` in a `.env` file at the repository root, which
+git ignores. The token is never printed and never goes into the app. Prod Cloud
+keeps the last three releases.
 
-Because the two repositories are told apart by GitHub in no way at all, the app
-never names the private one: a link nobody but the author can open is worse
-than no link, so **Downloads**, **Issues** and **Read the manual** on the About
-page all point at the public repository.
-
-**Install** downloads the release's installer and runs it. A program cannot
-replace the binary it is currently executing, so the app closes once the
-installer is up and the installer puts it back — nothing here overwrites
-anything itself, and the version already installed stays installed until the
-new one succeeds. The download is checked against the size GitHub reports and
-thrown away if it was cut short, because half an installer still starts and
-still fails, later and less clearly.
-
-The address is never the page's to choose. It comes from GitHub's answer about
-this app's own repository and is refused unless it begins
-`https://github.com/<the releases repo>/releases/download/` — otherwise an
-updater is a way to run an executable of somebody else's choosing.
-
-**Open the release page** is still there for anyone who would rather do it by
+Release notes and the issue tracker stay on
+[Salman23lol/audio-multiout-releases](https://github.com/Salman23lol/audio-multiout-releases),
+the public repository the About page links to — the source repository is
+private, and a link nobody but the author can open is worse than no link.
+**Open the release page** is still there for anyone who would rather update by
 hand, and is the only route for a portable copy: an installer would put the
 installed version somewhere else rather than replacing the loose exe.
 

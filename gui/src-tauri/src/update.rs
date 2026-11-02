@@ -1,4 +1,10 @@
-//! Update checks, against the releases published on GitHub.
+//! Update checks and installs, against the releases published on Prod Cloud.
+//!
+//! The feed is `GET {FEED_BASE}/latest`, public and token-free; installers
+//! come from `{FEED_BASE}/download/<name>`, which states each file's SHA-256 in
+//! an `x-sha256` header. A download is only run if its bytes hash to exactly
+//! that value. Release notes and the issue tracker stay on the public GitHub
+//! releases repository, which is what the About page links to.
 //!
 //! There is no updater here, and that is deliberate. This app ships both as an
 //! installer and as a loose exe, and a program cannot replace the binary it is
@@ -19,22 +25,16 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::Manager;
 
-/// Where releases are published, and the only repository this app ever names.
-///
-/// The source lives in a private repository, which no user can read: a private
-/// repo answers 404 to anybody without access, so a request for its releases
-/// and a link to its issues both fail, and they fail in a way that looks like
-/// the app is broken rather than like the repo is closed. Everything users
-/// touch — the tags, the notes, the installers, the issue tracker — lives in
-/// this separate public one instead, and nothing here points at the source.
-///
-/// It is also the reason no token is embedded anywhere in this file. Reading a
-/// private repo needs one, and a token shipped inside a desktop binary is a
-/// token anybody with the binary has.
-const OWNER_REPO: &str = "Salman23lol/audio-multiout-releases";
+/// The public GitHub repository that carries release notes and the issue
+/// tracker. The source repository is private, so nothing here points at it;
+/// installers themselves come from Prod Cloud ([`FEED_BASE`]).
 pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout-releases";
 /// The author's GitHub, for the About page's byline.
 pub const AUTHOR_URL: &str = "https://github.com/Salman23lol";
+
+/// This app's release feed on Prod Cloud: publisher `salman`, app
+/// `audio-multiout`. Public; reading it needs no token, and none is shipped.
+const FEED_BASE: &str = "https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout";
 
 /// The community invite, once there is one to publish. Empty is not an
 /// oversight: a button that opens a dead invite is worse than a button that
@@ -50,10 +50,6 @@ const TIMEOUT_SECS: &str = "15";
 /// GitHub rejects a request without one, and a name is more useful in their
 /// logs than whatever curl calls itself.
 const USER_AGENT: &str = concat!("audio-multiout/", env!("CARGO_PKG_VERSION"));
-
-/// How much of a release body to keep. A changelog can run for pages; the
-/// panel shows an extract and the release page has the rest.
-const NOTES_MAX: usize = 1400;
 
 /// Windows shows a console window for a spawned command-line program unless
 /// told not to, which on an update check means a black rectangle flashing over
@@ -158,16 +154,13 @@ fn newer_than(candidate: &str, current: &str) -> bool {
 
 /* -------------------------------------------------------------- fetching -- */
 
-fn api_url() -> String {
-    format!("https://api.github.com/repos/{OWNER_REPO}/releases/latest")
-}
-
-/// Ask GitHub for the newest release. Blocking; callers run it off the UI
+/// Ask Prod Cloud for the newest release. Blocking; callers run it off the UI
 /// thread.
 ///
-/// `Ok(None)` is a repository that has never published a release. That is an
-/// answer, not a failure — there genuinely is no newer version — and it must
-/// not reach the panel painted red alongside "the network is down".
+/// `Ok(None)` is an app that has never published a release (the feed answers
+/// 404 "unknown app"). That is an answer, not a failure — there genuinely is
+/// no newer version — and it must not reach the panel painted red alongside
+/// "the network is down".
 fn fetch() -> Result<Option<serde_json::Value>, String> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
@@ -183,13 +176,11 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
         "--max-time",
         TIMEOUT_SECS,
         "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        "X-GitHub-Api-Version: 2022-11-28",
+        "Accept: application/json",
         "-A",
         USER_AGENT,
     ])
-    .arg(api_url());
+    .arg(format!("{FEED_BASE}/latest"));
 
     #[cfg(windows)]
     {
@@ -201,17 +192,11 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // 404 is "nothing published to update to": either the releases repo
-        // has no releases yet, or it does not exist yet. GitHub answers the
-        // two identically and there is no way to tell them apart from out
-        // here, so the page must say the one thing that is true of both. It is
-        // a fact about the project either way, not a fault on this machine,
-        // and painting it red next to "the network is down" would be a lie.
         if err.contains("404") {
             return Ok(None);
         }
         return Err(if err.is_empty() {
-            "could not reach GitHub".into()
+            "could not reach the update server".into()
         } else {
             err
         });
@@ -219,34 +204,52 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
 
     serde_json::from_slice(&out.stdout)
         .map(Some)
-        .map_err(|e| format!("GitHub sent something unreadable: {e}"))
+        .map_err(|e| format!("the update server sent something unreadable: {e}"))
 }
 
 /// Pick the file somebody on Windows would actually want out of a release.
 ///
-/// Releases carry the source archives GitHub attaches by itself; offering one
-/// of those as "the download" would be actively misleading, so only an
-/// installer counts and a release without one simply has none.
+/// The setup.exe first — it upgrades an existing install in place — then the
+/// MSI. The portable exe is published too, but it is not an installer, so it
+/// is never what an update runs.
 fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
-    let assets = v.get("assets")?.as_array()?;
-    let pick = assets.iter().find(|a| {
-        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let lower = name.to_ascii_lowercase();
-        lower.ends_with(".msi") || lower.ends_with(".exe")
-    })?;
+    let files = v.get("files")?.as_array()?;
+    let name_of = |f: &serde_json::Value| {
+        f.get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let pick = files
+        .iter()
+        .find(|f| name_of(f).to_ascii_lowercase().ends_with("-setup.exe"))
+        .or_else(|| {
+            files
+                .iter()
+                .find(|f| name_of(f).to_ascii_lowercase().ends_with(".msi"))
+        })?;
+    let name = name_of(pick);
+    if name.is_empty() {
+        return None;
+    }
     let size = pick.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
     let sha256 = pick
-        .get("digest")
+        .get("sha256")
         .and_then(|d| d.as_str())
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .map(str::to_ascii_lowercase);
+        .map(str::to_ascii_lowercase)
+        .filter(|h| is_sha256(h));
     Some(Asset {
-        name: pick.get("name")?.as_str()?.to_string(),
-        url: pick.get("browser_download_url")?.as_str()?.to_string(),
+        url: download_url(&name),
+        name,
         size_mb: size as f32 / (1024.0 * 1024.0),
         size,
         sha256,
     })
+}
+
+/// Sixty-four hex digits, which is what a SHA-256 is written as.
+fn is_sha256(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn text(v: &serde_json::Value, key: &str) -> String {
@@ -258,51 +261,32 @@ fn text(v: &serde_json::Value, key: &str) -> String {
 }
 
 fn to_release(v: &serde_json::Value) -> Result<Release, String> {
-    let tag = text(v, "tag_name");
-    if tag.is_empty() {
-        return Err("the newest release has no tag".into());
+    let version = text(v, "version").trim_start_matches(['v', 'V']).to_string();
+    if version.is_empty() {
+        return Err("the newest release has no version".into());
     }
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let tag = format!("v{version}");
 
-    // GitHub's `published_at` is a full RFC 3339 timestamp; the day is the part
-    // anybody reads off an About page.
+    // `published_at` is a full timestamp; the day is the part anybody reads
+    // off an About page.
     let published = text(v, "published_at")
         .split('T')
         .next()
         .unwrap_or("")
         .to_string();
 
-    // Cut on a character boundary, not a byte one: a changelog with an em dash
-    // or an emoji in the wrong place would otherwise panic the check.
-    let body = text(v, "body");
-    let mut notes = String::new();
-    let mut notes_clipped = false;
-    for (i, c) in body.char_indices() {
-        if i >= NOTES_MAX {
-            notes_clipped = true;
-            break;
-        }
-        notes.push(c);
-    }
-
-    let name = {
-        let n = text(v, "name");
-        if n.is_empty() { tag.clone() } else { n }
-    };
-
     Ok(Release {
-        tag,
-        version,
-        name,
-        notes: notes.trim_end().to_string(),
-        notes_clipped,
-        url: text(v, "html_url"),
+        name: format!("Audio MultiOut {version}"),
+        // The feed carries no changelog; the notes live on the release page,
+        // which "Open the release page" still opens.
+        notes: String::new(),
+        notes_clipped: false,
+        url: format!("{REPO_URL}/releases/tag/{tag}"),
         published,
         download: windows_asset(v),
-        prerelease: v
-            .get("prerelease")
-            .and_then(|p| p.as_bool())
-            .unwrap_or(false),
+        prerelease: false,
+        tag,
+        version,
     })
 }
 
@@ -469,16 +453,52 @@ fn stage(app: &tauri::AppHandle, name: &str) {
     let _ = app.emit("update-stage", name);
 }
 
-/// Only ever downloads from this app's own releases, and only over https.
+/// Where one published file is downloaded from.
+fn download_url(name: &str) -> String {
+    format!("{FEED_BASE}/download/{}", encode_segment(name))
+}
+
+/// Percent-encode one path segment. File names carry spaces and dots; nothing
+/// in one may be read as a separator.
+fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Only ever downloads this app's own releases, and only over https.
 ///
-/// The address comes from GitHub's own answer about our own repository, never
-/// from the page — the same rule [`open_release`] follows. Without this check
-/// a tampered or redirected reply would be a path to running an arbitrary
-/// executable on the machine, which is the one thing an updater must not be.
+/// The address is built here from the feed's file name, never taken from the
+/// page — the same rule [`open_release`] follows. Without this check a
+/// tampered reply would be a path to running an arbitrary executable on the
+/// machine, which is the one thing an updater must not be.
 fn is_our_download(url: &str) -> bool {
-    url.starts_with(&format!(
-        "https://github.com/{OWNER_REPO}/releases/download/"
-    ))
+    let Some(rest) = url.strip_prefix(&format!("{FEED_BASE}/download/")) else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains(['/', '\\', '?', '#']) && rest != "." && rest != ".."
+}
+
+/// The `x-sha256` value from a dumped set of response headers. With `-L`
+/// curl writes one block per hop; the last statement of it wins.
+fn sha_header(headers: &str) -> Option<String> {
+    headers
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("x-sha256").then(|| {
+                v.trim()
+                    .trim_start_matches("sha256:")
+                    .to_ascii_lowercase()
+            })
+        })
+        .rfind(|h| is_sha256(h))
 }
 
 /// Download the newest release's installer and start it.
@@ -512,44 +532,48 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     let dir = update_dir(&app)?;
     let file = dir.join(&asset.name);
 
-    // Already here and the right size: a refused prompt should not mean
-    // downloading it a second time.
-    let have = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if have == 0 || (asset.size > 0 && have != asset.size) {
-        stage(&app, "downloading");
-        let url = asset.url.clone();
-        let to = file.clone();
-        let got = tauri::async_runtime::spawn_blocking(move || fetch_to(&url, &to))
-            .await
-            .map_err(|e| format!("the download did not finish: {e}"))?;
-        got?;
-    }
+    // Always fetched afresh: the checksum the server states travels with the
+    // download, so a file left from an earlier attempt has nothing to be
+    // checked against.
+    stage(&app, "downloading");
+    let url = asset.url.clone();
+    let to = file.clone();
+    let header = tauri::async_runtime::spawn_blocking(move || fetch_to(&url, &to))
+        .await
+        .map_err(|e| format!("the download did not finish: {e}"))??;
 
     stage(&app, "verifying");
+    let refuse = |why: String| {
+        let _ = std::fs::remove_file(&file);
+        Err(why)
+    };
     let got = file
         .metadata()
         .map_err(|e| format!("the downloaded file is not readable: {e}"))?
         .len();
     if asset.size > 0 && got != asset.size {
         // Half an installer will still start and still fail, later and less
-        // clearly. Refuse it here, and drop it so the next attempt refetches.
-        let _ = std::fs::remove_file(&file);
-        return Err(format!(
+        // clearly.
+        return refuse(format!(
             "the download is {got} bytes but should be {} — it was cut short",
             asset.size
         ));
     }
-    if let Some(want) = &asset.sha256 {
-        // GitHub's API states each asset's SHA-256, and this download is
-        // about to be *run*. Matching the hash proves the bytes on disk are
-        // the bytes that were published — a stronger claim than anything the
-        // transport can make, and one that stays true however the connection
-        // was reached.
-        let have = sha256_of(&file)?;
-        if !have.eq_ignore_ascii_case(want) {
-            let _ = std::fs::remove_file(&file);
-            return Err("the download does not match the published checksum".into());
+    // The download's own x-sha256 is what the bytes must match. The feed
+    // states the hash too; if both are there they must agree, and with
+    // neither there is nothing to prove the file is ours, so it is not run.
+    let want = match (header, asset.sha256.clone()) {
+        (Some(h), Some(f)) if h != f => {
+            return refuse("the update server gave two different checksums".into());
         }
+        (Some(h), _) | (None, Some(h)) => h,
+        (None, None) => {
+            return refuse("the update server stated no checksum for the download".into());
+        }
+    };
+    let have = sha256_of(&file)?;
+    if !have.eq_ignore_ascii_case(&want) {
+        return refuse("the download does not match the published checksum".into());
     }
 
     app.state::<crate::appinfo::AppInfo>().record(
@@ -572,8 +596,9 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 /// Fetch one URL to one path with the `curl` Windows ships, as the rest of
-/// this app does.
-fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
+/// this app does, returning the `x-sha256` header the server sent with it.
+fn fetch_to(url: &str, to: &std::path::Path) -> Result<Option<String>, String> {
+    let headers = to.with_extension("headers");
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
         "-L",
@@ -581,16 +606,17 @@ fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
         "--silent",
         "--show-error",
         // As in `fetch`: an unreachable revocation server must not fail the
-        // download. What it can no longer vouch for, the SHA-256 check below
-        // proves outright -- the hash comes from GitHub's API answer, so the
-        // bytes on disk are the published bytes or they are refused.
+        // download. What it can no longer vouch for, the SHA-256 check
+        // proves outright.
         "--ssl-revoke-best-effort",
         "--max-time",
         "600",
         "-A",
         USER_AGENT,
-        "-o",
+        "-D",
     ])
+    .arg(&headers)
+    .arg("-o")
     .arg(to)
     .arg(url);
 
@@ -601,8 +627,10 @@ fn fetch_to(url: &str, to: &std::path::Path) -> Result<(), String> {
     }
 
     let out = cmd.output().map_err(|e| format!("running curl: {e}"))?;
+    let sent = std::fs::read_to_string(&headers).unwrap_or_default();
+    let _ = std::fs::remove_file(&headers);
     if out.status.success() {
-        return Ok(());
+        return Ok(sha_header(&sent));
     }
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let _ = std::fs::remove_file(to);
@@ -733,8 +761,9 @@ fn open(_target: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOTES_MAX, is_our_download, newer_than, sha256_of, to_release};
-
+    use super::{
+        FEED_BASE, download_url, is_our_download, newer_than, sha256_of, sha_header, to_release,
+    };
 
     #[test]
     fn compares_numerically_not_as_text() {
@@ -751,8 +780,6 @@ mod tests {
 
     #[test]
     fn a_pre_release_is_the_version_it_precedes() {
-        // Not newer than the release it is a candidate for, so somebody on
-        // 1.0.0 is never offered 1.0.0-rc2 as an upgrade.
         assert!(!newer_than("1.0.0-rc2", "1.0.0"));
         assert!(newer_than("1.1.0-rc1", "1.0.0"));
     }
@@ -763,31 +790,20 @@ mod tests {
         assert!(!newer_than("not-a-version", "0.1.0"));
     }
 
-    /* ------------------------------------------------ reading a release --
-     *
-     * The "there is an update" path cannot be reached until a release is
-     * actually published, so it is pinned here against the shape GitHub
-     * really sends rather than left to be discovered on the day it matters.
-     */
-
-    /// A release as GitHub actually sends one, cut down to the fields read
-    /// here and keeping the two that matter: `published_at` is a full
-    /// timestamp, and `assets` carries things nobody wants alongside the
-    /// installer.
+    /// The feed's answer, in the shape Prod Cloud documents. The portable exe
+    /// is listed first on purpose: it must not be what gets installed.
     fn sample() -> serde_json::Value {
         serde_json::json!({
-            "tag_name": "v0.2.0",
-            "name": "0.2.0 — per-device delay",
-            "body": "- Delay per output, for Bluetooth\r\n- Fixed the meter\r\n",
-            "html_url": "https://github.com/Salman23lol/audio-multiout-releases/releases/tag/v0.2.0",
+            "name": "audio-multiout",
+            "version": "0.2.0",
             "published_at": "2026-09-01T18:04:11Z",
-            "prerelease": false,
-            "assets": [
-                { "name": "checksums.txt", "browser_download_url": "https://x/checksums.txt", "size": 210 },
-                { "name": "AudioMultiOut_0.2.0_x64_en-US.msi",
-                  "browser_download_url": "https://x/AudioMultiOut_0.2.0_x64_en-US.msi",
-                  "size": 7_340_032,
-                  "digest": "sha256:B923F091B65FAF9D3DA9DE652EF5D78C1AC71F0D3441D4FD00A55AEE16998344" }
+            "files": [
+                { "name": "AudioMultiOut_0.2.0_x64-portable.exe", "size": 6_000_000,
+                  "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+                { "name": "Audio.MultiOut_0.2.0_x64_en-US.msi", "size": 2_900_000,
+                  "sha256": "2222222222222222222222222222222222222222222222222222222222222222" },
+                { "name": "Audio.MultiOut_0.2.0_x64-setup.exe", "size": 7_340_032,
+                  "sha256": "B923F091B65FAF9D3DA9DE652EF5D78C1AC71F0D3441D4FD00A55AEE16998344" }
             ]
         })
     }
@@ -796,93 +812,47 @@ mod tests {
     fn a_release_is_read_the_way_the_panel_shows_it() {
         let r = to_release(&sample()).expect("a well-formed release parses");
         assert_eq!(r.tag, "v0.2.0");
-        // The tag is what GitHub sorts by; the version is what gets compared.
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.published, "2026-09-01");
-        assert!(!r.notes_clipped);
-        assert!(r.notes.starts_with("- Delay per output"));
         assert!(newer_than(&r.version, "0.1.0"));
     }
 
     #[test]
-    fn the_installer_is_picked_and_the_checksum_file_is_not() {
+    fn the_setup_exe_is_picked_not_the_portable_one() {
         let asset = to_release(&sample()).unwrap().download.expect("an installer");
-        assert_eq!(asset.name, "AudioMultiOut_0.2.0_x64_en-US.msi");
-        assert!((asset.size_mb - 7.0).abs() < 0.01);
+        assert_eq!(asset.name, "Audio.MultiOut_0.2.0_x64-setup.exe");
+        assert_eq!(asset.size, 7_340_032);
+        assert_eq!(
+            asset.url,
+            format!("{FEED_BASE}/download/Audio.MultiOut_0.2.0_x64-setup.exe")
+        );
+        assert!(is_our_download(&asset.url));
     }
 
     #[test]
-    fn a_release_with_nothing_attached_offers_no_download() {
+    fn the_msi_is_used_when_there_is_no_setup_exe() {
         let mut v = sample();
-        v["assets"] = serde_json::json!([
-            { "name": "Source code (zip)", "browser_download_url": "https://x/s.zip", "size": 900 }
-        ]);
-        // GitHub attaches source archives to every release. Offering one as
-        // "the download" would send somebody a zip they cannot install.
+        v["files"].as_array_mut().unwrap().pop();
+        let asset = to_release(&v).unwrap().download.expect("an installer");
+        assert!(asset.name.ends_with(".msi"));
+    }
+
+    #[test]
+    fn a_release_with_only_a_portable_exe_offers_no_install() {
+        let mut v = sample();
+        v["files"].as_array_mut().unwrap().truncate(1);
         assert!(to_release(&v).unwrap().download.is_none());
     }
 
     #[test]
-    fn an_untagged_release_is_refused_rather_than_shown_as_version_nothing() {
+    fn a_release_without_a_version_is_refused() {
         let mut v = sample();
-        v["tag_name"] = serde_json::json!("");
+        v["version"] = serde_json::json!("");
         assert!(to_release(&v).is_err());
     }
 
     #[test]
-    fn a_release_with_no_name_falls_back_to_its_tag() {
-        let mut v = sample();
-        v["name"] = serde_json::json!("");
-        assert_eq!(to_release(&v).unwrap().name, "v0.2.0");
-    }
-
-    #[test]
-    fn a_long_changelog_is_cut_on_a_character_boundary() {
-        let mut v = sample();
-        // Multi-byte characters straddling the cap: slicing by byte index here
-        // would panic rather than truncate.
-        v["body"] = serde_json::json!("— dash ".repeat(600));
-        let r = to_release(&v).unwrap();
-        assert!(r.notes_clipped);
-        assert!(r.notes.chars().count() <= NOTES_MAX);
-    }
-
-    #[test]
-    fn only_this_app_s_own_releases_are_downloadable() {
-        assert!(is_our_download(
-            "https://github.com/Salman23lol/audio-multiout-releases/releases/download/v0.3.0/setup.exe"
-        ));
-    }
-
-    #[test]
-    fn an_installer_from_anywhere_else_is_refused() {
-        // Each of these is a way a tampered or redirected reply could try to
-        // put an executable of its choosing in front of the machine. The
-        // updater downloads and runs whatever this returns true for, so it has
-        // to be exactly one repository over exactly one scheme.
-        for url in [
-            // Another repository entirely.
-            "https://github.com/someone-else/evil/releases/download/v1/setup.exe",
-            // The right owner, the wrong repository.
-            "https://github.com/Salman23lol/not-us/releases/download/v1/setup.exe",
-            // The right path on the wrong host.
-            "https://github.com.evil.test/Salman23lol/audio-multiout-releases/releases/download/v1/x.exe",
-            // Plaintext, which is a downgrade whoever offers it.
-            "http://github.com/Salman23lol/audio-multiout-releases/releases/download/v1/x.exe",
-            // Not a release download at all.
-            "https://github.com/Salman23lol/audio-multiout-releases/raw/main/x.exe",
-            // A local file, which would skip the network entirely.
-            "file:///C:/Windows/System32/cmd.exe",
-            "",
-        ] {
-            assert!(!is_our_download(url), "accepted {url}");
-        }
-    }
-
-    #[test]
-    fn the_published_digest_travels_with_the_asset_in_lowercase() {
-        // GitHub reports it uppercase or lower as it pleases; comparisons
-        // are made in one case so the report's mood cannot fail a download.
+    fn the_published_hash_travels_with_the_asset_in_lowercase() {
         let asset = to_release(&sample()).unwrap().download.expect("an installer");
         assert_eq!(
             asset.sha256.as_deref(),
@@ -891,18 +861,51 @@ mod tests {
     }
 
     #[test]
-    fn a_release_without_a_digest_still_offers_its_download() {
+    fn a_malformed_hash_is_treated_as_none() {
         let mut v = sample();
-        v["assets"][1].as_object_mut().unwrap().remove("digest");
+        v["files"][2]["sha256"] = serde_json::json!("not-a-hash");
         let asset = to_release(&v).unwrap().download.expect("an installer");
         assert_eq!(asset.sha256, None);
     }
 
     #[test]
+    fn file_names_are_encoded_into_one_path_segment() {
+        let url = download_url("Audio MultiOut_0.5.2 setup.exe");
+        assert!(url.ends_with("/download/Audio%20MultiOut_0.5.2%20setup.exe"));
+        assert!(is_our_download(&url));
+        assert!(download_url("../x.exe").ends_with("/download/..%2Fx.exe"));
+    }
+
+    #[test]
+    fn an_installer_from_anywhere_else_is_refused() {
+        for url in [
+            "https://github.com/Salman23lol/audio-multiout-releases/releases/download/v1/setup.exe",
+            "https://prod-cloud.vercel.app/api/apps/get/someone-else/audio-multiout/download/x.exe",
+            "https://prod-cloud.vercel.app/api/apps/get/salman/another-app/download/x.exe",
+            "https://prod-cloud.vercel.app.evil.test/api/apps/get/salman/audio-multiout/download/x.exe",
+            "http://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/download/x.exe",
+            "https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/download/../latest",
+            "https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/download/",
+            "file:///C:/Windows/System32/cmd.exe",
+            "",
+        ] {
+            assert!(!is_our_download(url), "accepted {url}");
+        }
+    }
+
+    #[test]
+    fn the_x_sha256_header_is_read_from_a_header_dump() {
+        let dump = "HTTP/1.1 302 Found\r\nlocation: /x\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 3\r\nX-SHA256: BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\r\n\r\n";
+        assert_eq!(
+            sha_header(dump).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(sha_header("HTTP/1.1 200 OK\r\nx-sha256: nonsense\r\n"), None);
+        assert_eq!(sha_header("HTTP/1.1 200 OK\r\n"), None);
+    }
+
+    #[test]
     fn certutil_hashes_a_file_to_the_answer_everyone_agrees_on() {
-        // The one hash every SHA-256 implementation is tested against. If
-        // this passes, the certutil plumbing -- spawning, parsing, case --
-        // is right end to end, on the machine the app actually runs on.
         let dir = std::env::temp_dir().join("multiout-sha-test");
         std::fs::create_dir_all(&dir).expect("temp dir");
         let f = dir.join("abc.bin");
@@ -915,4 +918,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
