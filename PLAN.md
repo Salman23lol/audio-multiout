@@ -1,6 +1,32 @@
 # Audio MultiOut — rebuild plan
 
-Written 2026-10-31. Status: **plan only, nothing changed yet.**
+Written 2026-10-31. Status: **Phase 0 done, Phase 1 code done — reboot checklist pending.**
+
+## Progress
+
+**2026-11-02**
+- Phase 0: removed the `MultiAudio` startup entry (was
+  `"D:\Random\MultiAudio\bin\MultiAudio.exe" --tray`). Feature scope still open.
+- Phase 1, steps 1, 2, 3, 5, 6 implemented:
+  - `engine/src/supervisor.rs` — pure planning logic: endpoint-ID → exact name →
+    "`2- `"-prefix-insensitive matching, wait/start/restart/add/remove decisions,
+    and a 0.5 s → 30 s backoff with no give-up. 17 unit tests.
+  - Engine reports per-stream health (`Engine::health`): fatal output/capture
+    errors are recorded instead of `eprintln!`, and a callback counter lets a
+    stalled stream be detected (4 s without callbacks).
+  - `gui/src-tauri/src/supervisor.rs` — background thread that reconciles the
+    wanted routing every second and on every device event. Replaces the 2-minute
+    boot retry and the 3 s name-only device poller.
+  - `gui/src-tauri/src/devnotify.rs` — WASAPI `IMMNotificationClient`.
+  - `gui/src-tauri/src/diaglog.rs` — `%APPDATA%\com.audiomultiout.app\logs\audio.log`
+    (1 MB rollover); every activity-feed entry and device event is written there.
+  - Settings now remember endpoint IDs (`device_ids`), filled on every start.
+  - Status shows why nothing is playing ("Waiting for Speakers (USB Audio Device)").
+- Verified live with an isolated config: starts at launch, follows a renamed
+  (`2- `) device, waits for a missing one. All workspace tests and clippy pass.
+- Not yet done: step 4 (explicit sleep/resume hook — device events and the stall
+  watchdog should cover it, to be confirmed by the checklist), and the reboot
+  checklist itself, which needs this build installed.
 
 ## Why
 

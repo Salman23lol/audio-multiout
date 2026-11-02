@@ -32,6 +32,12 @@ base64 = "0.22"
 # Reading the uninstall list, to tell a bundled install from a loose exe.
 winreg = "0.55"
 
+[target.'cfg(windows)'.dependencies.windows-core]
+# The #[implement] macro behind the device-change listener names this crate
+# directly, so it must be a dependency in its own right, at the same version
+# the `windows` crate below uses.
+version = "0.62"
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [

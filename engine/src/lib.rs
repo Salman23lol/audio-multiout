@@ -15,10 +15,11 @@ pub mod input;
 pub mod playback;
 pub mod realtime;
 pub mod resample;
+pub mod supervisor;
 
 pub use devices::{Entry, output_devices};
 pub use dsp::{BANDS_HZ, EqSettings, Equalizer};
-pub use engine::{Engine, EngineConfig, Snapshot, Tap, TargetInfo, TargetSnapshot};
+pub use engine::{Engine, EngineConfig, Health, Snapshot, Tap, TargetHealth, TargetInfo, TargetSnapshot};
 pub use playback::{Playback, PlaybackInfo};
 pub use realtime::{boost_process, pro_audio};
 

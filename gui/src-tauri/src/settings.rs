@@ -94,6 +94,11 @@ pub struct Settings {
     pub mini_x: Option<f64>,
     #[serde(default)]
     pub mini_y: Option<f64>,
+    /// Windows endpoint ID for each remembered device name. Names change when
+    /// a USB device moves port; IDs do not. Absent from older files, in which
+    /// case devices are found by name until they are next started.
+    #[serde(default)]
+    pub device_ids: BTreeMap<String, String>,
 }
 
 /// What one output remembers between runs.
@@ -144,6 +149,7 @@ impl Default for Settings {
             page_hotkeys: BTreeMap::new(),
             mini_x: None,
             mini_y: None,
+            device_ids: BTreeMap::new(),
         }
     }
 }

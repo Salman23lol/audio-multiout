@@ -10,6 +10,10 @@
 
 mod appinfo;
 mod cursors;
+#[cfg(windows)]
+mod devnotify;
+mod diaglog;
+mod supervisor;
 mod hotkey;
 #[cfg(windows)]
 mod apps;
@@ -43,6 +47,8 @@ struct AppState {
     settings: Mutex<Settings>,
     /// Network rooms: hosting, listening, and what is on the network.
     rooms: rooms::Rooms,
+    /// Keeps the routing running across device changes and failures.
+    supervisor: supervisor::Supervisor,
 }
 
 #[derive(Serialize)]
@@ -86,6 +92,10 @@ struct StatusDto {
     source_peak: f32,
     source_db: Option<f32>,
     fault: Option<String>,
+    /// What the supervisor is doing: "Playing …", "Waiting for …".
+    state: String,
+    /// Whether routing is meant to be on (it may be waiting for devices).
+    wanted: bool,
     dropped: u64,
     gaps: u64,
     /// One entry per target currently receiving audio, in engine order.
@@ -162,12 +172,12 @@ fn list_devices() -> Result<Vec<DeviceDto>, String> {
 }
 
 #[cfg(windows)]
-fn is_cable(name: &str) -> bool {
+pub(crate) fn is_cable(name: &str) -> bool {
     vcable::family_of(name).is_some()
 }
 
 #[cfg(not(windows))]
-fn is_cable(_name: &str) -> bool {
+pub(crate) fn is_cable(_name: &str) -> bool {
     false
 }
 
@@ -224,8 +234,10 @@ fn start(
         s.source = Some(running.source_name.clone());
         s.targets = running.targets.iter().map(|t| t.name.clone()).collect();
         s.latency_ms = req.latency_ms;
+        remember_ids(&mut s, &entries);
         let _ = settings::save(&app, &s);
     }
+    state.supervisor.set_wanted(true);
 
     for t in &running.targets {
         apply_target_setting(&state, &t.name);
@@ -254,6 +266,17 @@ fn start(
     );
     refresh_tray(&app);
     Ok(running)
+}
+
+/// Record each device's endpoint ID next to its name, so it can be found
+/// again after Windows renames it.
+fn remember_ids(s: &mut Settings, entries: &[devices::Entry]) {
+    let names: Vec<String> = s.source.iter().chain(s.targets.iter()).cloned().collect();
+    for name in names {
+        if let Some(id) = entries.iter().find(|e| e.name == name).and_then(|e| e.id.clone()) {
+            s.device_ids.insert(name, id);
+        }
+    }
 }
 
 fn describe(engine: &Engine) -> RunningDto {
@@ -286,6 +309,11 @@ fn add_target(
     };
     apply_target_setting(&state, &dto.name);
     remember_targets(&app, &state);
+    if let Ok(entries) = devices::output_devices() {
+        let mut s = state.settings.lock().unwrap();
+        remember_ids(&mut s, &entries);
+        let _ = settings::save(&app, &s);
+    }
     app.state::<appinfo::AppInfo>()
         .record("audio", format!("{} connected", dto.name));
     refresh_tray(&app);
@@ -312,7 +340,11 @@ fn remove_target(
             false
         }
     };
-    remember_targets(&app, &state);
+    if emptied {
+        state.supervisor.set_wanted(false);
+    } else {
+        remember_targets(&app, &state);
+    }
     if emptied {
         app.state::<appinfo::AppInfo>()
             .record("audio", "Last output removed, routing stopped");
@@ -397,6 +429,7 @@ fn remember_targets(app: &tauri::AppHandle, state: &tauri::State<'_, AppState>) 
 
 #[tauri::command]
 fn stop(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
+    state.supervisor.set_wanted(false);
     *state.engine.lock().unwrap() = None;
     app.state::<appinfo::AppInfo>()
         .record("audio", "Audio routing stopped");
@@ -406,6 +439,8 @@ fn stop(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
 /// Polled about ten times a second to drive the level meters.
 #[tauri::command]
 fn status(state: tauri::State<'_, AppState>) -> StatusDto {
+    let sup_state = state.supervisor.status();
+    let wanted = state.supervisor.wanted();
     let slot = state.engine.lock().unwrap();
     let Some(engine) = slot.as_ref() else {
         return StatusDto {
@@ -415,7 +450,11 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
             latency_ms: None,
             source_peak: 0.0,
             source_db: None,
-            fault: None,
+            // Waiting is not a fault, but it is the answer to "why is nothing
+            // playing?", so the page's existing banner shows it.
+            fault: wanted.then(|| sup_state.clone()),
+            state: sup_state,
+            wanted,
             dropped: 0,
             gaps: 0,
             levels: Vec::new(),
@@ -440,6 +479,8 @@ fn status(state: tauri::State<'_, AppState>) -> StatusDto {
             None
         },
         fault: engine.fault(),
+        state: sup_state,
+        wanted,
         dropped: snap.dropped,
         gaps: snap.gaps,
         levels: snap
@@ -930,6 +971,7 @@ pub(crate) fn announce_visibility(app: &tauri::AppHandle, visible: bool) {
 /// Quit for real, releasing every device.
 #[tauri::command]
 fn quit(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
+    state.supervisor.set_wanted(false);
     *state.engine.lock().unwrap() = None;
     keyboard::shutdown(&app.state::<keyboard::KeyboardState>());
     app.exit(0);
@@ -1013,106 +1055,6 @@ pub(crate) fn toggle_mute_all(app: &tauri::AppHandle) {
     );
 }
 
-/// Attach devices that appear while audio is routing, when asked to.
-///
-/// Every few seconds is enough: plugging in a headset is a human act, and
-/// enumeration walks each device's property store, so this deliberately runs
-/// at the same unhurried cadence the page itself reads the device list at.
-///
-/// The first successful enumeration only sets the baseline. Everything
-/// already present when the app started is not "newly attached", however
-/// recently it arrived — attaching a machine's whole device list because the
-/// app launched is the bug, not the feature.
-fn watch_for_new_devices(app: &tauri::AppHandle) {
-    let mut known: Option<Vec<String>> = None;
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3));
-
-        let Ok(entries) = devices::output_devices() else {
-            continue;
-        };
-        let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
-        let Some(before) = known.replace(names.clone()) else {
-            continue; // the baseline, nothing to compare against yet
-        };
-        let fresh: Vec<&String> = names.iter().filter(|n| !before.contains(n)).collect();
-        if fresh.is_empty() {
-            continue;
-        }
-
-        let state = app.state::<AppState>();
-        let (auto_attach, auto_mirror, saved_targets) = {
-            let s = state.settings.lock().unwrap();
-            (s.auto_attach, s.auto_mirror, s.targets.clone())
-        };
-
-        // Nothing routing yet — typically a headset that connected after the
-        // app launched at boot. Start the saved setup now that it is here.
-        if state.engine.lock().unwrap().is_none() {
-            if auto_mirror && fresh.iter().any(|n| saved_targets.contains(n)) {
-                let s = state.settings.lock().unwrap().clone();
-                auto_start(app, &s);
-            }
-            continue;
-        }
-
-        // A device the user already chose always comes back; an unknown one
-        // only joins when auto-attach is on.
-        let fresh: Vec<&String> = fresh
-            .into_iter()
-            .filter(|n| auto_attach || saved_targets.contains(n))
-            .collect();
-
-        for name in fresh {
-            // The saved per-device volume applies from the first sample: a
-            // headset somebody had at 40% must not come back at full blast.
-            let setting = state
-                .settings
-                .lock()
-                .unwrap()
-                .target_settings
-                .get(name)
-                .cloned()
-                .unwrap_or_default();
-
-            let attached = {
-                let slot = state.engine.lock().unwrap();
-                let Some(engine) = slot.as_ref() else { break };
-                engine.add_target(name, setting.gain).map(|_| {
-                    let _ = engine.configure_target(
-                        name,
-                        None,
-                        Some(setting.muted),
-                        Some(setting.delay_ms),
-                    );
-                })
-            };
-
-            let info = app.state::<appinfo::AppInfo>();
-            match attached {
-                Ok(()) => {
-                    info.record("audio", format!("{name} was plugged in and joined the outputs"));
-                    // Remembered by name, so the next manual start includes it.
-                    let mut s = state.settings.lock().unwrap();
-                    if !s.targets.iter().any(|t| t == name) {
-                        s.targets.push(name.clone());
-                        let _ = settings::save(app, &s);
-                    }
-                    refresh_tray(app);
-                }
-                // "Already sending" and "that is the source" are not news:
-                // the device came back to a graph that already carries it.
-                Err(e) => {
-                    let why = format!("{e:#}");
-                    if !why.contains("already") && !why.contains("source device") {
-                        info.record("audio", format!("{name} appeared but could not join: {why}"));
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Shown in the tray tooltip and the startup registration.
 const APP_NAME: &str = "Audio MultiOut";
 
@@ -1143,49 +1085,6 @@ pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
     let text = format!("{APP_NAME} — {}", parts.join(", "));
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(&text));
-    }
-}
-
-/// Resume the saved setup at launch. Best effort: if a remembered device is
-/// gone, mirror to whatever is left rather than failing to start at all.
-fn auto_start(app: &tauri::AppHandle, s: &Settings) {
-    if app.state::<AppState>().engine.lock().unwrap().is_some() {
-        return;
-    }
-    let Ok(entries) = devices::output_devices() else {
-        return;
-    };
-
-    let source = match &s.source {
-        Some(name) => entries.iter().position(|e| &e.name == name),
-        None => entries.iter().position(|e| e.is_default),
-    };
-    let Some(source) = source.or_else(|| entries.iter().position(|e| e.is_default)) else {
-        return;
-    };
-
-    let targets: Vec<(usize, f32)> = s
-        .targets
-        .iter()
-        .filter_map(|name| entries.iter().position(|e| &e.name == name))
-        .filter(|i| *i != source)
-        .map(|i| (i, 1.0))
-        .collect();
-    if targets.is_empty() {
-        return;
-    }
-
-    match Engine::start(EngineConfig {
-        eq: s.eq.clone(),
-        source,
-        targets,
-        latency_ms: s.latency_ms,
-    }) {
-        Ok(engine) => {
-            *app.state::<AppState>().engine.lock().unwrap() = Some(engine);
-            refresh_tray(app);
-        }
-        Err(e) => eprintln!("auto-start failed: {e:#}"),
     }
 }
 
@@ -1265,7 +1164,8 @@ pub fn run() {
             update::last_update_check,
             update::open_release,
             update::install_update,
-            update::open_link
+            update::open_link,
+            diaglog::open_audio_log
         ])
         .on_window_event(|window, event| {
             match event {
@@ -1349,17 +1249,13 @@ pub fn run() {
                     .record("app", format!("The {label} shortcut is off: {why}"));
             }
 
-            // Watch for devices arriving, so one plugged in mid-session can
-            // join the running outputs without anybody opening the window.
-            // A thread rather than the page's poll, because the page stops
-            // polling the moment the window is hidden — which is exactly when
-            // audio is most likely to be left running.
-            std::thread::Builder::new()
-                .name("device-watch".into())
-                .spawn({
-                    let handle = handle.clone();
-                    move || watch_for_new_devices(&handle)
-                })?;
+            // Everything about keeping audio running — waiting for devices at
+            // boot, following them when they move, rebuilding streams that
+            // fail — lives in the supervisor, which hears about device
+            // changes from Windows itself.
+            diaglog::init(&handle);
+            diaglog::write("app", &format!("started v{current_version}, args {:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+            supervisor::spawn(&handle);
 
             build_tray(&handle)?;
 
@@ -1370,21 +1266,10 @@ pub fn run() {
                 show_window(&handle);
             }
 
-            // At boot, Bluetooth and USB headsets often appear seconds after
-            // the app does. Keep trying for two minutes rather than giving up
-            // on the first enumeration.
-            if saved.auto_mirror {
-                let handle = handle.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..40 {
-                        let s = handle.state::<AppState>().settings.lock().unwrap().clone();
-                        auto_start(&handle, &s);
-                        if handle.state::<AppState>().engine.lock().unwrap().is_some() {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_secs(3));
-                    }
-                });
+            // Resume the saved setup. The supervisor waits for the devices for
+            // as long as it takes, rather than giving up after a fixed time.
+            if saved.auto_mirror && !saved.targets.is_empty() {
+                app.state::<AppState>().supervisor.set_wanted(true);
             }
 
             // The keyboard mapper is independent of the audio module: it
@@ -1449,6 +1334,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_window(app),
             "stop" => {
+                app.state::<AppState>().supervisor.set_wanted(false);
                 *app.state::<AppState>().engine.lock().unwrap() = None;
                 refresh_tray(app);
             }
@@ -1458,6 +1344,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 refresh_tray(app);
             }
             "quit" => {
+                app.state::<AppState>().supervisor.set_wanted(false);
                 *app.state::<AppState>().engine.lock().unwrap() = None;
                 // Drop the hook explicitly; otherwise exit() can take the
                 // process down with the keyboard still hooked.

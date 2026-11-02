@@ -47,6 +47,8 @@ impl Default for AppInfo {
 
 impl AppInfo {
     pub fn record(&self, kind: &str, text: impl Into<String>) {
+        let text = text.into();
+        crate::diaglog::write(kind, &text);
         let mut log = self.log.lock().unwrap();
         if log.len() == LOG_CAPACITY {
             log.pop_back();
@@ -54,7 +56,7 @@ impl AppInfo {
         log.push_front(Event {
             at: clock_time(),
             kind: kind.to_string(),
-            text: text.into(),
+            text,
         });
     }
 
