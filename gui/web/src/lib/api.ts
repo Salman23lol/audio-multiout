@@ -124,6 +124,7 @@ export const api = {
   addonsRefresh: () => call<AddonView[]>("addons_refresh"),
   addonsInstall: (id: string) => call<AddonView[]>("addons_install", { id }),
   addonsRemove: (id: string) => call<AddonView[]>("addons_remove", { id }),
+  addonsAutoUpdate: (on?: boolean) => call<boolean>("addons_auto_update", { on: on ?? null }),
   addonsSetEnabled: (id: string, on: boolean) => call<AddonView[]>("addons_set_enabled", { id, on }),
   addonCall: <T = unknown>(id: string, method: string, params?: unknown) => call<T>("addon_call", { id, method, params: params ?? null }),
 

@@ -112,10 +112,17 @@ pub struct AddonView {
 }
 
 /// Per-add-on preferences, kept in `<data>/addons/state.json`.
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Prefs {
     #[serde(default)]
     disabled: Vec<String>,
+    /// Install add-on updates by themselves. On unless switched off.
+    #[serde(default = "yes")]
+    auto_update: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Requests waiting for their answer, by request id.
@@ -184,6 +191,12 @@ pub fn installed(app: &tauri::AppHandle) -> Vec<Manifest> {
         .filter(|e| e.path().is_dir())
         .filter_map(|e| manifest(app, &e.file_name().to_string_lossy()))
         .collect()
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { disabled: Vec::new(), auto_update: true }
+    }
 }
 
 fn prefs(app: &tauri::AppHandle) -> Prefs {
@@ -383,7 +396,10 @@ fn curl_json(url: &str) -> Result<Option<Value>, String> {
 }
 
 fn latest(app_id: &str) -> Result<Option<Release>, String> {
-    Ok(match curl_json(&format!("{FEED}/{app_id}/latest"))? {
+    // The feed is cached at the edge; a cache-busting query makes sure a
+    // release published a minute ago is seen now, not hours from now.
+    let bust = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    Ok(match curl_json(&format!("{FEED}/{app_id}/latest?t={bust}"))? {
         Some(v) => serde_json::from_value(v).ok(),
         None => None,
     })
@@ -515,12 +531,18 @@ pub fn addons_list(app: tauri::AppHandle, state: tauri::State<'_, Addons>) -> Ve
 #[tauri::command]
 pub async fn addons_refresh(app: tauri::AppHandle) -> Result<Vec<AddonView>, String> {
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let root = root(&handle).ok_or("no settings folder")?;
+    tauri::async_runtime::spawn_blocking(move || refresh(&handle))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub fn refresh(handle: &tauri::AppHandle) -> Result<Vec<AddonView>, String> {
+    {
+        let root = root(handle).ok_or("no settings folder")?;
         let catalog = fetch_catalog(&root.join(".store"))?;
         let mut feeds = BTreeMap::new();
         let mut ids: Vec<String> = catalog.addons.iter().map(|l| l.id.clone()).collect();
-        ids.extend(installed(&handle).into_iter().map(|m| m.id));
+        ids.extend(installed(handle).into_iter().map(|m| m.id));
         ids.sort();
         ids.dedup();
         for id in ids {
@@ -530,10 +552,43 @@ pub async fn addons_refresh(app: tauri::AppHandle) -> Result<Vec<AddonView>, Str
         }
         let state = handle.state::<Addons>();
         *state.catalog.lock().unwrap() = Some((catalog, feeds));
-        Ok(view(&handle, &state))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let v = view(handle, &state);
+        let _ = tauri::Emitter::emit(handle, "addons-changed", &v);
+        Ok(v)
+    }
+}
+
+/// Check the store now and then, and install add-on updates by themselves
+/// unless the user switched that off. An add-on that is running is stopped,
+/// replaced and started again — the same as pressing Update.
+pub fn watch(app: tauri::AppHandle) {
+    std::thread::sleep(Duration::from_secs(20));
+    loop {
+        if let Ok(list) = refresh(&app)
+            && prefs(&app).auto_update
+        {
+            for a in list.iter().filter(|a| a.update) {
+                match install(&app, &a.id) {
+                    Ok(v) => {
+                        app.state::<crate::appinfo::AppInfo>().record("app", format!("{} updated to {}", a.name, a.latest.clone().unwrap_or_default()));
+                        let _ = tauri::Emitter::emit(&app, "addons-changed", &v);
+                    }
+                    Err(e) => app.state::<crate::appinfo::AppInfo>().record("app", format!("{} could not update: {e}", a.name)),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3 * 3600));
+    }
+}
+
+#[tauri::command]
+pub fn addons_auto_update(app: tauri::AppHandle, on: Option<bool>) -> Result<bool, String> {
+    let mut p = prefs(&app);
+    if let Some(on) = on {
+        p.auto_update = on;
+        save_prefs(&app, &p)?;
+    }
+    Ok(p.auto_update)
 }
 
 /// Download, verify, unpack and start one add-on (also how updating works).

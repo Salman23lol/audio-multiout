@@ -180,7 +180,10 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
         "-A",
         USER_AGENT,
     ])
-    .arg(format!("{FEED_BASE}/latest"));
+    .arg(format!(
+        "{FEED_BASE}/latest?t={}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    ));
 
     #[cfg(windows)]
     {

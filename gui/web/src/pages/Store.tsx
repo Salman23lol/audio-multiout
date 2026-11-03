@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowUpCircle, Check, ChevronRight, Download, ExternalLink, HardDrive, Package, Puzzle, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api } from "../lib/api";
 import { iconFor, useAddons } from "../lib/addons";
 import type { AddonView } from "../lib/api";
 import { ask } from "../ui/Dialog";
@@ -19,7 +20,9 @@ const FEATURES: Record<string, string[]> = {
 type Filter = "all" | "installed" | "available";
 
 export function Store({ open }: { open: (id: string) => void }) {
-  const { addons, loading, storeError, refresh } = useAddons();
+  const { addons, loading, storeError, refresh, updateAll, busy } = useAddons();
+  const [auto, setAuto] = useState<boolean | null>(null);
+  useEffect(() => { api.addonsAutoUpdate().then(setAuto).catch(() => {}); }, []);
   const [filter, setFilter] = useState<Filter>("all");
   const [detail, setDetail] = useState<string | null>(null);
   const list = addons.filter((a) => (filter === "all" ? true : filter === "installed" ? Boolean(a.installed) : !a.installed));
@@ -39,7 +42,14 @@ export function Store({ open }: { open: (id: string) => void }) {
           { value: "installed", label: <>Installed <span className="text-ink-3">{installed}</span></> },
           { value: "available", label: <>Get more <span className="text-ink-3">{addons.length - installed}</span></> },
         ]} />
-        {updates > 0 && <Pill tone="accent" dot live>{updates} update{updates > 1 ? "s" : ""} ready</Pill>}
+        {updates > 0 && <Button size="sm" tone="primary" busy={busy.length > 0} icon={<ArrowUpCircle className="size-4" />} onClick={updateAll}>Update {updates === 1 ? "1 add-on" : `all ${updates}`}</Button>}
+        <span className="flex-1" />
+        {auto !== null && (
+          <label className="flex items-center gap-2 text-sm text-ink-2" title="Check the store every few hours and install add-on updates by themselves">
+            Update add-ons automatically
+            <Switch label="Update add-ons automatically" on={auto} onChange={async (v) => setAuto(await api.addonsAutoUpdate(v))} />
+          </label>
+        )}
       </div>
       {storeError && <Card className="p-4 mb-5 text-sm text-bad bg-bad-soft border-transparent">Couldn't reach the add-on store: {storeError}</Card>}
       {list.length === 0 && !loading && <Card><Empty icon={<Puzzle />} title={filter === "installed" ? "Nothing installed yet" : "Nothing here"}>Pick an add-on from “Get more”.</Empty></Card>}

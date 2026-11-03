@@ -1203,6 +1203,7 @@ pub fn run() {
             addons::addons_install,
             addons::addons_remove,
             addons::addons_set_enabled,
+            addons::addons_auto_update,
             addons::addon_call,
             addons::overlay_call,
             addons::overlay_open_app,
@@ -1375,6 +1376,7 @@ pub fn run() {
                     addons::migrate(&handle);
                     handle.state::<addons::Addons>().start_enabled(&handle);
                     refresh_tray(&handle);
+                    addons::watch(handle);
                 });
             }
 

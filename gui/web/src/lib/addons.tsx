@@ -15,6 +15,7 @@ type Ctx = {
   progress: Record<string, { stage: string; received: number; total: number }>;
   refresh: () => Promise<void>;
   install: (id: string) => Promise<void>;
+  updateAll: () => Promise<void>;
   remove: (id: string) => Promise<void>;
   setEnabled: (id: string, on: boolean) => Promise<void>;
 };
@@ -43,6 +44,15 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => { api.addonsList().then(setAddons).catch(() => {}); refresh(); }, [refresh]);
+  // The app checks the store by itself and may update add-ons in the background.
+  useEffect(() => on<AddonView[]>("addons-changed", setAddons), []);
+  // Look again whenever the window comes back.
+  useEffect(() => {
+    const f = () => { if (document.visibilityState === "visible") refresh(); };
+    document.addEventListener("visibilitychange", f);
+    const off = on<boolean>("window-visible", (v) => v && refresh());
+    return () => { document.removeEventListener("visibilitychange", f); off(); };
+  }, [refresh]);
 
   const act = useCallback(async (id: string, p: () => Promise<AddonView[]>, ok: string) => {
     setBusy((b) => [...b, id]);
@@ -53,7 +63,8 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<Ctx>(() => ({
     addons, loading, storeError, busy, progress, refresh,
-    install: (id) => act(id, () => api.addonsInstall(id), "Installed"),
+    install: (id) => act(id, () => api.addonsInstall(id), addons.find((a) => a.id === id)?.installed ? "Updated" : "Installed"),
+    updateAll: async () => { for (const a of addons.filter((x) => x.update)) await act(a.id, () => api.addonsInstall(a.id), `${a.name} updated`); },
     remove: (id) => act(id, () => api.addonsRemove(id), "Removed"),
     setEnabled: (id, on) => act(id, () => api.addonsSetEnabled(id, on), on ? "Switched on" : "Switched off"),
   }), [addons, loading, storeError, busy, progress, refresh, act]);
