@@ -16,6 +16,7 @@ pub mod playback;
 pub mod realtime;
 pub mod resample;
 pub mod supervisor;
+pub mod sync;
 
 pub use devices::{Entry, output_devices};
 pub use dsp::{BANDS_HZ, EqSettings, Equalizer};

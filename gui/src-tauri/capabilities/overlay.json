@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Add-on overlays (e.g. the Now Playing island). Remote: they are served from addon.localhost, so they are named here explicitly.",
+  "windows": [
+    "overlay-*"
+  ],
+  "remote": {
+    "urls": [
+      "http://addon.localhost/*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging"
+  ]
+}

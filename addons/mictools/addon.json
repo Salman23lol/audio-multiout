@@ -1,0 +1,9 @@
+{
+  "id": "mictools",
+  "name": "Mic Tools",
+  "version": "1.0.0",
+  "exe": "mictools.exe",
+  "ui": "ui/index.html",
+  "icon": "mictools",
+  "description": "Clean up your microphone: AI noise removal, a level boost and a gate, sent to a virtual cable you pick as the mic in Discord, Zoom or games."
+}

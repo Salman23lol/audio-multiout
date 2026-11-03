@@ -66,6 +66,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const offs = [
       on<boolean>("window-visible", (v) => setVisible(v)),
       on<UpdateCheck>("update-found", (u) => setUpdate(u)),
+      on("settings-changed", () => { refresh(); }),
+      on("profile-applied", () => { refresh(); }),
     ];
     return () => offs.forEach((f) => f());
   }, [refresh]);

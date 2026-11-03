@@ -19,6 +19,7 @@ mod hotkey;
 mod apps;
 mod mini;
 mod mixer;
+mod profiles;
 mod rooms;
 mod settings;
 mod setup;
@@ -850,6 +851,64 @@ fn set_settings(
     Ok(s.clone())
 }
 
+#[derive(Serialize)]
+struct SyncResult {
+    device: String,
+    latency_ms: f32,
+    delay_ms: u32,
+}
+
+/// Line the outputs up by ear: measure each one with a microphone and give
+/// the faster ones the delay that makes them match the slowest.
+#[tauri::command]
+async fn sync_outputs(app: tauri::AppHandle, mic: Option<String>) -> Result<Vec<SyncResult>, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let targets = state.settings.lock().unwrap().targets.clone();
+        if targets.len() < 2 {
+            return Err("Turn on at least two outputs to line them up.".to_string());
+        }
+        // The mirrored audio would bleed into the measurement: pause it.
+        let was = state.supervisor.wanted();
+        state.supervisor.set_wanted(false);
+        *state.engine.lock().unwrap() = None;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let mut lat = Vec::new();
+        let mut err = None;
+        for t in &targets {
+            match multiout_engine::sync::measure(t, mic.as_deref(), 3) {
+                Ok(ms) => lat.push((t.clone(), ms)),
+                Err(e) => { err = Some(format!("{e:#}")); break; }
+            }
+        }
+        if was {
+            state.supervisor.set_wanted(true);
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let delays = multiout_engine::sync::delays(&lat).map_err(|e| e.to_string())?;
+        {
+            let mut s = state.settings.lock().unwrap();
+            for (name, d) in &delays {
+                s.target_settings.entry(name.clone()).or_default().delay_ms = *d;
+            }
+            settings::save(&handle, &s)?;
+        }
+        handle.state::<appinfo::AppInfo>().record("audio", format!("Outputs lined up: {}", delays.iter().map(|(n, d)| format!("{n} +{d} ms")).collect::<Vec<_>>().join(", ")));
+        Ok(lat.iter().zip(delays).map(|((n, l), (_, d))| SyncResult { device: n.clone(), latency_ms: *l, delay_ms: d }).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Microphones, for the line-up helper.
+#[tauri::command]
+fn list_microphones() -> Vec<String> {
+    multiout_engine::input::input_devices().map(|l| l.into_iter().map(|d| d.name).collect()).unwrap_or_default()
+}
+
 /// Remember the buffer depth. Takes effect the next time audio starts; a
 /// running graph is not torn down for it, because that is an audible gap.
 #[tauri::command]
@@ -1095,6 +1154,7 @@ pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(&text));
     }
+    refresh_tray_menu(app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1117,6 +1177,8 @@ pub fn run() {
             get_settings,
             set_settings,
             set_latency,
+            sync_outputs,
+            list_microphones,
             set_onboarded,
             set_shortcut,
             set_target_eq,
@@ -1140,6 +1202,13 @@ pub fn run() {
             addons::addons_remove,
             addons::addons_set_enabled,
             addons::addon_call,
+            addons::overlay_call,
+            addons::overlay_open_app,
+            profiles::profile_apply,
+            profiles::profile_save,
+            profiles::profile_delete,
+            profiles::profile_set_apps,
+            profiles::profiles_auto,
             appinfo::app_stats,
             appinfo::activity_log,
             appinfo::win_minimize,
@@ -1272,6 +1341,10 @@ pub fn run() {
             }
             diaglog::write("app", &format!("started v{current_version}, args {:?}", std::env::args().skip(1).collect::<Vec<_>>()));
             supervisor::spawn(&handle);
+            {
+                let handle = handle.clone();
+                let _ = std::thread::Builder::new().name("profile-watch".into()).spawn(move || profiles::watch(handle));
+            }
 
             build_tray(&handle)?;
 
@@ -1308,45 +1381,131 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
-    let stop_item = MenuItem::with_id(app, "stop", "Stop mirroring", true, None::<&str>)?;
-    // The way out of a bad key mapping must not need the keyboard.
-    let keys_off = MenuItem::with_id(
-        app,
-        "keys_off",
-        "Disable keyboard mapping",
-        true,
-        None::<&str>,
-    )?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &stop_item, &keys_off, &quit_item])?;
+/// The tray menu: the things worth doing without opening the window.
+///
+/// Rebuilt whenever what it shows changes (audio on/off, profiles, the EQ
+/// look), so its labels are always the truth rather than a guess.
+fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    use tauri::menu::{CheckMenuItem, PredefinedMenuItem, Submenu};
+    let state = app.state::<AppState>();
+    let playing = state.engine.lock().unwrap().is_some() || state.supervisor.wanted();
+    let s = state.settings.lock().unwrap().clone();
 
+    let head = MenuItem::with_id(app, "noop", if playing { "● Audio is on" } else { "○ Audio is off" }, false, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle_audio", if playing { "Stop audio" } else { "Start audio" }, true, None::<&str>)?;
+    let louder = MenuItem::with_id(app, "vol_up", "Louder", playing, None::<&str>)?;
+    let quieter = MenuItem::with_id(app, "vol_down", "Quieter", playing, None::<&str>)?;
+    let mute = MenuItem::with_id(app, "mute", "Mute / unmute all", playing, None::<&str>)?;
+
+    let profiles = Submenu::with_id(app, "profiles", "Profiles", true)?;
+    if s.profiles.is_empty() {
+        profiles.append(&MenuItem::with_id(app, "noop", "Save one on the Home page", false, None::<&str>)?)?;
+    }
+    for p in &s.profiles {
+        let label = if p.icon.is_empty() { p.name.clone() } else { format!("{} {}", p.icon, p.name) };
+        let on = s.active_profile.as_deref() == Some(p.name.as_str());
+        profiles.append(&CheckMenuItem::with_id(app, format!("profile:{}", p.name), label, true, on, None::<&str>)?)?;
+    }
+    profiles.append(&PredefinedMenuItem::separator(app)?)?;
+    profiles.append(&CheckMenuItem::with_id(app, "auto_profiles", "Switch automatically by app", true, s.auto_profiles, None::<&str>)?)?;
+
+    let looks = Submenu::with_id(app, "looks", "Equaliser", true)?;
+    looks.append(&CheckMenuItem::with_id(app, "eq_toggle", "Equaliser on", true, s.eq.enabled, None::<&str>)?)?;
+    looks.append(&PredefinedMenuItem::separator(app)?)?;
+    for name in s.eq_presets.keys() {
+        looks.append(&MenuItem::with_id(app, format!("look:{name}"), name, true, None::<&str>)?)?;
+    }
+    if s.eq_presets.is_empty() {
+        looks.append(&MenuItem::with_id(app, "noop", "Save looks on the Equaliser page", false, None::<&str>)?)?;
+    }
+
+    let open = MenuItem::with_id(app, "open", "Open Audio Chill", true, None::<&str>)?;
+    let keys_off = MenuItem::with_id(app, "keys_off", "Disable keyboard mapping", app.state::<addons::Addons>().is_running("keyboard"), None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let sep = || PredefinedMenuItem::separator(app);
+    Menu::with_items(app, &[&head, &toggle, &louder, &quieter, &mute, &sep()?, &profiles, &looks, &sep()?, &open, &keys_off, &quit_item])
+}
+
+/// Rebuild the tray menu to match what is happening now.
+pub(crate) fn refresh_tray_menu(app: &tauri::AppHandle) {
+    if let (Some(tray), Ok(menu)) = (app.tray_by_id("main"), tray_menu(app)) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let menu = tray_menu(app)?;
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
         .tooltip("Audio Chill")
         .menu(&menu)
         // Left click opens the window; the menu stays on right click.
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => show_window(app),
-            "stop" => {
-                app.state::<AppState>().supervisor.set_wanted(false);
-                *app.state::<AppState>().engine.lock().unwrap() = None;
-                refresh_tray(app);
+        .on_menu_event(|app, event| {
+            let id = event.id.as_ref().to_string();
+            match id.as_str() {
+                "open" => show_window(app),
+                "toggle_audio" => {
+                    let state = app.state::<AppState>();
+                    let on = state.engine.lock().unwrap().is_some() || state.supervisor.wanted();
+                    state.supervisor.set_wanted(!on);
+                    if on {
+                        *state.engine.lock().unwrap() = None;
+                    }
+                }
+                "vol_up" => nudge_outputs(app, 0.1),
+                "vol_down" => nudge_outputs(app, -0.1),
+                "mute" => toggle_mute_all(app),
+                "auto_profiles" => {
+                    let state = app.state::<AppState>();
+                    let mut s = state.settings.lock().unwrap();
+                    s.auto_profiles = !s.auto_profiles;
+                    let _ = settings::save(app, &s);
+                }
+                "eq_toggle" => {
+                    let state = app.state::<AppState>();
+                    let eq = {
+                        let mut s = state.settings.lock().unwrap();
+                        s.eq.enabled = !s.eq.enabled;
+                        let _ = settings::save(app, &s);
+                        s.eq.clone()
+                    };
+                    if let Some(engine) = state.engine.lock().unwrap().as_ref() {
+                        engine.set_eq(eq);
+                    }
+                }
+                "keys_off" => {
+                    // The way out of a bad mapping must not need the keyboard.
+                    let _ = app.state::<addons::Addons>().call(app, "keyboard", "disable", serde_json::Value::Null);
+                }
+                "quit" => {
+                    app.state::<AppState>().supervisor.set_wanted(false);
+                    *app.state::<AppState>().engine.lock().unwrap() = None;
+                    app.state::<addons::Addons>().stop_all();
+                    app.exit(0);
+                }
+                other => {
+                    if let Some(name) = other.strip_prefix("profile:") {
+                        let _ = profiles::apply(app, name, "picked from the tray");
+                    } else if let Some(name) = other.strip_prefix("look:") {
+                        let state = app.state::<AppState>();
+                        let eq = state.settings.lock().unwrap().eq_presets.get(name).cloned();
+                        if let Some(mut eq) = eq {
+                            eq.enabled = true;
+                            {
+                                let mut s = state.settings.lock().unwrap();
+                                s.eq = eq.clone();
+                                let _ = settings::save(app, &s);
+                            }
+                            if let Some(engine) = state.engine.lock().unwrap().as_ref() {
+                                engine.set_eq(eq);
+                            }
+                        }
+                    }
+                }
             }
-            "keys_off" => {
-                // The way out of a bad mapping must not need the keyboard.
-                let _ = app.state::<addons::Addons>().call(app, "keyboard", "disable", serde_json::Value::Null);
-                refresh_tray(app);
-            }
-            "quit" => {
-                app.state::<AppState>().supervisor.set_wanted(false);
-                *app.state::<AppState>().engine.lock().unwrap() = None;
-                app.state::<addons::Addons>().stop_all();
-                app.exit(0);
-            }
-            _ => {}
+            let _ = app.emit("settings-changed", ());
+            refresh_tray(app);
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {

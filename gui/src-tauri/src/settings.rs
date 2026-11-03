@@ -99,6 +99,33 @@ pub struct Settings {
     /// case devices are found by name until they are next started.
     #[serde(default)]
     pub device_ids: BTreeMap<String, String>,
+    /// Saved setups: where sound comes from, where it goes, and how it is
+    /// shaped. Applied with one click, or automatically when one of its apps
+    /// is in front.
+    #[serde(default)]
+    pub profiles: Vec<AudioProfile>,
+    /// The profile last applied, if any.
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    /// Switch profiles by the app in front.
+    #[serde(default)]
+    pub auto_profiles: bool,
+}
+
+/// One saved setup.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioProfile {
+    pub name: String,
+    /// One emoji or short glyph, for the card and the tray.
+    #[serde(default)]
+    pub icon: String,
+    pub source: Option<String>,
+    pub targets: Vec<String>,
+    pub eq: multiout_engine::EqSettings,
+    /// Executables that switch to this profile when they are in front,
+    /// e.g. `valorant.exe`. Empty means manual only.
+    #[serde(default)]
+    pub apps: Vec<String>,
 }
 
 /// What one output remembers between runs.
@@ -150,6 +177,9 @@ impl Default for Settings {
             mini_x: None,
             mini_y: None,
             device_ids: BTreeMap::new(),
+            profiles: Vec::new(),
+            active_profile: None,
+            auto_profiles: false,
         }
     }
 }

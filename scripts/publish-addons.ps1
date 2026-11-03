@@ -52,6 +52,9 @@ function Publish([string]$App, [string]$Version, [string[]]$Paths, [string]$Toke
     Write-Host "  $App $Version published"
 }
 
+# "-Only a,b" arrives as one string when called through -File; split it.
+if ($Only) { $Only = @($Only | % { $_ -split ',' } | % { $_.Trim() } | ? { $_ }) }
+
 $token = Get-Token
 $who = Invoke-RestMethod -Uri "$Base/api/apps/whoami" -Headers @{ authorization = "Bearer $token" } -TimeoutSec 60
 if (-not $who.googleConnected) { throw "Google is not connected. Open $Base/cloud and press 'Connect Google account'." }
@@ -62,8 +65,10 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 if (-not $CatalogOnly) {
     if (-not $SkipBuild) {
-        Push-Location (Join-Path $Root 'gui/web'); try { npm run build:addons; if ($LASTEXITCODE) { throw 'add-on UI build failed' } } finally { Pop-Location }
-        Push-Location $Root; try { cargo build --release -p chill-addon-keyboard -p chill-addon-cursors; if ($LASTEXITCODE) { throw 'add-on build failed' } } finally { Pop-Location }
+        $ids = @($catalog.addons | % { $_.id } | ? { -not $Only -or $Only -contains $_ })
+        Push-Location (Join-Path $Root 'gui/web'); try { $env:ONLY = ($ids -join ','); npm run build:addons; if ($LASTEXITCODE) { throw 'add-on UI build failed' } } finally { Pop-Location; Remove-Item Env:ONLY -EA 0 }
+        $pk = @($ids | % { '-p'; "chill-addon-$_" })
+        Push-Location $Root; try { cargo build --profile addon @pk; if ($LASTEXITCODE) { throw 'add-on build failed' } } finally { Pop-Location }
     }
     foreach ($entry in $catalog.addons) {
         $id = $entry.id
@@ -74,7 +79,7 @@ if (-not $CatalogOnly) {
         Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force $stage | Out-Null
         Copy-Item (Join-Path $src 'addon.json') $stage
-        Copy-Item (Join-Path $Root "target/release/$($m.exe)") $stage
+        Copy-Item (Join-Path $Root "target/addon/$($m.exe)") $stage
         Copy-Item -Recurse (Join-Path $src 'ui') (Join-Path $stage 'ui')
         $zip = Join-Path $out "$id-$($m.version).zip"
         Remove-Item -Force $zip -ErrorAction SilentlyContinue

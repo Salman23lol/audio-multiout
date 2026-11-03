@@ -1,0 +1,15 @@
+{
+  "id": "nowplaying",
+  "name": "Now Playing",
+  "version": "1.0.0",
+  "exe": "nowplaying.exe",
+  "ui": "ui/index.html",
+  "icon": "nowplaying",
+  "description": "See what's playing in Spotify, your browser or any media app, and control it from a floating island at the top of your screen.",
+  "overlay": {
+    "page": "ui/island.html",
+    "width": 380,
+    "height": 96,
+    "anchor": "top-center"
+  }
+}

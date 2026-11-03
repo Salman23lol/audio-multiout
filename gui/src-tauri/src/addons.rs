@@ -74,6 +74,21 @@ pub struct Manifest {
     pub icon: String,
     #[serde(default)]
     pub description: String,
+    /// A small always-on-top window the add-on shows on the desktop, e.g.
+    /// the Now Playing island.
+    #[serde(default)]
+    pub overlay: Option<Overlay>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Overlay {
+    /// Page inside the add-on folder, e.g. `ui/island.html`.
+    pub page: String,
+    pub width: f64,
+    pub height: f64,
+    /// `top-center` (default) or `bottom-right`.
+    #[serde(default)]
+    pub anchor: String,
 }
 
 fn default_ui() -> String {
@@ -251,6 +266,7 @@ impl Addons {
 
         running.insert(id.to_string(), Running { child, stdin, pending });
         drop(running);
+        sync_overlay(app, id);
         app.state::<crate::appinfo::AppInfo>()
             .record("app", format!("{} started", m.name));
         Ok(())
@@ -535,6 +551,7 @@ pub fn addons_remove(app: tauri::AppHandle, state: tauri::State<'_, Addons>, id:
     let dir = dir_of(&app, &id)?;
     let name = manifest(&app, &id).map(|m| m.name).unwrap_or(id.clone());
     state.stop(&id);
+    sync_overlay(&app, &id);
     std::fs::remove_dir_all(&dir).map_err(|e| format!("removing {}: {e}", dir.display()))?;
     app.state::<crate::appinfo::AppInfo>().record("app", format!("{name} removed"));
     Ok(view(&app, &state))
@@ -553,6 +570,7 @@ pub fn addons_set_enabled(app: tauri::AppHandle, state: tauri::State<'_, Addons>
     } else {
         state.stop(&id);
     }
+    sync_overlay(&app, &id);
     Ok(view(&app, &state))
 }
 
@@ -672,4 +690,95 @@ pub fn migrate(app: &tauri::AppHandle) {
         }
     }
     let _ = std::fs::write(&marker, "");
+}
+
+/* ------------------------------------------------------------- overlays --- */
+
+fn overlay_label(id: &str) -> String {
+    format!("overlay-{id}")
+}
+
+/// Show or hide an add-on's desktop overlay to match whether it is installed,
+/// enabled and running.
+pub fn sync_overlay(app: &tauri::AppHandle, id: &str) {
+    let app = app.clone();
+    let id = id.to_string();
+    // Creating a webview from a command or event handler deadlocks on
+    // Windows; do it off that thread, as the room panel does.
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = overlay_label(&id);
+        let want = enabled(&app, &id) && app.state::<Addons>().is_running(&id);
+        let m = manifest(&app, &id);
+        let existing = app.get_webview_window(&label);
+        match (want, m.and_then(|m| m.overlay), existing) {
+            (true, Some(ov), None) => build_overlay(&app, &id, &ov),
+            (false, _, Some(w)) | (true, None, Some(w)) => {
+                let _ = w.destroy();
+            }
+            _ => {}
+        }
+    });
+}
+
+fn build_overlay(app: &tauri::AppHandle, id: &str, ov: &Overlay) {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+    let page = ov.page.strip_prefix("ui/").unwrap_or(&ov.page);
+    let Ok(url) = format!("http://addon.localhost/{id}/{page}").parse() else { return };
+    let (mut x, mut y) = (40.0, 12.0);
+    if let Ok(Some(m)) = app.primary_monitor() {
+        let s = m.scale_factor();
+        let area = m.work_area();
+        let pos = area.position.to_logical::<f64>(s);
+        let size = area.size.to_logical::<f64>(s);
+        if ov.anchor == "bottom-right" {
+            x = pos.x + size.width - ov.width - 24.0;
+            y = pos.y + size.height - ov.height - 24.0;
+        } else {
+            x = pos.x + (size.width - ov.width) / 2.0;
+            y = pos.y + 8.0;
+        }
+    }
+    let built = WebviewWindowBuilder::new(app, overlay_label(id), WebviewUrl::External(url))
+        .title("Audio Chill")
+        .inner_size(ov.width, ov.height)
+        .position(x, y)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .visible(true)
+        .build();
+    if let Err(e) = built {
+        app.state::<crate::appinfo::AppInfo>().record("app", format!("the {id} overlay could not open: {e}"));
+    }
+}
+
+/// Relay for overlay windows: the same as `addon_call`, but the add-on is
+/// taken from the window that is asking, so an overlay can only ever reach
+/// its own add-on.
+#[tauri::command]
+pub async fn overlay_call(window: tauri::WebviewWindow, method: String, params: Option<Value>) -> Result<Value, String> {
+    let id = window.label().strip_prefix("overlay-").ok_or("not an add-on overlay")?.to_string();
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Addons>().call(&app, &id, &method, params.unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Bring the main window to an add-on's page.
+#[tauri::command]
+pub fn overlay_open_app(window: tauri::WebviewWindow) {
+    let id = window.label().strip_prefix("overlay-").unwrap_or("").to_string();
+    let app = window.app_handle();
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    let _ = tauri::Emitter::emit(app, "show-view", format!("addon:{id}"));
 }

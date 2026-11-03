@@ -1,10 +1,10 @@
 /* Installed add-ons, shared by the sidebar, Home and the store page. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Keyboard, MousePointer2, Puzzle, type LucideIcon } from "lucide-react";
+import { Keyboard, Mic, MousePointer2, Music2, Puzzle, SlidersVertical, type LucideIcon } from "lucide-react";
 import { api, errText, type AddonView } from "./api";
 import { useStore } from "./store";
 
-export const ADDON_ICON: Record<string, LucideIcon> = { keyboard: Keyboard, cursors: MousePointer2 };
+export const ADDON_ICON: Record<string, LucideIcon> = { keyboard: Keyboard, cursors: MousePointer2, nowplaying: Music2, mictools: Mic, appvolume: SlidersVertical };
 export const iconFor = (a: { icon: string; id: string }) => ADDON_ICON[a.icon] ?? ADDON_ICON[a.id] ?? Puzzle;
 
 type Ctx = {

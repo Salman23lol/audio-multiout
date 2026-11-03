@@ -11,6 +11,24 @@
       "name": "Cursor Manager",
       "icon": "cursors",
       "description": "Swap the whole pointer set in one click. Preview a pack before you use it, and undo any change."
+    },
+    {
+      "id": "nowplaying",
+      "name": "Now Playing",
+      "icon": "nowplaying",
+      "description": "See what's playing in Spotify, your browser or any media app — with cover art — and control it from a floating island at the top of your screen."
+    },
+    {
+      "id": "mictools",
+      "name": "Mic Tools",
+      "icon": "mictools",
+      "description": "Clean up your microphone: AI noise removal, a level boost and a gate. Pick the virtual cable as your mic in Discord, Zoom or games."
+    },
+    {
+      "id": "appvolume",
+      "name": "App Volume",
+      "icon": "appvolume",
+      "description": "A volume slider for every app — mute the noisy ones, and boost quiet ones past 100%."
     }
   ]
 }

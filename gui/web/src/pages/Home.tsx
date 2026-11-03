@@ -7,6 +7,7 @@ import { useAddons } from "../lib/addons";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
 import { DeviceIcon } from "../ui/DeviceIcon";
+import { Profiles } from "../ui/Profiles";
 import { Button, Card, Meter, Pill, cx } from "../ui/kit";
 
 export function Home({ go }: { go: (v: View) => void }) {
@@ -96,6 +97,8 @@ export function Home({ go }: { go: (v: View) => void }) {
         value={mine.length ? `${mine.length} installed` : "None yet"}
         sub={mine.length ? mine.map((a) => a.name).join(" · ") : "Keyboard Mapper, Cursor Manager and more"}
       />
+
+      <Profiles />
 
       <Card className="p-6 lg:col-span-2">
         <div className="flex items-center justify-between mb-3">

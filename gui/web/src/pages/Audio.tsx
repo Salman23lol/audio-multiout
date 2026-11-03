@@ -5,6 +5,7 @@ import { api, type Device, type Level } from "../lib/api";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
 import { DeviceIcon } from "../ui/DeviceIcon";
+import { SyncHelper } from "../ui/SyncHelper";
 import { Button, Card, Fade, Meter, PageHead, Pill, Select, Slider, Switch, cx } from "../ui/kit";
 
 export function Audio() {
@@ -105,6 +106,7 @@ export function Audio() {
           {outputs.length === 0 && <Card className="p-8 text-center text-ink-2">No other outputs found. Plug in headphones or speakers and they'll appear here.</Card>}
         </div>
       </div>
+      <SyncHelper count={chosen.size} />
     </div>
   );
 }

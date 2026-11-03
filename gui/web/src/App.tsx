@@ -38,6 +38,7 @@ export function App() {
   const mine = addons.filter((a) => a.installed && a.enabled);
 
   useEffect(() => on<string>("show-view", (v) => {
+    if (v.startsWith("addon:")) return setView(v as View);
     const known = [...NAV, ...NAV_END].some((n) => n.id === v);
     setView(known ? (v as View) : v === "keyboard" || v === "cursors" ? (`addon:${v}` as View) : v === "profiles" || v === "activity" ? "settings" : "dashboard");
   }), []);

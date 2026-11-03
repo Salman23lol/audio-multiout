@@ -25,7 +25,9 @@ export type Settings = {
   theme: string; eq: Eq; eq_presets: Record<string, Eq>; onboarded: boolean;
   target_settings: Record<string, TargetSetting>; check_updates: boolean; auto_attach: boolean;
   toggle_hotkey: string; page_hotkeys: Record<string, string>;
+  profiles: AudioProfile[]; active_profile: string | null; auto_profiles: boolean;
 };
+export type AudioProfile = { name: string; icon: string; source: string | null; targets: string[]; eq: Eq; apps: string[] };
 export type Stats = { uptime: string; memory_mb: number; cpu_percent: number; version: string };
 export type LogEvent = { at: string; kind: string; text: string };
 
@@ -86,6 +88,8 @@ export const api = {
       checkUpdates: s.check_updates, autoAttach: s.auto_attach,
     }),
   setTheme: (theme: string) => call<void>("set_theme", { theme }),
+  syncOutputs: (mic: string | null) => call<{ device: string; latency_ms: number; delay_ms: number }[]>("sync_outputs", { mic }),
+  listMicrophones: () => call<string[]>("list_microphones"),
   setLatency: (ms: number) => call<Settings>("set_latency", { ms }),
   setShortcut: (what: string, combo: string) => call<Settings>("set_shortcut", { what, combo }),
   setOnboarded: (done: boolean) => call<Settings>("set_onboarded", { done }),
@@ -108,6 +112,11 @@ export const api = {
   openLink: (what: string) => call<void>("open_link", { what }),
   updatedFrom: () => call<string | null>("updated_from"),
 
+  profileApply: (name: string) => call<Settings>("profile_apply", { name }),
+  profileSave: (name: string, icon?: string, apps?: string[]) => call<Settings>("profile_save", { name, icon: icon ?? null, apps: apps ?? null }),
+  profileDelete: (name: string) => call<Settings>("profile_delete", { name }),
+  profileSetApps: (name: string, apps: string[], icon?: string) => call<Settings>("profile_set_apps", { name, apps, icon: icon ?? null }),
+  profilesAuto: (on: boolean) => call<Settings>("profiles_auto", { on }),
   addonsList: () => call<AddonView[]>("addons_list"),
   addonsRefresh: () => call<AddonView[]>("addons_refresh"),
   addonsInstall: (id: string) => call<AddonView[]>("addons_install", { id }),
