@@ -11,7 +11,7 @@ const FEATURES: Record<string, string[]> = {
   keyboard: ["Remap any key to media keys, shortcuts or text", "Layers you hold a key for", "Different mappings per app", "A full on-screen keyboard to set it up"],
   cursors: ["Switch whole pointer packs in one click", "Preview a pack before using it", "Undo any change"],
   nowplaying: ["Track, artist and cover art from any media app", "A floating island at the top of the screen", "Play, pause and skip from anywhere"],
-  mictools: ["AI noise removal for your voice", "Boost and noise gate", "Microphone health: finds every hidden mute and fixes it"],
+  mictools: ["AI noise removal with adjustable strength", "Low cut, warmth and presence", "Levelling, gate and limiter", "Voice presets: Natural, Broadcast, Gaming, Calls", "Record and play back to hear yourself", "Microphone health: finds every hidden mute and fixes it"],
   appvolume: ["A volume slider for every app", "Mute single apps", "Boost quiet apps past 100%"],
   rooms: ["Share this PC's sound with others on the network", "Join rooms other PCs host", "A soundboard that plays into your room"],
 };
