@@ -38,3 +38,15 @@ window.addEventListener("message", (e) => {
   document.documentElement.dataset.font = d.font;
 });
 window.parent.postMessage({ __chill: "hello" }, "*");
+
+/** The host's own confirm dialog. */
+let asks = 0;
+const asking = new Map<number, (v: boolean) => void>();
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (d && d.__chill === "answer" && asking.has(d.id)) { asking.get(d.id)!(Boolean(d.ok)); asking.delete(d.id); }
+});
+export function confirm(q: { title: string; body?: string; ok?: string; danger?: boolean }): Promise<boolean> {
+  const id = ++asks;
+  return new Promise((ok) => { asking.set(id, ok); window.parent.postMessage({ __chill: "ask", id, ...q }, "*"); });
+}

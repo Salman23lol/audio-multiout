@@ -1,9 +1,9 @@
 {
   "id": "appvolume",
   "name": "App Volume",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "exe": "appvolume.exe",
   "ui": "ui/index.html",
   "icon": "appvolume",
-  "description": "A volume slider for every app — mute the noisy ones, and boost quiet ones past 100%."
+  "description": "A mixer for every app: real app icons and names, live level meters, mute, and boost quiet apps past 100%."
 }

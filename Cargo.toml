@@ -3,7 +3,7 @@ resolver = "2"
 members = ["engine", "net", "rendezvous", "cli", "autostart", "keys", "gui/src-tauri", "addons/sdk", "addons/keyboard", "addons/cursors", "addons/nowplaying", "addons/mictools", "addons/appvolume", "addons/rooms"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 
 # Cargo's release defaults keep the crate graph in sixteen separate codegen

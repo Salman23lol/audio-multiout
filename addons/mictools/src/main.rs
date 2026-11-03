@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod health;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -189,6 +191,12 @@ fn main() {
             let outs: Vec<String> = output_devices().map(|l| l.into_iter().map(|e| e.name).collect()).unwrap_or_default();
             Ok(json!({ "mics": mics, "outputs": outs }))
         }
+        "health" => health::report().map(|r| serde_json::to_value(r).unwrap()),
+        "set_endpoint" => health::set_endpoint(&param::<String>(&params, "id")?, param(&params, "muted").ok(), param(&params, "volume").ok()).map(|_| Value::Null),
+        "set_hardware" => health::set_hardware(&param::<String>(&params, "id")?, param(&params, "index")?, param(&params, "muted").ok(), param(&params, "db").ok()).map(|_| Value::Null),
+        "allow_privacy" => health::allow_privacy().map(|_| Value::Null),
+        "set_default" => health::set_default(&param::<String>(&params, "id")?, param(&params, "comm_only").unwrap_or(false)).map(|_| Value::Null),
+        "open" => health::open(&param::<String>(&params, "what")?).map(|_| Value::Null),
         "summary" => Ok(json!({ "running": running.lock().unwrap().is_some(), "text": if running.lock().unwrap().is_some() { "Cleaning your mic" } else { "Off" } })),
         other => Err(format!("unknown method {other}")),
     });

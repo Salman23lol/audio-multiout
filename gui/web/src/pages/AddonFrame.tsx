@@ -5,6 +5,7 @@ import { usePrefs } from "../lib/prefs";
 import { useStore } from "../lib/store";
 import { useAddons } from "../lib/addons";
 import { Button, Card, Empty } from "../ui/kit";
+import { ask } from "../ui/Dialog";
 
 /** An add-on's own page, framed, with its requests relayed to its process. */
 export function AddonFrame({ id, back }: { id: string; back: () => void }) {
@@ -24,6 +25,10 @@ export function AddonFrame({ id, back }: { id: string; back: () => void }) {
       if (!d || typeof d !== "object") return;
       if (d.__chill === "hello") return look();
       if (d.__chill === "toast") return toast(String(d.text), d.tone);
+      if (d.__chill === "ask") {
+        const ok = await ask({ title: String(d.title), body: d.body, ok: d.ok, danger: d.danger });
+        return ref.current?.contentWindow?.postMessage({ __chill: "answer", id: d.id, ok }, "*");
+      }
       if (d.__chill !== "call") return;
       const reply = (body: object) => ref.current?.contentWindow?.postMessage({ __chill: "reply", id: d.id, ...body }, "*");
       try { reply({ result: await api.addonCall(id, String(d.method), d.params) }); }

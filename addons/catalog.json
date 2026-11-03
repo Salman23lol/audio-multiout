@@ -22,13 +22,13 @@
       "id": "mictools",
       "name": "Mic Tools",
       "icon": "mictools",
-      "description": "Clean up your microphone: AI noise removal, a level boost and a gate. Pick the virtual cable as your mic in Discord, Zoom or games."
+      "description": "Clean up your microphone — and find and fix every hidden mute in Windows, from privacy settings down to driver-level mutes the Sound panel never shows."
     },
     {
       "id": "appvolume",
       "name": "App Volume",
       "icon": "appvolume",
-      "description": "A volume slider for every app — mute the noisy ones, and boost quiet ones past 100%."
+      "description": "A mixer for every app: real app icons and names, live level meters, mute, and boost quiet apps past 100%."
     },
     {
       "id": "rooms",

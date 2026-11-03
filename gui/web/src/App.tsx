@@ -10,6 +10,7 @@ import { useStore } from "./lib/store";
 import { cx, spring } from "./ui/kit";
 import { Toasts } from "./ui/Toasts";
 import { UpdateBar } from "./ui/UpdateBar";
+import { DialogHost } from "./ui/Dialog";
 import { Home } from "./pages/Home";
 import { Audio } from "./pages/Audio";
 import { Equalizer } from "./pages/Equalizer";
@@ -93,6 +94,7 @@ export function App() {
         </main>
       </div>
       <Toasts />
+      <DialogHost />
       {settings && !settings.onboarded && <Welcome />}
     </div>
   );
