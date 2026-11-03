@@ -4,7 +4,7 @@ import { iconFor, useAddons } from "../lib/addons";
 import { Button, Card, Empty, PageHead, Pill, Switch, cx } from "../ui/kit";
 
 export function Store({ open }: { open: (id: string) => void }) {
-  const { addons, loading, storeError, busy, refresh, install, remove, setEnabled } = useAddons();
+  const { addons, loading, storeError, busy, progress, refresh, install, remove, setEnabled } = useAddons();
   return (
     <div>
       <PageHead
@@ -36,6 +36,14 @@ export function Store({ open }: { open: (id: string) => void }) {
                   {a.installed && <Switch label={`${a.name} on`} on={a.enabled} disabled={working} onChange={(v) => setEnabled(a.id, v)} />}
                 </div>
                 <p className="text-sm text-ink-2 mt-4 flex-1">{a.description}</p>
+                {working && progress[a.id] && (
+                  <div className="mt-4">
+                    <div className="h-1.5 rounded-pill bg-sunk overflow-hidden">
+                      <motion.div className="h-full bg-accent rounded-pill" animate={{ width: progress[a.id].stage === "installing" ? "100%" : progress[a.id].total ? `${(progress[a.id].received / progress[a.id].total) * 100}%` : "8%" }} />
+                    </div>
+                    <div className="text-xs text-ink-3 mt-1">{progress[a.id].stage === "installing" ? "Installing…" : "Downloading…"}</div>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-2 mt-5">
                   {!a.installed ? (
                     <Button tone="primary" busy={working} disabled={!a.latest} icon={<Download className="size-4" />} onClick={() => install(a.id)}>
@@ -45,7 +53,7 @@ export function Store({ open }: { open: (id: string) => void }) {
                     <>
                       <Button tone="primary" disabled={!a.enabled} onClick={() => open(a.id)}>Open</Button>
                       {a.update && <Button busy={working} icon={<ArrowUpCircle className="size-4" />} onClick={() => install(a.id)}>Update</Button>}
-                      <Button tone="ghost" busy={working} icon={<Trash2 className="size-4" />} onClick={() => remove(a.id)}>Remove</Button>
+                      <Button tone="ghost" busy={working} icon={<Trash2 className="size-4" />} onClick={() => { if (confirm(`Remove ${a.name}? Its settings are kept if you get it again.`)) remove(a.id); }}>Remove</Button>
                     </>
                   )}
                 </div>

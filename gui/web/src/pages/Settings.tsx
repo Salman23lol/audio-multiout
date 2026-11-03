@@ -4,6 +4,7 @@ import { api, errText, type Settings } from "../lib/api";
 import { setPrefs, usePrefs, type Font } from "../lib/prefs";
 import { useStore } from "../lib/store";
 import { Button, Card, PageHead, Row, Segmented, Slider, Switch, cx } from "../ui/kit";
+import { Uninstall } from "../ui/Uninstall";
 
 export function SettingsPage() {
   const { settings, setSettings, toast, run } = useStore();
@@ -71,6 +72,8 @@ export function SettingsPage() {
             <Button tone="ghost" size="sm" onClick={() => run(api.setOnboarded(false))}>Show welcome again</Button>
           </div>
         </Card>
+
+        <Uninstall />
       </div>
     </div>
   );

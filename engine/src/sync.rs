@@ -51,6 +51,9 @@ pub fn measure(device: &str, mic: Option<&str>, tries: usize) -> Result<f32> {
         pull(&mut input, &mut scratch);
         std::thread::sleep(Duration::from_millis(10));
     }
+    if scratch.iter().all(|x| *x == 0.0) {
+        bail!("that microphone is sending pure silence — it is muted or unplugged. Unmute it in Windows sound settings (Recording) and try again.");
+    }
     scratch.clear();
 
     let tone = burst();
@@ -97,7 +100,7 @@ pub fn measure(device: &str, mic: Option<&str>, tries: usize) -> Result<f32> {
         }
     }
     if results.is_empty() {
-        bail!("the microphone did not hear {device} — is it near the speakers and not muted?");
+        bail!("the microphone did not hear {device}. If it is muted in Windows sound settings, unmute it; otherwise move it nearer the speakers and turn them up a little.");
     }
     results.sort_by(|a, b| a.partial_cmp(b).unwrap());
     Ok(results[results.len() / 2])

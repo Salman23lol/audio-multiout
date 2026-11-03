@@ -68,7 +68,7 @@ if (-not $CatalogOnly) {
         $ids = @($catalog.addons | % { $_.id } | ? { -not $Only -or $Only -contains $_ })
         Push-Location (Join-Path $Root 'gui/web'); try { $env:ONLY = ($ids -join ','); npm run build:addons; if ($LASTEXITCODE) { throw 'add-on UI build failed' } } finally { Pop-Location; Remove-Item Env:ONLY -EA 0 }
         $pk = @($ids | % { '-p'; "chill-addon-$_" })
-        Push-Location $Root; try { cargo build --profile addon @pk; if ($LASTEXITCODE) { throw 'add-on build failed' } } finally { Pop-Location }
+        Push-Location $Root; try { cargo build --release @pk; if ($LASTEXITCODE) { throw 'add-on build failed' } } finally { Pop-Location }
     }
     foreach ($entry in $catalog.addons) {
         $id = $entry.id
@@ -79,7 +79,7 @@ if (-not $CatalogOnly) {
         Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force $stage | Out-Null
         Copy-Item (Join-Path $src 'addon.json') $stage
-        Copy-Item (Join-Path $Root "target/addon/$($m.exe)") $stage
+        Copy-Item (Join-Path $Root "target/release/$($m.exe)") $stage
         Copy-Item -Recurse (Join-Path $src 'ui') (Join-Path $stage 'ui')
         $zip = Join-Path $out "$id-$($m.version).zip"
         Remove-Item -Force $zip -ErrorAction SilentlyContinue

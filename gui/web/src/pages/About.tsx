@@ -2,24 +2,23 @@ import { motion } from "motion/react";
 import { Download, ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Logo } from "../App";
-import { api, errText, on, type Stats } from "../lib/api";
+import { api, errText, type Stats } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Button, Card, PageHead, Pill } from "../ui/kit";
+import { useUpdateProgress } from "../ui/UpdateBar";
 
-const STAGES: Record<string, string> = { downloading: "Downloading…", verifying: "Checking it is genuine…", starting: "Starting the installer…" };
 
 export function About() {
   const { update, setUpdate, toast, status } = useStore();
   const [stats, setStats] = useState<Stats | null>(null);
   const [checking, setChecking] = useState(false);
-  const [stage, setStage] = useState<string | null>(null);
+  const prog = useUpdateProgress();
 
   useEffect(() => {
     const t = () => api.appStats().then(setStats).catch(() => {});
     t();
     const i = setInterval(t, 2000);
-    const off = on<string>("update-stage", setStage);
-    return () => { clearInterval(i); off(); };
+    return () => clearInterval(i);
   }, []);
 
   const check = async () => {
@@ -64,10 +63,15 @@ export function About() {
             <motion.div initial={{ scale: 0.96, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="mt-4 rounded-[18px] bg-accent-soft p-5">
               <div className="font-display text-[28px] leading-none text-accent">{update.latest.version}</div>
               <div className="text-sm text-ink-2 mt-1">Released {update.latest.published}{update.latest.download ? ` · ${update.latest.download.size_mb.toFixed(1)} MB` : ""}</div>
-              <Button tone="primary" className="mt-4" busy={Boolean(stage)} icon={<Download className="size-4" />}
-                onClick={async () => { try { await api.installUpdate(); } catch (e) { setStage(null); toast(errText(e), "bad"); } }}>
-                {stage ? STAGES[stage] ?? "Working…" : "Install now"}
-              </Button>
+              {prog?.stage === "ready" ? (
+                <Button tone="primary" className="mt-4" icon={<RefreshCw className="size-4" />} onClick={() => api.applyUpdate().catch((e) => toast(errText(e), "bad"))}>Restart to update</Button>
+              ) : (
+                <Button tone="primary" className="mt-4" busy={prog?.stage === "downloading" || prog?.stage === "verifying" || prog?.stage === "installing"} icon={<Download className="size-4" />}
+                  onClick={() => api.installUpdate().catch((e) => toast(errText(e), "bad"))}>
+                  {prog?.stage === "downloading" ? `Downloading ${prog.total ? Math.round((prog.received / prog.total) * 100) : 0}%` : prog?.stage === "verifying" ? "Checking…" : prog?.stage === "installing" ? "Installing…" : "Download update"}
+                </Button>
+              )}
+              {prog?.stage === "error" && <div className="text-xs text-bad mt-2">{prog.error}</div>}
               <div className="flex items-center gap-1.5 text-xs text-ink-3 mt-3"><ShieldCheck className="size-3.5" />The download is checked against its published fingerprint before it runs.</div>
             </motion.div>
           ) : (

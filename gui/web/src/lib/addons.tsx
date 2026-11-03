@@ -1,10 +1,10 @@
 /* Installed add-ons, shared by the sidebar, Home and the store page. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Keyboard, Mic, MousePointer2, Music2, Puzzle, SlidersVertical, type LucideIcon } from "lucide-react";
-import { api, errText, type AddonView } from "./api";
+import { Keyboard, Mic, MousePointer2, Music2, Puzzle, Radio, SlidersVertical, type LucideIcon } from "lucide-react";
+import { api, errText, on, type AddonView } from "./api";
 import { useStore } from "./store";
 
-export const ADDON_ICON: Record<string, LucideIcon> = { keyboard: Keyboard, cursors: MousePointer2, nowplaying: Music2, mictools: Mic, appvolume: SlidersVertical };
+export const ADDON_ICON: Record<string, LucideIcon> = { keyboard: Keyboard, cursors: MousePointer2, nowplaying: Music2, mictools: Mic, appvolume: SlidersVertical, rooms: Radio };
 export const iconFor = (a: { icon: string; id: string }) => ADDON_ICON[a.icon] ?? ADDON_ICON[a.id] ?? Puzzle;
 
 type Ctx = {
@@ -12,6 +12,7 @@ type Ctx = {
   loading: boolean;
   storeError: string | null;
   busy: string[];
+  progress: Record<string, { stage: string; received: number; total: number }>;
   refresh: () => Promise<void>;
   install: (id: string) => Promise<void>;
   remove: (id: string) => Promise<void>;
@@ -30,6 +31,9 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(false);
   const [storeError, setStoreError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string[]>([]);
+  const [progress, setProgress] = useState<Ctx["progress"]>({});
+  useEffect(() => on<{ id: string; stage: string; received: number; total: number }>("addon-progress", (p) =>
+    setProgress((x) => ({ ...x, [p.id]: p }))), []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -48,10 +52,10 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
   }, [toast]);
 
   const value = useMemo<Ctx>(() => ({
-    addons, loading, storeError, busy, refresh,
+    addons, loading, storeError, busy, progress, refresh,
     install: (id) => act(id, () => api.addonsInstall(id), "Installed"),
     remove: (id) => act(id, () => api.addonsRemove(id), "Removed"),
     setEnabled: (id, on) => act(id, () => api.addonsSetEnabled(id, on), on ? "Switched on" : "Switched off"),
-  }), [addons, loading, storeError, busy, refresh, act]);
+  }), [addons, loading, storeError, busy, progress, refresh, act]);
   return <C.Provider value={value}>{children}</C.Provider>;
 }

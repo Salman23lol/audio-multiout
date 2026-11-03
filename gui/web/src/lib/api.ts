@@ -53,6 +53,7 @@ export type CursorLibrary = { active: string; schemes: CursorScheme[]; snapshots
 
 export type Asset = { name: string; url: string; size_mb: number; size: number; sha256: string | null };
 export type Release = { tag: string; version: string; name: string; url: string; published: string; download: Asset | null };
+export type UpdateProgress = { stage: "downloading" | "verifying" | "ready" | "installing" | "error"; version: string | null; received: number; total: number; error: string | null };
 export type UpdateCheck = { current: string; latest: Release | null; newer: boolean; at: string };
 
 export type AddonView = {
@@ -108,6 +109,8 @@ export const api = {
   checkUpdate: () => call<UpdateCheck>("check_update"),
   lastUpdateCheck: () => call<UpdateCheck | null>("last_update_check"),
   installUpdate: () => call<void>("install_update"),
+  applyUpdate: () => call<void>("apply_update"),
+  updateProgress: () => call<UpdateProgress | null>("update_progress"),
   openRelease: () => call<void>("open_release"),
   openLink: (what: string) => call<void>("open_link", { what }),
   updatedFrom: () => call<string | null>("updated_from"),
@@ -135,6 +138,8 @@ export const api = {
   winToggleMaximize: () => call<void>("win_toggle_maximize"),
   winHide: () => call<void>("win_hide"),
   quit: () => call<void>("quit"),
+  uninstallSteps: (keepSettings: boolean) => call<unknown>("uninstall", { startup: true, shortcuts: true, config: !keepSettings }),
+  runUninstaller: () => call<void>("run_windows_uninstaller"),
 };
 
 export function on<T>(event: string, fn: (payload: T) => void): () => void {

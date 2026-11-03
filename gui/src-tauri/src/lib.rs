@@ -20,6 +20,7 @@ mod apps;
 mod mini;
 mod mixer;
 mod profiles;
+mod share;
 mod rooms;
 mod settings;
 mod setup;
@@ -1162,6 +1163,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .manage(addons::Addons::default())
+        .manage(share::Shares::default())
         .manage(appinfo::AppInfo::default())
         .manage(update::Updates::default())
         .manage(hotkey::Hotkeys::default())
@@ -1242,6 +1244,8 @@ pub fn run() {
             update::last_update_check,
             update::open_release,
             update::install_update,
+            update::apply_update,
+            update::update_progress,
             update::open_link,
             diaglog::open_audio_log
         ])
@@ -1481,6 +1485,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 "quit" => {
                     app.state::<AppState>().supervisor.set_wanted(false);
                     *app.state::<AppState>().engine.lock().unwrap() = None;
+                    app.state::<share::Shares>().close_all();
                     app.state::<addons::Addons>().stop_all();
                     app.exit(0);
                 }

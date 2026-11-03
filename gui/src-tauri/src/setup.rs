@@ -500,7 +500,8 @@ pub fn uninstall(
         match config_dir(&app) {
             None => errors.push("no configuration folder is available".to_string()),
             Some(dir) => {
-                for name in ["settings.json", "keys.json", "keys-log.txt"] {
+                let _ = std::fs::remove_dir_all(dir.join("addons"));
+                for name in ["settings.json", "keys.json", "keys-log.txt", "mictools.json"] {
                     if let Err(e) = remove_file_if_present(&dir.join(name)) {
                         errors.push(e);
                     }
@@ -540,13 +541,15 @@ pub fn run_windows_uninstaller(
 ) -> Result<(), String> {
     let entry = windows_uninstaller().ok_or("Windows has no uninstall entry for this app")?;
 
-    // The recorded string is a whole command line, quoting included, so it is
-    // handed to the shell verbatim rather than split into arguments here.
+    // Silent: the app already asked "are you sure" in its own window, so the
+    // uninstaller runs without a wizard. Add-ons and the app's settings go
+    // with it (removed by the app first, see the page).
     #[cfg(windows)]
     let spawned = {
         use std::os::windows::process::CommandExt;
         std::process::Command::new("cmd")
-            .raw_arg(format!("/C {}", entry.command))
+            .raw_arg(format!("/C {} /S", entry.command))
+            .creation_flags(crate::update::CREATE_NO_WINDOW)
             .spawn()
     };
     #[cfg(not(windows))]

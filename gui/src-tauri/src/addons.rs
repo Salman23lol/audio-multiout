@@ -242,12 +242,31 @@ impl Addons {
         // One reader per add-on: answers are matched to their request by id.
         let p = pending.clone();
         let name = m.name.clone();
+        let app2 = app.clone();
+        let id2 = id.to_string();
         std::thread::Builder::new()
             .name(format!("addon-{id}"))
             .spawn(move || {
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    // A request *from* the add-on to the host.
+                    if let Some(ask) = v.get("host").and_then(Value::as_str) {
+                        let answer = match ask {
+                            "share_audio" => crate::share::open(&app2).map(|s| serde_json::to_value(s).unwrap()),
+                            other => Err(format!("unknown host request {other}")),
+                        };
+                        let tag = v.get("tag").cloned().unwrap_or(Value::Null);
+                        let msg = match answer {
+                            Ok(r) => json!({ "host_reply": tag, "result": r }),
+                            Err(e) => json!({ "host_reply": tag, "error": e }),
+                        };
+                        if let Some(r) = app2.state::<Addons>().running.lock().unwrap().get_mut(&id2) {
+                            let _ = writeln!(r.stdin, "{msg}");
+                            let _ = r.stdin.flush();
+                        }
+                        continue;
+                    }
                     let Some(rid) = v.get("id").and_then(Value::as_u64) else { continue };
                     let reply = match v.get("error") {
                         Some(e) if !e.is_null() => Err(e.as_str().unwrap_or("error").to_string()),
@@ -288,6 +307,8 @@ impl Addons {
     }
 
     pub fn stop_all(&self) {
+        // Shares end with the add-ons that asked for them (they disconnect),
+        // so there is nothing separate to close here.
         let ids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
         for id in ids {
             self.stop(&id);
@@ -374,7 +395,18 @@ fn download(app_id: &str, file: &FeedFile, to: &Path) -> Result<(), String> {
         return Err("the store stated no checksum for that download".into());
     }
     let url = format!("{FEED}/{app_id}/download/{}", encode_segment(&file.name));
-    let header = fetch_to(&url, to)?;
+    // The store occasionally answers 502 while its storage wakes up.
+    let mut header = fetch_to(&url, to);
+    for _ in 0..3 {
+        match &header {
+            Err(e) if e.contains("502") || e.contains("503") => {
+                std::thread::sleep(Duration::from_secs(2));
+                header = fetch_to(&url, to);
+            }
+            _ => break,
+        }
+    }
+    let header = header?;
     let refuse = |why: String| {
         let _ = std::fs::remove_file(to);
         Err(why)
@@ -513,6 +545,11 @@ pub async fn addons_install(app: tauri::AppHandle, id: String) -> Result<Vec<Add
         .map_err(|e| e.to_string())?
 }
 
+/// Tell the page how an install is going: stage and bytes.
+fn progress(app: &tauri::AppHandle, id: &str, stage: &str, received: u64, total: u64) {
+    let _ = tauri::Emitter::emit(app, "addon-progress", json!({ "id": id, "stage": stage, "received": received, "total": total }));
+}
+
 pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, String> {
     let dir = dir_of(app, id)?;
     let state = app.state::<Addons>();
@@ -523,6 +560,7 @@ pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, Strin
         }
         busy.push(id.to_string());
     }
+    progress(app, id, "downloading", 0, 0);
     let result = (|| {
         let rel = latest(&app_id(id))?.ok_or_else(|| format!("{id} is not in the store"))?;
         let zip = rel.files.iter().find(|f| f.name.ends_with(".zip")).ok_or("that release has no package")?;
@@ -530,7 +568,21 @@ pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, Strin
         let tmp = root.join(".store");
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let file = tmp.join(&zip.name);
-        download(&app_id(id), zip, &file)?;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (d, f, h, i, total) = (done.clone(), file.clone(), app.clone(), id.to_string(), zip.size);
+            std::thread::spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    let got = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                    progress(&h, &i, "downloading", got, total);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
+        }
+        let got = download(&app_id(id), zip, &file);
+        done.store(true, Ordering::Relaxed);
+        got?;
+        progress(app, id, "installing", zip.size, zip.size);
         state.stop(id);
         unpack(&file, &dir)?;
         let _ = std::fs::remove_file(&file);
@@ -543,6 +595,7 @@ pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, Strin
         Ok(view(app, &state))
     })();
     state.busy.lock().unwrap().retain(|b| b != id);
+    progress(app, id, if result.is_ok() { "done" } else { "error" }, 0, 0);
     result
 }
 

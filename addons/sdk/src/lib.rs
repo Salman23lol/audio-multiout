@@ -68,6 +68,28 @@ impl Env {
 
 static LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Replies to requests this add-on made of the host, by tag.
+type Replies = std::collections::BTreeMap<u64, std::sync::mpsc::Sender<Result<Value, String>>>;
+static HOST_REPLIES: Mutex<Option<Replies>> = Mutex::new(None);
+static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static OUT: Mutex<()> = Mutex::new(());
+
+/// Ask the host for something (e.g. `"share_audio"`). Must be called from a
+/// thread other than the one running [`serve`]'s handler — typically a worker
+/// the handler started — because the answer arrives on stdin.
+pub fn ask_host(what: &str) -> Result<Value, String> {
+    let tag = NEXT_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel();
+    HOST_REPLIES.lock().unwrap().get_or_insert_with(Default::default).insert(tag, tx);
+    {
+        let _g = OUT.lock().unwrap();
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", json!({ "host": what, "tag": tag })).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "the host did not answer".to_string())?
+}
+
 /// Append one line to this add-on's log file.
 pub fn log(line: &str) {
     let path = LOG.lock().unwrap().clone();
@@ -92,13 +114,28 @@ pub fn serve(env: &Env, mut handle: impl FnMut(&str, Value) -> Result<Value, Str
     *LOG.lock().unwrap() = Some(logs.join(format!("addon-{}.log", env.id)));
     log(&format!("started, version {}", env!("CARGO_PKG_VERSION")));
 
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
+    // Requests run on their own thread so a handler can ask the host
+    // something and still receive the answer on stdin.
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(tag) = v.get("host_reply").and_then(Value::as_u64) {
+                let r = match v.get("error") {
+                    Some(e) if !e.is_null() => Err(e.as_str().unwrap_or("error").to_string()),
+                    _ => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                if let Some(tx) = HOST_REPLIES.lock().unwrap().get_or_insert_with(Default::default).remove(&tag) {
+                    let _ = tx.send(r);
+                }
+                continue;
+            }
+            if req_tx.send(v).is_err() { break }
         }
+    });
+    for req in req_rx {
+        let line = req.to_string();
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(req) => {
                 let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -111,6 +148,8 @@ pub fn serve(env: &Env, mut handle: impl FnMut(&str, Value) -> Result<Value, Str
             }
             Err(e) => json!({ "id": null, "error": format!("unreadable request: {e}") }),
         };
+        let _g = OUT.lock().unwrap();
+        let mut out = std::io::stdout().lock();
         if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
             break;
         }

@@ -9,6 +9,7 @@ import { setPrefs, usePrefs } from "./lib/prefs";
 import { useStore } from "./lib/store";
 import { cx, spring } from "./ui/kit";
 import { Toasts } from "./ui/Toasts";
+import { UpdateBar } from "./ui/UpdateBar";
 import { Home } from "./pages/Home";
 import { Audio } from "./pages/Audio";
 import { Equalizer } from "./pages/Equalizer";
@@ -60,6 +61,7 @@ export function App() {
   return (
     <div className="h-full flex flex-col bg-paper">
       <TitleBar playing={playing} waiting={waiting} state={status?.state} />
+      <UpdateBar />
       <div className="flex-1 min-h-0 flex">
         <nav className="w-[220px] shrink-0 flex flex-col px-3 pb-4 pt-2 gap-1" aria-label="Pages">
           {NAV.map((n) => <NavItem key={n.id} item={n} active={view === n.id} onClick={() => setView(n.id)} />)}

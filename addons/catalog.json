@@ -29,6 +29,12 @@
       "name": "App Volume",
       "icon": "appvolume",
       "description": "A volume slider for every app — mute the noisy ones, and boost quiet ones past 100%."
+    },
+    {
+      "id": "rooms",
+      "name": "Network Rooms",
+      "icon": "rooms",
+      "description": "Share what your PC is playing with other PCs on your network, join theirs, and use a soundboard to drop sounds into the room."
     }
   ]
 }

@@ -445,14 +445,6 @@ fn update_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-/// Tell the page which stage the install has reached, the way the cable
-/// installer does. Minutes of work with a silent window is indistinguishable
-/// from a hang.
-fn stage(app: &tauri::AppHandle, name: &str) {
-    use tauri::Emitter;
-    let _ = app.emit("update-stage", name);
-}
-
 /// Where one published file is downloaded from.
 fn download_url(name: &str) -> String {
     format!("{FEED_BASE}/download/{}", encode_segment(name))
@@ -501,14 +493,34 @@ pub(crate) fn sha_header(headers: &str) -> Option<String> {
         .rfind(|h| is_sha256(h))
 }
 
-/// Download the newest release's installer and start it.
-///
-/// The app exits once the installer is running: it cannot be replaced while it
-/// is executing, and an installer that has to ask the user to close the thing
-/// it is updating is an installer that will sometimes be told no. Nothing is
-/// removed here and nothing is overwritten by this app — the installer does
-/// the work, visibly, and the previous version stays installed until it
-/// succeeds.
+/// Where an update stands, for the page's progress UI.
+#[derive(Clone, Serialize)]
+pub struct Progress {
+    /// idle · downloading · verifying · ready · installing · error
+    pub stage: String,
+    pub version: Option<String>,
+    pub received: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+/// The verified installer, waiting for "Restart now".
+static READY: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn set_progress(app: &tauri::AppHandle, p: Progress) {
+    use tauri::Emitter;
+    *PROGRESS.lock().unwrap() = Some(p.clone());
+    let _ = app.emit("update-progress", p);
+}
+
+#[tauri::command]
+pub fn update_progress() -> Option<Progress> {
+    PROGRESS.lock().unwrap().clone()
+}
+
+/// Download and verify the newest release in the background. The app keeps
+/// running; the page shows progress and, when it is ready, offers a restart.
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     let asset = {
@@ -518,78 +530,80 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         if !check.newer {
             return Err("this is already the newest release".into());
         }
-        check
-            .latest
-            .as_ref()
-            .and_then(|r| r.download.clone())
-            .ok_or("that release has no installer attached to download")?
+        check.latest.as_ref().and_then(|r| r.download.clone()).ok_or("that release has no installer attached to download")?
     };
-
     if !is_our_download(&asset.url) {
         return Err("that download address is not one of this app's releases".into());
     }
-
+    let version = app.state::<Updates>().last.lock().unwrap().as_ref().and_then(|c| c.latest.as_ref()).map(|r| r.version.clone());
     let dir = update_dir(&app)?;
     let file = dir.join(&asset.name);
-
-    // Always fetched afresh: the checksum the server states travels with the
-    // download, so a file left from an earlier attempt has nothing to be
-    // checked against.
-    stage(&app, "downloading");
-    let url = asset.url.clone();
-    let to = file.clone();
-    let header = tauri::async_runtime::spawn_blocking(move || fetch_to(&url, &to))
-        .await
-        .map_err(|e| format!("the download did not finish: {e}"))??;
-
-    stage(&app, "verifying");
-    let refuse = |why: String| {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let fail = |e: String| {
+            set_progress(&handle, Progress { stage: "error".into(), version: version.clone(), received: 0, total: asset.size, error: Some(e.clone()) });
+            Err(e)
+        };
+        set_progress(&handle, Progress { stage: "downloading".into(), version: version.clone(), received: 0, total: asset.size, error: None });
+        // Report progress from the file's growing size while curl writes it.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (d, f, h, v, total) = (done.clone(), file.clone(), handle.clone(), version.clone(), asset.size);
+            std::thread::spawn(move || {
+                while !d.load(std::sync::atomic::Ordering::Relaxed) {
+                    let got = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                    set_progress(&h, Progress { stage: "downloading".into(), version: v.clone(), received: got, total, error: None });
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+        }
         let _ = std::fs::remove_file(&file);
-        Err(why)
-    };
-    let got = file
-        .metadata()
-        .map_err(|e| format!("the downloaded file is not readable: {e}"))?
-        .len();
-    if asset.size > 0 && got != asset.size {
-        // Half an installer will still start and still fail, later and less
-        // clearly.
-        return refuse(format!(
-            "the download is {got} bytes but should be {} — it was cut short",
-            asset.size
-        ));
-    }
-    // The download's own x-sha256 is what the bytes must match. The feed
-    // states the hash too; if both are there they must agree, and with
-    // neither there is nothing to prove the file is ours, so it is not run.
-    let want = match (header, asset.sha256.clone()) {
-        (Some(h), Some(f)) if h != f => {
-            return refuse("the update server gave two different checksums".into());
+        let header = fetch_to(&asset.url, &file);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let header = match header { Ok(h) => h, Err(e) => return fail(e) };
+        set_progress(&handle, Progress { stage: "verifying".into(), version: version.clone(), received: asset.size, total: asset.size, error: None });
+        let got = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        if asset.size > 0 && got != asset.size {
+            let _ = std::fs::remove_file(&file);
+            return fail(format!("the download is {got} bytes but should be {} — it was cut short", asset.size));
         }
-        (Some(h), _) | (None, Some(h)) => h,
-        (None, None) => {
-            return refuse("the update server stated no checksum for the download".into());
+        let want = match (header, asset.sha256.clone()) {
+            (Some(h), Some(f)) if h != f => { let _ = std::fs::remove_file(&file); return fail("the update server gave two different checksums".into()) }
+            (Some(h), _) | (None, Some(h)) => h,
+            (None, None) => { let _ = std::fs::remove_file(&file); return fail("the update server stated no checksum for the download".into()) }
+        };
+        match sha256_of(&file) {
+            Ok(have) if have.eq_ignore_ascii_case(&want) => {}
+            Ok(_) => { let _ = std::fs::remove_file(&file); return fail("the download does not match the published checksum".into()) }
+            Err(e) => return fail(e),
         }
-    };
-    let have = sha256_of(&file)?;
-    if !have.eq_ignore_ascii_case(&want) {
-        return refuse("the download does not match the published checksum".into());
-    }
+        *READY.lock().unwrap() = Some(file.clone());
+        handle.state::<crate::appinfo::AppInfo>().record("app", format!("Update {} downloaded and verified", version.clone().unwrap_or_default()));
+        set_progress(&handle, Progress { stage: "ready".into(), version, received: asset.size, total: asset.size, error: None });
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("the download did not finish: {e}"))?
+}
 
-    app.state::<crate::appinfo::AppInfo>().record(
-        "app",
-        format!("Installing {} — the app will close", asset.name),
-    );
-
-    stage(&app, "starting");
-    launch(&file)?;
-
-    // Give the installer a moment to be up before the window goes, so the
-    // screen is never empty with nothing to show for the button that was
-    // pressed. Then leave, because the file being replaced is this one.
+/// Install the verified update quietly and come back.
+///
+/// The installer runs silently (`/S`) in update mode and relaunches the app
+/// when it is done (`/R`), so there is no setup window to click through:
+/// the app goes away for a few seconds and returns on the new version.
+#[tauri::command]
+pub fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
+    let file = READY.lock().unwrap().clone().ok_or("no update is ready yet")?;
+    let version = PROGRESS.lock().unwrap().as_ref().and_then(|p| p.version.clone());
+    set_progress(&app, Progress { stage: "installing".into(), version, received: 0, total: 0, error: None });
+    app.state::<crate::appinfo::AppInfo>().record("app", "Installing the update — back in a moment");
+    let mut cmd = std::process::Command::new(&file);
+    cmd.args(["/S", "/UPDATE", "/R"]);
+    cmd.spawn().map_err(|e| format!("the installer would not start: {e}"))?;
     let quit = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        quit.state::<crate::addons::Addons>().stop_all();
         quit.exit(0);
     });
     Ok(())
@@ -669,39 +683,6 @@ pub(crate) fn sha256_of(path: &std::path::Path) -> Result<String, String> {
         .map(|l| l.split_whitespace().collect::<String>().to_ascii_lowercase())
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| "certutil gave back something that is not a checksum".into())
-}
-
-/// Start the installer and return without waiting for it.
-///
-/// `ShellExecuteW` rather than spawning it directly, so an installer whose
-/// manifest asks for administrator rights gets the prompt Windows would give
-/// it rather than an access-denied this app would have to explain.
-#[cfg(windows)]
-fn launch(exe: &std::path::Path) -> Result<(), String> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, w};
-
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            &HSTRING::from(exe),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err("the installer would not start".into())
-    }
-}
-
-#[cfg(not(windows))]
-fn launch(_exe: &std::path::Path) -> Result<(), String> {
-    Err("installing an update is Windows-only in this build".into())
 }
 
 /// Open one of the app's own links, chosen by name rather than by address.
