@@ -37,6 +37,11 @@ const FEED: &str = "https://prod-cloud.vercel.app/api/apps/get/salman";
 const CATALOG_APP: &str = "chill-addons";
 /// How long a request to an add-on may take before the page is told so.
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Methods that wait for a person (press a key, choose a file).
+const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+fn call_timeout(method: &str) -> Duration {
+    if matches!(method, "record" | "browseProgram" | "importKeys" | "installDriver") { SLOW_CALL_TIMEOUT } else { CALL_TIMEOUT }
+}
 
 pub fn app_id(addon: &str) -> String {
     format!("chill-addon-{addon}")
@@ -280,6 +285,12 @@ impl Addons {
                         }
                         continue;
                     }
+                    // An unsolicited event from the add-on: pass it to the window, which
+                    // hands it to that add-on's page.
+                    if let Some(name) = v.get("event").and_then(Value::as_str) {
+                        let _ = tauri::Emitter::emit(&app2, "addon-event", json!({ "id": id2, "name": name, "data": v.get("data").cloned().unwrap_or(Value::Null) }));
+                        continue;
+                    }
                     let Some(rid) = v.get("id").and_then(Value::as_u64) else { continue };
                     let reply = match v.get("error") {
                         Some(e) if !e.is_null() => Err(e.as_str().unwrap_or("error").to_string()),
@@ -356,7 +367,7 @@ impl Addons {
                 return Err("the add-on is not answering".into());
             }
         }
-        rx.recv_timeout(CALL_TIMEOUT)
+        rx.recv_timeout(call_timeout(method))
             .map_err(|_| "the add-on took too long to answer".to_string())?
     }
 

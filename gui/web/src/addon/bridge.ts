@@ -19,9 +19,11 @@ export function call<T = unknown>(method: string, params?: unknown): Promise<T> 
   return new Promise<T>((ok, fail) => {
     waiting.set(id, { ok: ok as (v: unknown) => void, fail });
     window.parent.postMessage({ __chill: "call", id, method, params: params ?? null }, "*");
+    // Most answers are instant; a few wait for a person (a key press, a file).
+    const slow = ["record", "browseProgram", "importKeys", "installDriver"].includes(method);
     setTimeout(() => {
       if (waiting.delete(id)) fail("The add-on did not answer.");
-    }, 10000);
+    }, slow ? 125000 : 10000);
   });
 }
 
@@ -49,4 +51,14 @@ window.addEventListener("message", (e) => {
 export function confirm(q: { title: string; body?: string; ok?: string; danger?: boolean }): Promise<boolean> {
   const id = ++asks;
   return new Promise((ok) => { asking.set(id, ok); window.parent.postMessage({ __chill: "ask", id, ...q }, "*"); });
+}
+
+/** Events the add-on sends on its own (live data). Returns the unsubscribe. */
+export function onEvent(fn: (name: string, data: unknown) => void): () => void {
+  const h = (e: MessageEvent) => {
+    const d = e.data;
+    if (d && d.__chill === "event") fn(String(d.name), d.data);
+  };
+  window.addEventListener("message", h);
+  return () => window.removeEventListener("message", h);
 }

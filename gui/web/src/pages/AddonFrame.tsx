@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Puzzle } from "lucide-react";
-import { api, errText } from "../lib/api";
+import { api, errText, on } from "../lib/api";
 import { usePrefs } from "../lib/prefs";
 import { useStore } from "../lib/store";
 import { useAddons } from "../lib/addons";
@@ -17,6 +17,11 @@ export function AddonFrame({ id, back }: { id: string; back: () => void }) {
 
   const look = () => ref.current?.contentWindow?.postMessage({ __chill: "look", mode: dark ? "dark" : "light", font }, "*");
   useEffect(look, [mode, font, dark]);
+
+  // Events the add-on sends by itself (live keys, state changes) go to its page.
+  useEffect(() => on<{ id: string; name: string; data: unknown }>("addon-event", (ev) => {
+    if (ev.id === id) ref.current?.contentWindow?.postMessage({ __chill: "event", name: ev.name, data: ev.data }, "*");
+  }), [id]);
 
   useEffect(() => {
     const onMsg = async (e: MessageEvent) => {
