@@ -1,9 +1,11 @@
 {
   "id": "keyboard",
-  "name": "Keyboard Mapper",
-  "version": "1.0.0",
-  "exe": "keyboard.exe",
+  "name": "KeyForge",
+  "version": "2.0.0",
+  "exe": "KeyForge.exe",
   "ui": "ui/index.html",
   "icon": "keyboard",
-  "description": "Make any key do something else: media keys, shortcuts, text, or nothing at all."
+  "prebuilt": true,
+  "source": "D:/Random/KeyForge",
+  "description": "Make any key do something else — the full KeyForge remapper: tap, hold, double-tap and chord triggers, macros, text, mouse, per-app rules and layers, a full on-screen keyboard with live keys, and one-click import of your old Keyboard Mapper settings."
 }

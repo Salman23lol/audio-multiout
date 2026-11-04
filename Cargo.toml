@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "net", "rendezvous", "cli", "autostart", "keys", "gui/src-tauri", "addons/sdk", "addons/keyboard", "addons/cursors", "addons/nowplaying", "addons/mictools", "addons/appvolume", "addons/rooms"]
+members = ["engine", "net", "rendezvous", "cli", "autostart", "keys", "gui/src-tauri", "addons/sdk", "addons/cursors", "addons/nowplaying", "addons/mictools", "addons/appvolume", "addons/rooms"]
 
 [workspace.package]
 version = "0.10.0"

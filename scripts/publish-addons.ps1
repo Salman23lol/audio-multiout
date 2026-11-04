@@ -65,10 +65,21 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 if (-not $CatalogOnly) {
     if (-not $SkipBuild) {
-        $ids = @($catalog.addons | % { $_.id } | ? { -not $Only -or $Only -contains $_ })
-        Push-Location (Join-Path $Root 'gui/web'); try { $env:ONLY = ($ids -join ','); npm run build:addons; if ($LASTEXITCODE) { throw 'add-on UI build failed' } } finally { Pop-Location; Remove-Item Env:ONLY -EA 0 }
-        $pk = @($ids | % { '-p'; "chill-addon-$_" })
-        Push-Location $Root; try { cargo build --release @pk; if ($LASTEXITCODE) { throw 'add-on build failed' } } finally { Pop-Location }
+        $all = @($catalog.addons | % { $_.id } | ? { -not $Only -or $Only -contains $_ })
+        # Add-ons whose addon.json says "prebuilt" are not Rust crates here (KeyForge is C++, built in
+        # its own repo by its own build.bat); everything else is built as before.
+        $prebuilt = @($all | ? { (Get-Content (Join-Path $Root "addons/$_/addon.json") -Raw | ConvertFrom-Json).prebuilt })
+        $ids = @($all | ? { $prebuilt -notcontains $_ })
+        if ($ids.Count) {
+            Push-Location (Join-Path $Root 'gui/web'); try { $env:ONLY = ($ids -join ','); npm run build:addons; if ($LASTEXITCODE) { throw 'add-on UI build failed' } } finally { Pop-Location; Remove-Item Env:ONLY -EA 0 }
+            $pk = @($ids | % { '-p'; "chill-addon-$_" })
+            Push-Location $Root; try { cargo build --release @pk; if ($LASTEXITCODE) { throw 'add-on build failed' } } finally { Pop-Location }
+        }
+        foreach ($id in $prebuilt) {
+            $m = Get-Content (Join-Path $Root "addons/$id/addon.json") -Raw | ConvertFrom-Json
+            Write-Host "  ${id}: building $($m.source) with build.bat"
+            Push-Location $m.source; try { & cmd /c build.bat 2>&1 | Select-Object -Last 3 | Out-Host; if ($LASTEXITCODE) { throw "$id build failed" } } finally { Pop-Location }
+        }
     }
     foreach ($entry in $catalog.addons) {
         $id = $entry.id
@@ -79,8 +90,18 @@ if (-not $CatalogOnly) {
         Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force $stage | Out-Null
         Copy-Item (Join-Path $src 'addon.json') $stage
-        Copy-Item (Join-Path $Root "target/release/$($m.exe)") $stage
-        Copy-Item -Recurse (Join-Path $src 'ui') (Join-Path $stage 'ui')
+        if ($m.prebuilt) {
+            # KeyForge: its exe and driver files from its own bin\, its page and the two UI fonts.
+            $bin = Join-Path $m.source 'bin'
+            Copy-Item (Join-Path $bin $m.exe) $stage
+            foreach ($f in 'interception.dll', 'install-interception.exe') { if (Test-Path (Join-Path $bin $f)) { Copy-Item (Join-Path $bin $f) $stage } }
+            New-Item -ItemType Directory -Force (Join-Path $stage 'ui') | Out-Null
+            Copy-Item (Join-Path $m.source 'ui/index.html') (Join-Path $stage 'ui/index.html')
+            Copy-Item -Recurse (Join-Path $m.source 'ui/fonts') (Join-Path $stage 'ui/fonts')
+        } else {
+            Copy-Item (Join-Path $Root "target/release/$($m.exe)") $stage
+            Copy-Item -Recurse (Join-Path $src 'ui') (Join-Path $stage 'ui')
+        }
         $zip = Join-Path $out "$id-$($m.version).zip"
         Remove-Item -Force $zip -ErrorAction SilentlyContinue
         Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip

@@ -2,9 +2,9 @@
   "addons": [
     {
       "id": "keyboard",
-      "name": "Keyboard Mapper",
+      "name": "KeyForge",
       "icon": "keyboard",
-      "description": "Make any key do something else: media controls, shortcuts, text you type a lot, or nothing at all. Layers and per-app profiles included."
+      "description": "The full key remapper: make any key do something else with tap, hold, double-tap and chord triggers, macros, text, per-app rules and layers — with a full on-screen keyboard that lights up as you type. Your old Keyboard Mapper settings move over by themselves."
     },
     {
       "id": "cursors",

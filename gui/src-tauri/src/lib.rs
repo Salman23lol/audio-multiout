@@ -1482,7 +1482,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 }
                 "keys_off" => {
                     // The way out of a bad mapping must not need the keyboard.
-                    let _ = app.state::<addons::Addons>().call(app, "keyboard", "disable", serde_json::Value::Null);
+                    let _ = app.state::<addons::Addons>().call(app, "keyboard", "disable", serde_json::json!({ "on": true }));
                 }
                 "quit" => {
                     app.state::<AppState>().supervisor.set_wanted(false);
