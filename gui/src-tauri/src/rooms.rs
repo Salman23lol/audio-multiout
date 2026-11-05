@@ -17,7 +17,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use multiout_engine::input::Microphone;
 use multiout_engine::{Engine, Playback, Tap};
@@ -86,13 +86,7 @@ pub struct HostView {
     pub receivers: Vec<ReceiverView>,
     pub packets_sent: u64,
     pub bytes_sent: u64,
-    /// Kilobits per second on the wire right now, for the whole room.
-    ///
-    /// What it is costing at this moment rather than what it has averaged
-    /// since it opened. A room that played for an hour and has been paused for
-    /// the last ten minutes is not costing an hour's average, and the figure
-    /// somebody wants when they are wondering whether this fits down their
-    /// upload is the one for now.
+    /// Kilobits per second on the wire, for the whole room.
     pub kbps: u64,
     /// The one string to pass to somebody joining: the key, and — once the
     /// room is open to the internet — where to be introduced.
@@ -224,6 +218,7 @@ struct Hosting {
     /// invite can name it — the room itself only knows the address it
     /// resolved to, which is not what anybody should be asked to pass on.
     server: Option<String>,
+    opened: Instant,
 }
 
 /// The receiving half: the room being listened to, and the speaker playing it.
@@ -262,19 +257,7 @@ impl Rooms {
     /* ------------------------------------------------------------ host -- */
 
     /// Open a room carrying whatever the engine is currently mirroring.
-    /// Open a room, and say which key it ended up with.
-    ///
-    /// The key is handed back rather than merely used, because it is the thing
-    /// worth keeping: an invite is something you give people, and one that
-    /// stopped working every time the room was closed would be no use to
-    /// anybody. The caller writes it down.
-    pub fn host(
-        &self,
-        engine: &Engine,
-        room: &str,
-        key: &str,
-        port: u16,
-    ) -> Result<String, String> {
+    pub fn host(&self, engine: &Engine, room: &str, key: &str, port: u16) -> Result<(), String> {
         let mut slot = self.hosting.lock().unwrap();
         if slot.is_some() {
             return Err("a room is already open".into());
@@ -296,18 +279,20 @@ impl Rooms {
         // Everything the room sends goes through the mixer, whether or not a
         // microphone is ever switched on: a room that had to be reopened to
         // start talking would be a room nobody talks in.
-        let (mixer, audio) =
-            crate::mixer::Mixer::start(captured, tap.sample_rate, tap.channels, TAP_BUFFER_MS);
+        let (mixer, audio) = crate::mixer::Mixer::start(
+            captured,
+            tap.sample_rate,
+            tap.channels,
+            TAP_BUFFER_MS,
+        );
 
-        // Nothing remembered means make one, which is what happens exactly
-        // once per machine: a key nobody chose is a key nobody can guess, and
-        // from then on it is the one the room keeps.
+        // An empty box means "make me one", which is what almost everybody
+        // wants: a key nobody chose is a key nobody can guess.
         let key = if key.trim().is_empty() {
             RoomKey::generate()?
         } else {
             RoomKey::parse(key)?
         };
-        let text = key.to_text();
 
         let cfg = RoomConfig {
             room: display_name(room),
@@ -327,8 +312,9 @@ impl Rooms {
             mic: None,
             key,
             server: None,
+            opened: Instant::now(),
         });
-        Ok(text)
+        Ok(())
     }
 
     /// Point a hosted room at the engine that is running now.
@@ -344,9 +330,7 @@ impl Rooms {
         let Some(hosting) = slot.as_mut() else {
             return Ok(());
         };
-        let mut tap = engine
-            .add_tap(TAP_BUFFER_MS)
-            .map_err(|e| format!("{e:#}"))?;
+        let mut tap = engine.add_tap(TAP_BUFFER_MS).map_err(|e| format!("{e:#}"))?;
         let audio = tap
             .take_audio()
             .ok_or("the engine handed back a tap with no audio")?;
@@ -558,8 +542,9 @@ impl Rooms {
         )
         .map_err(|e| format!("{e:#}"))?;
 
-        let (listener, _) = receiver::join_remote(server, &key, name, prod, REMOTE_JOIN_PATIENCE)
-            .map_err(|e| format!("{e:#}"))?;
+        let (listener, _) =
+            receiver::join_remote(server, &key, name, prod, REMOTE_JOIN_PATIENCE)
+                .map_err(|e| format!("{e:#}"))?;
 
         *slot = Some(Listening {
             listener,
@@ -627,6 +612,7 @@ impl Rooms {
     pub fn state(&self, engine_running: bool) -> RoomsState {
         let hosting = self.hosting.lock().unwrap().as_ref().map(|h| {
             let status = h.room.status();
+            let secs = h.opened.elapsed().as_secs().max(1);
             let remote = h.room.remote();
             HostView {
                 room: status.room,
@@ -637,7 +623,7 @@ impl Rooms {
                 receivers: status.receivers.iter().map(receiver_view).collect(),
                 packets_sent: status.packets_sent,
                 bytes_sent: status.bytes_sent,
-                kbps: status.bits_per_second / 1000,
+                kbps: status.bytes_sent * 8 / 1000 / secs,
                 // The one string to hand somebody. It carries the server only
                 // once there is a path through it: an invite naming a
                 // rendezvous nobody has opened yet would be an invitation to

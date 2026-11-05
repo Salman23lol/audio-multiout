@@ -38,6 +38,10 @@
 #![allow(non_snake_case)]
 
 use serde::Serialize;
+use std::os::windows::process::CommandExt;
+
+/// Console programs started from a window app would flash a terminal; this keeps them hidden.
+const NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -441,6 +445,7 @@ fn fetch_pack(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let mut got = false;
     for url in PACKS {
         let out = std::process::Command::new("curl")
+            .creation_flags(NO_WINDOW)
             // Best-effort revocation for the same reason the updater asks
             // for it: an unreachable revocation server is not a bad
             // certificate.
@@ -463,6 +468,7 @@ fn fetch_pack(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(&unpacked)
         .map_err(|e| format!("creating {}: {e}", unpacked.display()))?;
     let out = std::process::Command::new("tar")
+        .creation_flags(NO_WINDOW)
         .arg("-xf")
         .arg(&zip)
         .arg("-C")
@@ -498,7 +504,7 @@ fn run_elevated(exe: &std::path::Path, args: &str) -> Result<u32, String> {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{HSTRING, w};
 
     let file = HSTRING::from(exe);
@@ -509,7 +515,7 @@ fn run_elevated(exe: &std::path::Path, args: &str) -> Result<u32, String> {
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
+        nShow: SW_HIDE.0,
         ..Default::default()
     };
 

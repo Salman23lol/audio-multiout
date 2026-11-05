@@ -2,8 +2,6 @@
 
 use super::*;
 
-use crate::rendezvous::PeerId;
-
 #[test]
 fn each_kind_survives_a_round_trip() {
     let handshake = encode_handshake(b"noise message");
@@ -77,99 +75,19 @@ fn rubbish_is_dropped_rather_than_believed() {
 /// behind it has to keep order and skip what it cannot parse.
 #[test]
 fn the_inbox_keeps_order_and_skips_junk() {
-    let somebody = PeerId::generate().unwrap();
     let (mut sink, inbox) = inbox();
-    sink(somebody, &encode_audio(b"first"));
-    sink(somebody, &[42, 42, 42]);
-    sink(somebody, &encode_audio(b"second"));
+    sink(&encode_audio(b"first"));
+    sink(&[42, 42, 42]);
+    sink(&encode_audio(b"second"));
 
     let patience = Duration::from_millis(50);
     match inbox.recv(patience) {
-        Some((_, Incoming::Audio(body))) => assert_eq!(body, b"first"),
+        Some(Incoming::Audio(body)) => assert_eq!(body, b"first"),
         other => panic!("expected the first packet, got {other:?}"),
     }
     match inbox.recv(patience) {
-        Some((_, Incoming::Audio(body))) => assert_eq!(body, b"second"),
+        Some(Incoming::Audio(body)) => assert_eq!(body, b"second"),
         other => panic!("expected the second packet, got {other:?}"),
     }
     assert!(inbox.recv(patience).is_none(), "nothing else was sent");
-}
-
-/* ------------------------------------------------------------ the bound -- */
-
-#[test]
-fn a_flood_is_dropped_rather_than_remembered() {
-    // Once a path is punched this socket is reachable from the internet, so
-    // what arrives is not bounded by what the peer chooses to send. Growing to
-    // hold it would be growing in front of the jitter buffer that exists to
-    // bound exactly this.
-    let somebody = PeerId::generate().unwrap();
-    let (mut sink, inbox) = inbox();
-    for i in 0..INBOX_LIMIT * 4 {
-        sink(somebody, &encode_audio(&[i as u8]));
-    }
-
-    let mut held = 0;
-    while inbox.try_recv().is_some() {
-        held += 1;
-    }
-    assert_eq!(held, INBOX_LIMIT, "the queue did not hold its limit");
-    assert_eq!(inbox.dropped(), INBOX_LIMIT * 3);
-}
-
-#[test]
-fn nothing_is_dropped_while_the_reader_keeps_up() {
-    // The bound must be invisible in the case that actually happens.
-    let somebody = PeerId::generate().unwrap();
-    let (mut sink, inbox) = inbox();
-    for i in 0..INBOX_LIMIT * 4 {
-        sink(somebody, &encode_audio(&[i as u8]));
-        assert!(inbox.try_recv().is_some());
-    }
-    assert_eq!(inbox.dropped(), 0);
-}
-
-#[test]
-fn a_flood_never_blocks_the_thread_that_owes_a_keepalive() {
-    // The sink runs on the rendezvous reader, which owes the server a keepalive
-    // every few seconds. A keepalive that arrives late is a router mapping that
-    // closes, which ends the room: blocking to preserve one datagram would
-    // trade the packet for the path.
-    let somebody = PeerId::generate().unwrap();
-    let (mut sink, _inbox) = inbox();
-    let started = Instant::now();
-    for _ in 0..INBOX_LIMIT * 10 {
-        sink(somebody, &encode_audio(b"flood"));
-    }
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the sink waited on a reader instead of dropping"
-    );
-}
-
-#[test]
-fn the_oldest_audio_is_the_audio_that_is_kept() {
-    // What is queued is older than what is arriving, and older audio is what
-    // the far end is closer to needing. Discarding the newest keeps the run
-    // contiguous rather than punching a hole in the middle of it.
-    let somebody = PeerId::generate().unwrap();
-    let (mut sink, inbox) = inbox();
-    for i in 0..INBOX_LIMIT + 10 {
-        sink(somebody, &encode_audio(&[i as u8]));
-    }
-    match inbox.try_recv() {
-        Some((_, Incoming::Audio(first))) => assert_eq!(first, vec![0]),
-        other => panic!("expected the first packet, got {other:?}"),
-    }
-}
-
-#[test]
-fn a_dropped_datagram_is_counted_where_somebody_can_see_it() {
-    let somebody = PeerId::generate().unwrap();
-    let (mut sink, inbox) = inbox();
-    assert_eq!(inbox.dropped(), 0);
-    for _ in 0..INBOX_LIMIT + 5 {
-        sink(somebody, &encode_audio(b"x"));
-    }
-    assert_eq!(inbox.dropped(), 5);
 }

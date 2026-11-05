@@ -672,71 +672,22 @@ fn rooms_state(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> room
 }
 
 /// Open a room carrying what the engine is currently mirroring.
-///
-/// The key is not a parameter. It belongs to the machine rather than to the
-/// press of a button: the first room ever opened here mints one, and every room
-/// after that is the same room as far as anybody holding an invite is
-/// concerned. [`new_room_key`] is the way to change it.
 #[tauri::command]
 fn host_room(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     room: String,
+    key: String,
     port: u16,
 ) -> Result<(), String> {
-    let remembered = state.settings.lock().unwrap().room_key.clone();
-    let key = {
-        let slot = state.engine.lock().unwrap();
-        let engine = slot
-            .as_ref()
-            .ok_or("start mirroring first — a room sends what the engine is capturing")?;
-        state.rooms.host(engine, &room, &remembered, port)?
-    };
-
-    // Written down after the room is open rather than before, so a room that
-    // failed to open does not quietly change the key of the one that works.
-    let mut settings = state.settings.lock().unwrap();
-    settings.room_key = key;
-    settings.room_name = room.clone();
-    let _ = settings::save(&app, &settings);
-
+    let slot = state.engine.lock().unwrap();
+    let engine = slot
+        .as_ref()
+        .ok_or("start mirroring first — a room sends what the engine is capturing")?;
+    state.rooms.host(engine, &room, &key, port)?;
     app.state::<appinfo::AppInfo>()
         .record("audio", format!("hosting the room \"{room}\""));
     Ok(())
-}
-
-/// Throw the room's key away and mint another.
-///
-/// The answer to an invite that went further than intended. Everybody holding
-/// the old one is locked out, which is the entire point, so a room that is open
-/// is closed and reopened under the new key rather than left running on the old
-/// one — a revocation that took effect at some unspecified later time would be
-/// worse than none.
-#[tauri::command]
-fn new_room_key(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
-    let fresh = multiout_net::crypto::RoomKey::generate()?.to_text();
-    {
-        let mut settings = state.settings.lock().unwrap();
-        settings.room_key = fresh.clone();
-        settings::save(&app, &settings)?;
-    }
-
-    let live = state.rooms.state(true).hosting.map(|h| (h.room, h.port));
-    if let Some((room, port)) = live {
-        state.rooms.stop_hosting();
-        let slot = state.engine.lock().unwrap();
-        let engine = slot
-            .as_ref()
-            .ok_or("the engine stopped while the key was being changed")?;
-        state.rooms.host(engine, &room, &fresh, port)?;
-    }
-
-    app.state::<appinfo::AppInfo>()
-        .record("audio", "gave the room a new key");
-    Ok(fresh)
 }
 
 #[tauri::command]
@@ -1270,7 +1221,6 @@ pub fn run() {
             app_sessions,
             rooms_state,
             host_room,
-            new_room_key,
             stop_hosting,
             remove_receiver,
             join_room,

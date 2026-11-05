@@ -46,14 +46,9 @@ pub const MAGIC: [u8; 4] = *b"MOR1";
 /// and cheaply: a relay handles one of these every few milliseconds per pair.
 pub const RELAY_MAGIC: [u8; 4] = *b"MORX";
 
-/// Bytes a relay adds in front of each forwarded packet: the marker, the room
-/// it belongs to, and the two peers it is travelling between.
-///
-/// Both ends are named. The destination because a room may hold several
-/// listeners and "the other one" is no longer an answer; the source because the
-/// far end has the same problem in reverse, and a relayed packet carries no
-/// address it could be recognised by.
-pub const RELAY_OVERHEAD: usize = 4 + 16 + 8 + 8;
+/// Bytes a relay adds in front of each forwarded packet: the marker and the
+/// room it belongs to.
+pub const RELAY_OVERHEAD: usize = 4 + 16;
 
 /// The largest payload a relay will carry: one audio packet, sealed, plus the
 /// tag and counter the punched-socket framing puts in front of it. Without
@@ -68,13 +63,9 @@ pub const MAX_RELAY_PAYLOAD: usize = crate::protocol::MAX_PACKET + 16;
 /// Marks a hole-punching probe, which is neither a server message nor audio.
 pub const PUNCH_MAGIC: [u8; 4] = *b"MOP1";
 
-/// A probe: the marker, which way round it is, the token proving the sender
-/// knows the room key, and who is sending it.
-///
-/// The sender names itself because a host punching to several listeners at once
-/// learns an address from each answer, and an address is no use to it unless it
-/// knows whose it is.
-pub const PUNCH_LEN: usize = 4 + 1 + 16 + 8;
+/// A probe: the marker, which way round it is, and the token proving the sender
+/// knows the room key.
+pub const PUNCH_LEN: usize = 4 + 1 + 16;
 
 /// Which half of a probe exchange a packet is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,17 +105,16 @@ impl std::fmt::Debug for PunchToken {
     }
 }
 
-pub fn write_punch(out: &mut [u8; PUNCH_LEN], probe: Probe, token: &PunchToken, from: PeerId) {
+pub fn write_punch(out: &mut [u8; PUNCH_LEN], probe: Probe, token: &PunchToken) {
     out[..4].copy_from_slice(&PUNCH_MAGIC);
     out[4] = match probe {
         Probe::Ping => 0,
         Probe::Pong => 1,
     };
-    out[5..21].copy_from_slice(&token.0);
-    out[21..].copy_from_slice(&from.0);
+    out[5..].copy_from_slice(&token.0);
 }
 
-pub fn read_punch(datagram: &[u8]) -> Option<(Probe, PunchToken, PeerId)> {
+pub fn read_punch(datagram: &[u8]) -> Option<(Probe, PunchToken)> {
     if datagram.len() != PUNCH_LEN || datagram[..4] != PUNCH_MAGIC {
         return None;
     }
@@ -134,10 +124,8 @@ pub fn read_punch(datagram: &[u8]) -> Option<(Probe, PunchToken, PeerId)> {
         _ => return None,
     };
     let mut token = [0u8; 16];
-    token.copy_from_slice(&datagram[5..21]);
-    let mut from = [0u8; 8];
-    from.copy_from_slice(&datagram[21..]);
-    Some((probe, PunchToken(token), PeerId(from)))
+    token.copy_from_slice(&datagram[5..]);
+    Some((probe, PunchToken(token)))
 }
 
 /// The default port a rendezvous server listens on.
@@ -197,52 +185,6 @@ impl std::fmt::Debug for RoomId {
     }
 }
 
-/// One peer in a room, told apart from the others.
-///
-/// A room used to hold exactly two machines, so a role was identity enough:
-/// whatever was not the host was the guest. With several listeners the server
-/// has to know which one a packet is for, and "the other one" stops being an
-/// answer.
-///
-/// Random rather than counted, so a peer keeps its name across a server restart
-/// and two peers cannot be handed the same one by a server that forgot.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PeerId(#[serde(with = "hex_id")] pub [u8; 8]);
-
-impl PeerId {
-    /// The host's name in every room. Fixed rather than random, because a
-    /// listener has to be able to address the host before it has been told
-    /// anything about it.
-    pub const HOST: Self = Self([0; 8]);
-
-    pub fn generate() -> Result<Self, String> {
-        let mut id = [0u8; 8];
-        getrandom::fill(&mut id).map_err(|e| format!("no randomness available: {e}"))?;
-        // Never collide with the host's reserved name.
-        if id == [0; 8] {
-            id[0] = 1;
-        }
-        Ok(Self(id))
-    }
-
-    pub fn is_host(self) -> bool {
-        self == Self::HOST
-    }
-
-    pub fn to_hex(self) -> String {
-        self.0.iter().map(|b| format!("{b:02x}")).collect()
-    }
-}
-
-impl std::fmt::Debug for PeerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_host() {
-            return f.write_str("PeerId(host)");
-        }
-        write!(f, "PeerId({})", self.to_hex())
-    }
-}
-
 /// Which end of the room a peer is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -274,8 +216,6 @@ pub enum ToServer {
     Hello {
         room: RoomId,
         role: Role,
-        /// Who is speaking. A host says [`PeerId::HOST`].
-        peer: PeerId,
         private: Vec<SocketAddr>,
         /// Whether this peer understands pair rooms — being sent, with the
         /// other side, to a room of their own so this one stays free for the
@@ -289,24 +229,15 @@ pub enum ToServer {
     Keepalive {
         room: RoomId,
         role: Role,
-        peer: PeerId,
     },
     /// Punching did not work; please carry the packets instead.
-    ///
-    /// Settled per pair rather than per room: one listener behind a router that
-    /// refuses to be punched must not push everybody else onto the server's
-    /// bandwidth.
     NeedRelay {
         room: RoomId,
         role: Role,
-        peer: PeerId,
-        /// The peer on the other end of the pair that could not be opened.
-        with: PeerId,
     },
     Bye {
         room: RoomId,
         role: Role,
-        peer: PeerId,
     },
 }
 
@@ -316,13 +247,9 @@ pub enum ToServer {
 pub enum FromServer {
     /// This is the address your packet arrived from — what the world sees.
     Seen { public: SocketAddr },
-    /// Somebody else in the room. Try these addresses, in this order.
-    ///
-    /// A host is told about each listener as it arrives, so this can come many
-    /// times with a different `peer` each time.
+    /// The other side has turned up. Try these, in this order.
     Peer {
         role: Role,
-        peer: PeerId,
         public: SocketAddr,
         private: Vec<SocketAddr>,
         /// A room of your own, minted because both of you can migrate: finish
@@ -334,8 +261,8 @@ pub enum FromServer {
     },
     /// The other side is not here yet. Keep waiting.
     Waiting,
-    /// Relaying is on for this pair; send to `with` through the server.
-    Relaying { with: PeerId },
+    /// Relaying is on for this room; send through the server.
+    Relaying,
     /// Something is wrong and waiting will not fix it.
     Refused { reason: String },
 }
@@ -358,69 +285,30 @@ pub fn decode<T: serde::de::DeserializeOwned>(datagram: &[u8]) -> Result<T, Stri
 
 /// Wrap a packet for the server to forward, writing into a caller-owned
 /// buffer so the relay path never allocates.
-pub fn wrap_relay(
-    out: &mut [u8],
-    room: RoomId,
-    from: PeerId,
-    to: PeerId,
-    payload: &[u8],
-) -> Result<usize, String> {
+pub fn wrap_relay(out: &mut [u8], room: RoomId, payload: &[u8]) -> Result<usize, String> {
     let total = RELAY_OVERHEAD + payload.len();
     if out.len() < total {
         return Err("relay buffer too small".into());
     }
     out[..4].copy_from_slice(&RELAY_MAGIC);
     out[4..20].copy_from_slice(&room.0);
-    out[20..28].copy_from_slice(&from.0);
-    out[28..36].copy_from_slice(&to.0);
-    out[36..total].copy_from_slice(payload);
+    out[20..total].copy_from_slice(payload);
     Ok(total)
 }
 
 /// Split a forwarded packet back into the room it belongs to and its contents.
-pub fn unwrap_relay(datagram: &[u8]) -> Option<(RoomId, PeerId, PeerId, &[u8])> {
+pub fn unwrap_relay(datagram: &[u8]) -> Option<(RoomId, &[u8])> {
     if datagram.len() < RELAY_OVERHEAD || datagram[..4] != RELAY_MAGIC {
         return None;
     }
     let mut id = [0u8; 16];
     id.copy_from_slice(&datagram[4..20]);
-    let mut from = [0u8; 8];
-    from.copy_from_slice(&datagram[20..28]);
-    let mut to = [0u8; 8];
-    to.copy_from_slice(&datagram[28..36]);
-    Some((
-        RoomId(id),
-        PeerId(from),
-        PeerId(to),
-        &datagram[RELAY_OVERHEAD..],
-    ))
+    Some((RoomId(id), &datagram[RELAY_OVERHEAD..]))
 }
 
 /// Room ids travel as hex rather than as an array of numbers: they end up in
 /// logs and in support conversations, and `[12, 255, 3, ...]` is not something
 /// anybody can compare by eye.
-mod hex_id {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8; 8], s: S) -> Result<S::Ok, S::Error> {
-        let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        s.serialize_str(&text)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 8], D::Error> {
-        let text = String::deserialize(d)?;
-        if text.len() != 16 {
-            return Err(serde::de::Error::custom("a peer id is 16 hex characters"));
-        }
-        let mut out = [0u8; 8];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
-                .map_err(|_| serde::de::Error::custom("a peer id is hexadecimal"))?;
-        }
-        Ok(out)
-    }
-}
-
 mod hex_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
 

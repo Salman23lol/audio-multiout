@@ -26,8 +26,8 @@
 //! because that reader owns the socket and there can only be one.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -36,7 +36,6 @@ use serde::de::DeserializeOwned;
 use crate::crypto::{Handshake, RoomKey, Session};
 use crate::nat::Rendezvous;
 use crate::protocol;
-use crate::rendezvous::PeerId;
 
 /// A Noise handshake message, in the clear because it is the thing that
 /// establishes the secrecy.
@@ -54,21 +53,6 @@ pub const MAX_DATAGRAM: usize = protocol::MAX_PACKET + CONTROL_PREFIX;
 
 /// How often an unanswered question is asked again.
 pub const RETRY_EVERY: Duration = Duration::from_millis(300);
-
-/// How many datagrams may wait to be read before the rest are dropped.
-///
-/// Once a path is punched this socket is reachable from the internet, so what
-/// arrives is not bounded by what a peer chooses to send. An unbounded queue
-/// would turn a flood — or a reader that fell behind for a second — into memory
-/// growth, and would do it *in front of* the jitter buffer whose whole job is
-/// to bound exactly this. The limit is deliberately larger than a healthy
-/// backlog and far smaller than a problem: at one packet every five
-/// milliseconds, this is about a second and a quarter of audio, against a
-/// jitter buffer that discards anything past a quarter of a second.
-pub const INBOX_LIMIT: usize = 256;
-
-/// A datagram as it waits to be read: who sent it, and what they sent.
-type Queued = (PeerId, Vec<u8>);
 
 /// What a datagram from the peer turned out to be.
 #[derive(Debug)]
@@ -135,10 +119,7 @@ pub fn classify(datagram: &[u8]) -> Option<Incoming> {
 /// what it received. Audio and control share the queue: they arrive on one
 /// socket and separating them earlier would mean a second thread doing it.
 pub struct Inbox {
-    rx: Receiver<Queued>,
-    dropped: Arc<AtomicUsize>,
-    /// Puts back what [`Inbox::recv_from`] took out on somebody else's behalf.
-    replay: SyncSender<Queued>,
+    rx: Receiver<Vec<u8>>,
 }
 
 impl Inbox {
@@ -146,7 +127,7 @@ impl Inbox {
     ///
     /// Junk is skipped rather than returned, and does not extend the wait: a
     /// flood of rubbish must not be able to hold a caller here forever.
-    pub fn recv(&self, patience: Duration) -> Option<(PeerId, Incoming)> {
+    pub fn recv(&self, patience: Duration) -> Option<Incoming> {
         let deadline = Instant::now() + patience;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -154,9 +135,9 @@ impl Inbox {
                 return None;
             }
             match self.rx.recv_timeout(left) {
-                Ok((from, datagram)) => {
+                Ok(datagram) => {
                     if let Some(message) = classify(&datagram) {
-                        return Some((from, message));
+                        return Some(message);
                     }
                 }
                 Err(_) => return None,
@@ -164,55 +145,13 @@ impl Inbox {
         }
     }
 
-    /// The next thing from one particular peer, ignoring everybody else.
-    ///
-    /// A host in a room with several listeners has all of their traffic in one
-    /// queue, and the parts of a conversation that are strictly between two
-    /// machines — a handshake, a join — cannot be conducted out of a queue that
-    /// keeps handing over somebody else's turn.
-    ///
-    /// What arrives for anybody else is put back, so no other conversation
-    /// loses its place.
-    pub fn recv_from(&self, who: PeerId, patience: Duration) -> Option<Incoming> {
-        let deadline = Instant::now() + patience;
-        let mut others = Vec::new();
-        let mut found = None;
-        while Instant::now() < deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok((from, datagram)) = self.rx.recv_timeout(left) else {
-                break;
-            };
-            if from != who {
-                others.push((from, datagram));
-                continue;
-            }
-            if let Some(message) = classify(&datagram) {
-                found = Some(message);
-                break;
-            }
-        }
-        for put_back in others {
-            let _ = self.replay.send(put_back);
-        }
-        found
-    }
-
-    /// How many datagrams were thrown away for want of room.
-    ///
-    /// Non-zero means arrivals outran the reader. A handful during a stall is
-    /// survivable — audio has a jitter buffer behind this and control repeats
-    /// itself — but a number that climbs steadily is the real complaint.
-    pub fn dropped(&self) -> usize {
-        self.dropped.load(Ordering::Relaxed)
-    }
-
     /// Whatever is already waiting, without blocking.
-    pub fn try_recv(&self) -> Option<(PeerId, Incoming)> {
+    pub fn try_recv(&self) -> Option<Incoming> {
         loop {
             match self.rx.try_recv() {
-                Ok((from, datagram)) => {
+                Ok(datagram) => {
                     if let Some(message) = classify(&datagram) {
-                        return Some((from, message));
+                        return Some(message);
                     }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return None,
@@ -222,39 +161,14 @@ impl Inbox {
 }
 
 /// The callback to hand [`Rendezvous::start`], and the queue it feeds.
-///
-/// Bounded, and it drops rather than waits. The thread calling this callback is
-/// the rendezvous reader, which owes the server a keepalive every few seconds —
-/// and a keepalive that arrives late is a router mapping that closes, which
-/// ends the room. Blocking it to preserve one datagram would trade the packet
-/// for the path.
-pub fn inbox() -> (impl FnMut(PeerId, &[u8]) + Send + 'static, Inbox) {
-    let (tx, rx): (SyncSender<Queued>, Receiver<Queued>) = sync_channel(INBOX_LIMIT);
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&dropped);
-    let replay = tx.clone();
-    let sink = move |from: PeerId, datagram: &[u8]| {
-        match tx.try_send((from, datagram.to_vec())) {
-            Ok(()) => {}
-            // Nobody is keeping up. The newest packet is the one discarded
-            // because it is the one not yet depended on: everything already
-            // queued is older audio somebody is closer to needing.
-            Err(TrySendError::Full(_)) => {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-            // The room is gone and nobody is reading. The reader thread must
-            // not die of it.
-            Err(TrySendError::Disconnected(_)) => {}
-        }
+pub fn inbox() -> (impl FnMut(&[u8]) + Send + 'static, Inbox) {
+    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+    let sink = move |datagram: &[u8]| {
+        // A send that fails means the room is gone and nobody is reading; the
+        // reader thread must not die of it.
+        let _ = tx.send(datagram.to_vec());
     };
-    (
-        sink,
-        Inbox {
-            rx,
-            dropped,
-            replay,
-        },
-    )
+    (sink, Inbox { rx })
 }
 
 /* ------------------------------------------------------------------- link */
@@ -262,26 +176,18 @@ pub fn inbox() -> (impl FnMut(PeerId, &[u8]) + Send + 'static, Inbox) {
 /// A sealed conversation with one peer over one punched socket.
 pub struct Link {
     rendezvous: Arc<Rendezvous>,
-    /// Who is at the other end. A room may hold several, and a session sealed
-    /// for one of them is unreadable to the rest.
-    peer: PeerId,
     session: Session,
     /// The nonce for the next control message. Never reused, never rewound.
     sending: AtomicU64,
 }
 
 impl Link {
-    pub fn new(rendezvous: Arc<Rendezvous>, peer: PeerId, session: Session) -> Self {
+    pub fn new(rendezvous: Arc<Rendezvous>, session: Session) -> Self {
         Self {
             rendezvous,
-            peer,
             session,
             sending: AtomicU64::new(0),
         }
-    }
-
-    pub fn peer(&self) -> PeerId {
-        self.peer
     }
 
     pub fn rendezvous(&self) -> &Arc<Rendezvous> {
@@ -296,14 +202,14 @@ impl Link {
         let len = self.session.seal_control(counter, &plain, &mut sealed)?;
         sealed.truncate(len);
         self.rendezvous
-            .send_to(self.peer, &encode_control(counter, &sealed))
+            .send_to_peer(&encode_control(counter, &sealed))
             .map_err(|e| e.to_string())
     }
 
     /// Send an audio packet that is already sealed by the protocol layer.
     pub fn send_audio(&self, packet: &[u8]) -> Result<(), String> {
         self.rendezvous
-            .send_to(self.peer, &encode_audio(packet))
+            .send_to_peer(&encode_audio(packet))
             .map_err(|e| e.to_string())
     }
 
@@ -336,7 +242,6 @@ impl Link {
 pub fn handshake_initiator(
     rendezvous: &Rendezvous,
     inbox: &Inbox,
-    to: PeerId,
     key: &RoomKey,
     patience: Duration,
 ) -> Result<Session, String> {
@@ -349,12 +254,12 @@ pub fn handshake_initiator(
             return Err("the other side never completed the handshake".into());
         }
         rendezvous
-            .send_to(to, &encode_handshake(&first))
+            .send_to_peer(&encode_handshake(&first))
             .map_err(|e| e.to_string())?;
 
         // One reply is all it takes; anything else on the wire this early is
         // either a straggler or somebody else's traffic.
-        if let Some(Incoming::Handshake(answer)) = inbox.recv_from(to, RETRY_EVERY) {
+        if let Some(Incoming::Handshake(answer)) = inbox.recv(RETRY_EVERY) {
             match attempt.read(&answer) {
                 Ok(()) => return attempt.into_session(),
                 // A wrong key looks exactly like this. Starting again would
@@ -378,14 +283,14 @@ pub fn handshake_responder(
     inbox: &Inbox,
     key: &RoomKey,
     patience: Duration,
-) -> Result<(PeerId, Session), String> {
+) -> Result<Session, String> {
     let deadline = Instant::now() + patience;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err("nobody offered a handshake".into());
         }
-        let Some((from, Incoming::Handshake(first))) = inbox.recv(left) else {
+        let Some(Incoming::Handshake(first)) = inbox.recv(left) else {
             continue;
         };
         let mut attempt = Handshake::responder(key)?;
@@ -396,9 +301,9 @@ pub fn handshake_responder(
         }
         let answer = attempt.write()?;
         rendezvous
-            .send_to(from, &encode_handshake(&answer))
+            .send_to_peer(&encode_handshake(&answer))
             .map_err(|e| e.to_string())?;
-        return attempt.into_session().map(|session| (from, session));
+        return attempt.into_session();
     }
 }
 

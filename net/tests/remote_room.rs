@@ -29,7 +29,7 @@ use ringbuf::traits::{Observer, Producer, Split};
 use multiout_net::crypto::RoomKey;
 use multiout_net::host::{Room, RoomConfig};
 use multiout_net::receiver;
-use multiout_net::rendezvous::{self, PeerId, RoomId, ToServer};
+use multiout_net::rendezvous::{self, RoomId, ToServer};
 
 const RATE: u32 = 48_000;
 const CH: u16 = 2;
@@ -112,7 +112,6 @@ impl Server {
         let hello = rendezvous::encode(&ToServer::Hello {
             room: RoomId([0u8; 16]),
             role: rendezvous::Role::Host,
-            peer: PeerId::HOST,
             private: Vec::new(),
             pairing: false,
         })

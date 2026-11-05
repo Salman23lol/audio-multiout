@@ -17,7 +17,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+
+/// Keep console programs (curl, tar) from flashing a terminal window.
+const NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -175,6 +179,7 @@ pub struct Found {
 
 fn curl_text(url: &str, max_secs: u32) -> Result<String, String> {
     let out = Command::new("curl")
+        .creation_flags(NO_WINDOW)
         .args(["-L", "--fail", "--silent", "--show-error", "--ssl-revoke-best-effort", "--max-time"])
         .arg(max_secs.to_string())
         .args(["-H", &format!("User-Agent: {UA}"), "-H", "Accept: application/vnd.github+json"])
@@ -269,6 +274,7 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
         return Err("Only https links can be installed.".into());
     }
     let out = Command::new("curl")
+        .creation_flags(NO_WINDOW)
         .args(["-L", "--fail", "--silent", "--show-error", "--ssl-revoke-best-effort", "--max-time", "600", "--max-filesize", "157286400"])
         .args(["-H", &format!("User-Agent: {UA}"), "-o"])
         .arg(to)
@@ -313,7 +319,7 @@ fn install(data: &Path, source: &str) -> Result<Vec<String>, String> {
     stage("unpacking");
     let un = work.join("x");
     std::fs::create_dir_all(&un).map_err(|e| e.to_string())?;
-    let out = Command::new("tar").arg("-xf").arg(&zip).arg("-C").arg(&un).output().map_err(|e| format!("running tar: {e}"))?;
+    let out = Command::new("tar").creation_flags(NO_WINDOW).arg("-xf").arg(&zip).arg("-C").arg(&un).output().map_err(|e| format!("running tar: {e}"))?;
     if !out.status.success() {
         return Err(format!("that file is not a readable zip: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }

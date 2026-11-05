@@ -32,7 +32,9 @@ fn main() {
                 if !url.starts_with("https://github.com/") {
                     return Err("Only GitHub links can be opened from here.".into());
                 }
-                std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(|e| e.to_string())?;
+                use std::os::windows::process::CommandExt;
+                let mut c = std::process::Command::new("rundll32"); c.creation_flags(0x0800_0000);
+                c.args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(|e| e.to_string())?;
                 Ok(Value::Null)
             }
             "summary" => {

@@ -73,7 +73,6 @@ fn messages_survive_the_round_trip() {
     let hello = ToServer::Hello {
         room: id,
         role: Role::Host,
-        peer: PeerId::HOST,
         private: vec![
             "192.168.1.20:45778".parse().unwrap(),
             "10.0.0.5:45778".parse().unwrap(),
@@ -86,13 +85,11 @@ fn messages_survive_the_round_trip() {
         ToServer::Hello {
             room,
             role,
-            peer,
             private,
             pairing,
         } => {
             assert_eq!(room, id);
             assert_eq!(role, Role::Host);
-            assert!(peer.is_host());
             assert_eq!(private.len(), 2);
             assert!(pairing, "the flag must survive the trip");
         }
@@ -169,14 +166,11 @@ fn a_relayed_packet_keeps_its_contents() {
     let id = RoomId::of(&key());
     let payload: Vec<u8> = (0..900u32).map(|i| i as u8).collect();
 
-    let listener = PeerId::generate().unwrap();
     let mut wire = vec![0u8; RELAY_OVERHEAD + payload.len()];
-    let n = wrap_relay(&mut wire, id, listener, PeerId::HOST, &payload).unwrap();
+    let n = wrap_relay(&mut wire, id, &payload).unwrap();
 
-    let (room, from, to, got) = unwrap_relay(&wire[..n]).expect("should unwrap");
+    let (room, got) = unwrap_relay(&wire[..n]).expect("should unwrap");
     assert_eq!(room, id);
-    assert_eq!(from, listener);
-    assert_eq!(to, PeerId::HOST);
     assert_eq!(got, &payload[..]);
 }
 
@@ -188,13 +182,12 @@ fn a_relayed_packet_is_told_apart_from_a_control_message() {
     let control = encode(&ToServer::Keepalive {
         room: id,
         role: Role::Guest,
-        peer: PeerId::generate().unwrap(),
     })
     .unwrap();
     assert!(unwrap_relay(&control).is_none());
 
     let mut relayed = vec![0u8; RELAY_OVERHEAD + 4];
-    let n = wrap_relay(&mut relayed, id, PeerId::HOST, PeerId::HOST, b"beep").unwrap();
+    let n = wrap_relay(&mut relayed, id, b"beep").unwrap();
     assert!(decode::<ToServer>(&relayed[..n]).is_err());
 }
 
@@ -224,7 +217,7 @@ fn relaying_leaves_room_for_an_audio_packet_inside_one_datagram() {
 fn a_relay_buffer_that_is_too_small_is_an_error_not_a_panic() {
     let id = RoomId::of(&key());
     let mut tiny = vec![0u8; 8];
-    assert!(wrap_relay(&mut tiny, id, PeerId::HOST, PeerId::HOST, b"payload").is_err());
+    assert!(wrap_relay(&mut tiny, id, b"payload").is_err());
 }
 
 /* -------------------------------------------------------------- punching -- */
@@ -261,10 +254,9 @@ fn a_punch_token_is_never_printed() {
 fn a_probe_survives_the_round_trip() {
     let token = PunchToken::of(&key());
     for probe in [Probe::Ping, Probe::Pong] {
-        let me = PeerId::generate().unwrap();
         let mut wire = [0u8; PUNCH_LEN];
-        write_punch(&mut wire, probe, &token, me);
-        assert_eq!(read_punch(&wire), Some((probe, token, me)));
+        write_punch(&mut wire, probe, &token);
+        assert_eq!(read_punch(&wire), Some((probe, token)));
     }
 }
 
@@ -274,22 +266,16 @@ fn a_probe_is_told_apart_from_everything_else_on_the_socket() {
     let control = encode(&ToServer::Keepalive {
         room: id,
         role: Role::Host,
-        peer: PeerId::HOST,
     })
     .unwrap();
     assert!(read_punch(&control).is_none());
 
     let mut relayed = vec![0u8; RELAY_OVERHEAD + 4];
-    let n = wrap_relay(&mut relayed, id, PeerId::HOST, PeerId::HOST, b"beep").unwrap();
+    let n = wrap_relay(&mut relayed, id, b"beep").unwrap();
     assert!(read_punch(&relayed[..n]).is_none());
 
     let mut probe = [0u8; PUNCH_LEN];
-    write_punch(
-        &mut probe,
-        Probe::Ping,
-        &PunchToken::of(&key()),
-        PeerId::HOST,
-    );
+    write_punch(&mut probe, Probe::Ping, &PunchToken::of(&key()));
     assert!(unwrap_relay(&probe).is_none());
     assert!(decode::<ToServer>(&probe).is_err());
 }
@@ -298,7 +284,7 @@ fn a_probe_is_told_apart_from_everything_else_on_the_socket() {
 fn a_malformed_probe_is_refused_rather_than_guessed_at() {
     let token = PunchToken::of(&key());
     let mut good = [0u8; PUNCH_LEN];
-    write_punch(&mut good, Probe::Ping, &token, PeerId::HOST);
+    write_punch(&mut good, Probe::Ping, &token);
 
     // Wrong length either way.
     assert!(read_punch(&good[..PUNCH_LEN - 1]).is_none());
