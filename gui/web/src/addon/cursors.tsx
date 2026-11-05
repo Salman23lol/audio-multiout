@@ -1,4 +1,4 @@
-﻿import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { Check, Compass, Star, Download, ExternalLink, Eye, MousePointer2, RotateCcw, Search, Trash2, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { errText, type CursorLibrary, type CursorScheme } from "../lib/api";
@@ -288,10 +288,10 @@ function SchemeCard({ s, fav, onFav, onUse, onPreview, onRemove }: { s: CursorSc
       </button>
       <div className="mt-auto">
         {s.healthy ? (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
           <Button tone="ghost" icon={<Eye className="size-4" />} onClick={onPreview}>Preview</Button>
           {onRemove && <Button tone="ghost" aria-label={`Remove ${s.name}`} icon={<Trash2 className="size-4" />} onClick={onRemove} />}
-          <Button className="flex-1" tone={s.active ? "soft" : "primary"} disabled={s.active} icon={s.active ? <Check className="size-4" /> : undefined} onClick={onUse}>
+          <Button className="flex-1 min-w-[7.5rem]" tone={s.active ? "soft" : "primary"} disabled={s.active} icon={s.active ? <Check className="size-4" /> : undefined} onClick={onUse}>
             {s.active ? "Using this" : "Use this pack"}
           </Button>
           </div>
