@@ -2,7 +2,7 @@ import { motion } from "motion/react";
 import { ArrowRight, AudioLines, Play, Power, Puzzle, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { View } from "../App";
-import { api, type LogEvent } from "../lib/api";
+import { api, errText, type LogEvent } from "../lib/api";
 import { useAddons } from "../lib/addons";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
@@ -11,7 +11,7 @@ import { Profiles } from "../ui/Profiles";
 import { Button, Card, Meter, Pill, cx } from "../ui/kit";
 
 export function Home({ go }: { go: (v: View) => void }) {
-  const { status, settings, devices, run } = useStore();
+  const { status, settings, devices, run, toast } = useStore();
   const { addons } = useAddons();
   const mine = addons.filter((a) => a.installed);
   const [log, setLog] = useState<LogEvent[]>([]);
@@ -103,7 +103,7 @@ export function Home({ go }: { go: (v: View) => void }) {
       <Card className="p-6 lg:col-span-2">
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-xl">What just happened</h2>
-          <Button tone="ghost" size="sm" onClick={() => api.openAudioLog().catch(() => {})}>Open log file</Button>
+          <Button tone="ghost" size="sm" onClick={() => api.openAudioLog().catch((e) => toast(errText(e), "bad"))}>Open log file</Button>
         </div>
         {log.length === 0 ? (
           <p className="text-ink-3 text-sm py-4">Nothing yet. Start the audio and it will show up here.</p>

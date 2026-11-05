@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowRight } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Logo } from "../App";
+import { Logo, type View } from "../App";
 import { api } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Button } from "../ui/kit";
@@ -9,10 +9,11 @@ import { Button } from "../ui/kit";
 const STEPS = [
   { title: "Welcome to Audio Chill.", body: "Windows plays to one device at a time. Audio Chill copies it to as many as you like — headphones and speakers together, in sync." },
   { title: "Shape it on the way.", body: "An equaliser and a handful of effects sit between the source and your outputs. Turn them on when you want them." },
+  { title: "One free helper: a virtual cable.", body: "To capture what your PC plays, Audio Chill uses a free virtual audio cable (VB-CABLE). You can install it in one click from the install card at the top of the Audio page.", cable: true },
   { title: "Add only what you want.", body: "Keyboard Mapper, Cursor Manager and more are add-ons. Get them from the Add-ons page, switch them off, or remove them any time." },
 ];
 
-export function Welcome() {
+export function Welcome({ go }: { go: (v: View) => void }) {
   const { run } = useStore();
   const [i, setI] = useState(0);
   const last = i === STEPS.length - 1;
@@ -38,6 +39,7 @@ export function Welcome() {
             {STEPS.map((_, k) => <motion.span key={k} animate={{ width: k === i ? 24 : 8 }} className="h-2 rounded-pill bg-accent" style={{ opacity: k === i ? 1 : 0.3 }} />)}
             <span className="flex-1" />
             <Button tone="ghost" onClick={() => run(api.setOnboarded(true))}>Skip</Button>
+            {"cable" in STEPS[i] && <Button tone="ghost" onClick={() => { run(api.setOnboarded(true)); go("audio"); }}>Open Audio page</Button>}
             <Button tone="primary" autoFocus onClick={() => (last ? run(api.setOnboarded(true)) : setI(i + 1))}>
               {last ? "Let's go" : "Next"} <ArrowRight className="size-4" />
             </Button>

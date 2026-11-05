@@ -95,7 +95,7 @@ export function App() {
       </div>
       <Toasts />
       <DialogHost />
-      {settings && !settings.onboarded && <Welcome />}
+      {settings && !settings.onboarded && <Welcome go={setView} />}
     </div>
   );
 }
