@@ -100,6 +100,7 @@ export function App() {
 
   return (
     <div className="h-full flex flex-col bg-paper">
+      <a href="#main" onClick={(e) => { e.preventDefault(); document.getElementById("main")?.focus(); }} className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[60] focus:rounded-pill focus:bg-accent focus:text-accent-ink focus:px-4 focus:py-2 focus:text-sm">Skip to content</a>
       <TitleBar playing={playing} waiting={waiting} state={status?.state} onPalette={() => setPalette(true)} />
       <UpdateBar />
       <div className="flex-1 min-h-0 flex">
@@ -115,7 +116,7 @@ export function App() {
             <NavItem key={n.id} item={n} active={view === n.id} onClick={() => setView(n.id)} badge={n.id === "about" && Boolean(update?.newer)} />
           ))}
         </nav>
-        <main className="flex-1 min-w-0 overflow-y-auto overflow-x-clip pr-3 pb-3">
+        <main id="main" tabIndex={-1} aria-label="Content" className="flex-1 min-w-0 outline-none overflow-y-auto overflow-x-clip pr-3 pb-3">
           <div className="min-h-full rounded-[28px] bg-paper-2/70 px-8 py-7">
             <AnimatePresence mode="wait">
               <motion.div
@@ -154,7 +155,7 @@ function NavItem({ item, active, onClick, badge }: { item: (typeof NAV)[number];
       onClick={onClick}
       aria-current={active ? "page" : undefined}
       className={cx(
-        "relative h-11 flex items-center gap-3 px-3.5 rounded-pill text-[15px] transition-colors",
+        "relative h-11 flex items-center gap-3 px-3.5 rounded-pill text-[15px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
         active ? "text-ink" : "text-ink-3 hover:text-ink-2",
       )}
     >
@@ -213,7 +214,7 @@ function IconBtn({ children, label, onClick, danger }: { children: React.ReactNo
       aria-label={label}
       title={label}
       onClick={onClick}
-      className={cx("size-9 grid place-items-center rounded-pill text-ink-2 transition-colors", danger ? "hover:bg-bad hover:text-accent-ink" : "hover:bg-paper-2 hover:text-ink")}
+      className={cx("size-9 grid place-items-center rounded-pill text-ink-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus", danger ? "hover:bg-bad hover:text-accent-ink" : "hover:bg-paper-2 hover:text-ink")}
     >
       {children}
     </button>

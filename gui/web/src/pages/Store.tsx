@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowUpCircle, Check, ChevronRight, Download, ExternalLink, HardDrive, Package, Puzzle, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errText } from "../lib/api";
 import { iconFor, useAddons } from "../lib/addons";
 import type { AddonView } from "../lib/api";
@@ -39,7 +39,7 @@ export function Store({ open }: { open: (id: string) => void }) {
         right={<Button tone="ghost" busy={loading} icon={<RefreshCw className="size-4" />} onClick={refresh}>Check store</Button>}
       />
       <div className="flex flex-wrap items-center gap-3 mb-5">
-        <Segmented value={filter} onChange={setFilter} options={[
+        <Segmented label="Filter add-ons" value={filter} onChange={setFilter} options={[
           { value: "all", label: <>All <span className="text-ink-3">{addons.length}</span></> },
           { value: "installed", label: <>Installed <span className="text-ink-3">{installed}</span></> },
           { value: "available", label: <>Get more <span className="text-ink-3">{addons.length - installed}</span></> },
@@ -89,7 +89,7 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
   return (
     <motion.div initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }} whileHover={{ y: -3 }}>
       <div onClick={details} role="button" tabIndex={0} aria-label={`${a.name} — details`} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); details(); } }}
-        className={cx("group relative h-full rounded-card border p-5 flex flex-col cursor-pointer transition-[box-shadow,border-color,background-color]",
+        className={cx("group relative h-full rounded-card border p-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-paper flex flex-col cursor-pointer transition-[box-shadow,border-color,background-color]",
           on ? "bg-card border-accent/35 shadow-card hover:shadow-lift" : "bg-card/70 border-rule/60 hover:border-rule hover:shadow-card")}>
         {on && <span className="absolute inset-x-6 top-0 h-[3px] rounded-b-pill bg-accent" />}
         <div className="flex items-start gap-4">
@@ -145,13 +145,32 @@ function Details({ a, close, open }: { a: AddonView; close: () => void; open: ()
   const working = busy.includes(a.id);
   const on = Boolean(a.installed) && a.enabled;
   const feats = FEATURES[a.id] ?? [];
+  const panel = useRef<HTMLElement>(null);
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    panel.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    const k = (e: KeyboardEvent) => {
+      if (document.querySelector("[role=alertdialog]")) return; // the confirm dialog owns the keyboard
+      if (e.key === "Escape") { e.preventDefault(); closeRef.current(); return; }
+      if (e.key !== "Tab" || !panel.current) return;
+      const f = Array.from(panel.current.querySelectorAll<HTMLElement>("button:not([disabled])")).filter((x) => x.tabIndex >= 0);
+      if (!f.length) return;
+      const i = f.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && (i === -1 || i === f.length - 1)) { e.preventDefault(); f[0].focus(); }
+    };
+    window.addEventListener("keydown", k);
+    return () => { window.removeEventListener("keydown", k); if (prev?.isConnected) prev.focus(); };
+  }, []);
   return (
     <motion.div className="fixed inset-0 z-40 flex justify-end bg-ink/35 backdrop-blur-[2px]" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={close}>
-      <motion.aside initial={{ x: 60, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 60, opacity: 0 }} transition={spring}
+      <motion.aside ref={panel} initial={{ x: 60, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 60, opacity: 0 }} transition={spring}
         onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={a.name}
         className="h-full w-full max-w-[440px] bg-card shadow-lift overflow-y-auto">
         <div className="relative p-7 pb-6 bg-paper-2">
-          <button onClick={close} aria-label="Close" className="absolute top-4 right-4 size-9 rounded-pill grid place-items-center hover:bg-card"><X className="size-5" /></button>
+          <button data-autofocus onClick={close} aria-label="Close" className="absolute top-4 right-4 size-9 rounded-pill grid place-items-center hover:bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"><X className="size-5" /></button>
           <span className={cx("size-16 rounded-[20px] grid place-items-center", on ? "bg-accent text-accent-ink" : "bg-card text-ink-2")}><Icon className="size-8" /></span>
           <h2 className="text-[28px] leading-tight mt-4">{a.name}</h2>
           <div className="flex flex-wrap gap-1.5 mt-2">

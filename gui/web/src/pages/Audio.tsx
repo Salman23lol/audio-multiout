@@ -1,4 +1,4 @@
-﻿import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { ChevronDown, Info, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errText, on, type CableHealth, type Device, type Level } from "../lib/api";
@@ -210,17 +210,18 @@ function OutputRow({ device, on, level, onToggle }: { device: Device; on: boolea
         </div>
         {on && (
           <button
-            className={cx("size-9 rounded-pill grid place-items-center transition-colors", muted ? "bg-bad-soft text-bad" : "text-ink-3 hover:bg-paper-2")}
+            className={cx("size-9 rounded-pill grid place-items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus", muted ? "bg-bad-soft text-bad" : "text-ink-3 hover:bg-paper-2")}
             title={muted ? "Unmute" : "Mute"}
-            aria-label={muted ? "Unmute" : "Mute"}
+            aria-label={`${muted ? "Unmute" : "Mute"} ${name.title}`}
+            aria-pressed={muted}
             onClick={() => run(api.setTargetConfig(device.name, { muted: !muted }))}
           >
             {muted ? <VolumeX className="size-[18px]" /> : <Volume2 className="size-[18px]" />}
           </button>
         )}
         <button
-          className="size-9 rounded-pill grid place-items-center text-ink-3 hover:bg-paper-2"
-          aria-label="Volume and timing"
+          className="size-9 rounded-pill grid place-items-center text-ink-3 hover:bg-paper-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+          aria-label={`Volume and timing for ${name.title}`}
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >
@@ -232,11 +233,11 @@ function OutputRow({ device, on, level, onToggle }: { device: Device; on: boolea
         <div className="grid sm:grid-cols-2 gap-x-8 gap-y-4 px-5 pb-5 pt-1">
           <div>
             <div className="flex justify-between text-sm mb-1"><span className="text-ink-2">Volume</span><span className="tnum font-mono text-xs">{Math.round(g * 100)}%</span></div>
-            <Slider label="Volume" value={g} min={0} max={2} step={0.01} onChange={(v) => { setGain(v); push({ gain: v }); }} />
+            <Slider label={`Volume, ${name.title}`} value={g} min={0} max={2} step={0.01} onChange={(v) => { setGain(v); push({ gain: v }); }} />
           </div>
           <div>
             <div className="flex justify-between text-sm mb-1"><span className="text-ink-2">Delay, to line up with slower devices</span><span className="tnum font-mono text-xs">{dl} ms</span></div>
-            <Slider label="Delay" accent="accent-2" value={dl} min={0} max={500} step={5} onChange={(v) => { setDelay(v); push({ delayMs: v }); }} />
+            <Slider label={`Delay, ${name.title}`} accent="accent-2" value={dl} min={0} max={500} step={5} onChange={(v) => { setDelay(v); push({ delayMs: v }); }} />
           </div>
         </div>
       </Fade>

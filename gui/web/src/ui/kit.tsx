@@ -123,12 +123,12 @@ export function Pill({ tone = "neutral", children, dot, live }: { tone?: "good" 
   );
 }
 
-export function Segmented<T extends string>({ value, options, onChange, size = "md" }: {
-  value: T; options: { value: T; label: ReactNode }[]; onChange: (v: T) => void; size?: "sm" | "md";
+export function Segmented<T extends string>({ value, options, onChange, size = "md", label }: {
+  label?: string; value: T; options: { value: T; label: ReactNode }[]; onChange: (v: T) => void; size?: "sm" | "md";
 }) {
   const id = useId();
   return (
-    <div role="group" className="inline-flex rounded-pill bg-paper-2 p-1">
+    <div role="group" aria-label={label} className="inline-flex rounded-pill bg-paper-2 p-1">
       {options.map((o) => (
         <button
           key={o.value}

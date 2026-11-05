@@ -5,13 +5,13 @@ import { useEffect, useRef, useState } from "react";
 import { Button, spring } from "./kit";
 
 export type Ask = { title: string; body?: string; ok?: string; cancel?: string; danger?: boolean };
-type Pending = Ask & { resolve: (v: boolean) => void };
+type Pending = Ask & { resolve: (v: boolean) => void; opener?: HTMLElement | null };
 
 let push: ((p: Pending) => void) | null = null;
 
 /** Ask the user something; resolves true for the confirm button. */
 export function ask(q: Ask): Promise<boolean> {
-  return new Promise((resolve) => (push ? push({ ...q, resolve }) : resolve(window.confirm(q.title))));
+  return new Promise((resolve) => (push ? push({ ...q, resolve, opener: document.activeElement as HTMLElement | null }) : resolve(window.confirm(q.title))));
 }
 
 export function DialogHost() {
@@ -21,9 +21,9 @@ export function DialogHost() {
   const done = (v: boolean) => { p?.resolve(v); setP(null); };
   useEffect(() => {
     if (!p) return;
-    const prev = document.activeElement as HTMLElement | null;
+    const prev = p.opener;
     const k = (e: KeyboardEvent) => {
-      if (e.key === "Escape") done(false);
+      if (e.key === "Escape") { e.stopImmediatePropagation(); done(false); }
       else if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) done(true);
       else if (e.key === "Tab" && box.current) {
         const f = Array.from(box.current.querySelectorAll<HTMLElement>("button:not([disabled])"));
@@ -34,7 +34,7 @@ export function DialogHost() {
       }
     };
     window.addEventListener("keydown", k);
-    return () => { window.removeEventListener("keydown", k); prev?.focus?.(); };
+    return () => { window.removeEventListener("keydown", k); if (prev?.isConnected) prev.focus(); };
   }, [p]);
   return (
     <AnimatePresence>
