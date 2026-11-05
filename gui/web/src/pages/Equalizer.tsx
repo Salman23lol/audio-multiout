@@ -1,6 +1,6 @@
 import { motion } from "motion/react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { api, errText, type Eq } from "../lib/api";
 import { BANDS, EFFECTS, LIBRARY, MAX_DB, bandLabel, chainOf, flat, same } from "../lib/eq";
 import { prettyName } from "../lib/audio";
@@ -85,7 +85,7 @@ export function Equalizer() {
                   onChange={(v) => { const g = [...cur.gains_db]; g[i] = v; push({ ...cur, enabled: true, gains_db: g }); }}
                   className="flex-1"
                 />
-                <span className="font-mono text-[11px] text-ink-3">{bandLabel(hz)}</span>
+                <button type="button" title="Double-click to reset this band" aria-label={`Reset ${bandLabel(hz)} Hz band`} onDoubleClick={() => { const g = [...cur.gains_db]; g[i] = 0; push({ ...cur, gains_db: g }); }} className="font-mono text-[11px] text-ink-3 rounded px-1">{bandLabel(hz)}</button>
               </div>
             ))}
           </div>
@@ -99,7 +99,8 @@ export function Equalizer() {
               Automatic headroom <span className="text-xs text-ink-3">(avoids clipping)</span>
               <Switch label="Automatic headroom" on={cur.auto_headroom} onChange={(v) => push({ ...cur, auto_headroom: v })} />
             </label>
-            <Button tone="ghost" size="sm" icon={<RotateCcw className="size-4" />} onClick={() => push({ ...flat(), enabled: cur.enabled })}>Reset</Button>
+            <span className="text-xs text-ink-3">Arrow keys: 0.5 dB · PageUp/Down: bigger steps · double-click a frequency to reset it</span>
+            <Button tone="ghost" size="sm" icon={<RotateCcw className="size-4" />} onClick={() => push({ ...flat(), enabled: cur.enabled })}>Reset all</Button>
           </div>
         </Card>
 
@@ -182,7 +183,7 @@ function PresetChip({ name, why, active, onClick, onDelete, mine }: { name: stri
 }
 
 /** The response of the filters that are actually running, from the backend. */
-function Curve({ points }: { points: [number, number][] }) {
+const Curve = memo(function Curve({ points }: { points: [number, number][] }) {
   const W = 1000, H = 120;
   const path = useMemo(() => {
     if (points.length < 2) return "";
@@ -211,4 +212,4 @@ function Curve({ points }: { points: [number, number][] }) {
       )}
     </svg>
   );
-}
+});

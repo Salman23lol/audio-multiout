@@ -20,6 +20,11 @@ type Store = {
   loaded: boolean;
 };
 
+/** Keep the previous object when the new reading is identical. */
+function same<T>(prev: T, next: T): T {
+  return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+}
+
 const Ctx = createContext<Store | null>(null);
 export const useStore = () => {
   const s = useContext(Ctx);
@@ -52,9 +57,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const [d, s, st] = await Promise.allSettled([api.listDevices(), api.getSettings(), api.status()]);
     note(d.status === "fulfilled" || st.status === "fulfilled");
     setLoaded(true);
-    if (d.status === "fulfilled") setDevices(d.value);
-    if (s.status === "fulfilled") setSettings(s.value);
-    if (st.status === "fulfilled") setStatus(st.value);
+    if (d.status === "fulfilled") setDevices((p) => same(p, d.value));
+    if (s.status === "fulfilled") setSettings((p) => same(p, s.value));
+    if (st.status === "fulfilled") setStatus((p) => same(p, st.value));
   }, [note]);
 
   const run = useCallback(async <T,>(p: Promise<T>, ok?: string) => {
@@ -104,8 +109,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }).catch(() => note(false));
     }, playing ? 100 : 1000);
     const slow = setInterval(() => {
-      api.listDevices().then((d) => alive && setDevices((p) => (JSON.stringify(p) === JSON.stringify(d) ? p : d))).catch(() => {});
-      api.getSettings().then((s) => alive && setSettings((p) => (JSON.stringify(p) === JSON.stringify(s) ? p : s))).catch(() => {});
+      api.listDevices().then((d) => alive && setDevices((p) => same(p, d))).catch(() => {});
+      api.getSettings().then((s) => alive && setSettings((p) => same(p, s))).catch(() => {});
     }, 3000);
     const vis = () => { if (!document.hidden) setVisible((v) => v); };
     document.addEventListener("visibilitychange", vis);

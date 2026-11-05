@@ -18,7 +18,7 @@
   --sunk: oklch(92.2% 0.018 228);
   --ink: oklch(23% 0.045 262);
   --ink-2: oklch(43% 0.04 255);
-  --ink-3: oklch(58% 0.03 250);
+  --ink-3: oklch(50% 0.03 250); /* >=4.7:1 on every light surface */
   --rule: oklch(88.5% 0.02 230);
   --accent: oklch(64% 0.15 222);
   --accent-2: oklch(56% 0.16 265);
