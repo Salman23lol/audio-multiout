@@ -39,7 +39,7 @@ function CableSetup() {
 }
 
 export function Audio() {
-  const { devices, status, settings, run } = useStore();
+  const { devices, status, settings, run, loaded } = useStore();
   const playing = Boolean(status?.running);
   const waiting = !playing && Boolean(status?.wanted);
   const [pickedSource, setPickedSource] = useState<string | null>(null);
@@ -135,7 +135,8 @@ export function Audio() {
               </motion.div>
             ))}
           </AnimatePresence>
-          {outputs.length === 0 && <Card className="p-8 text-center text-ink-2">No other outputs found. Plug in headphones or speakers and they'll appear here.</Card>}
+          {!loaded && outputs.length === 0 && <Card className="p-8 text-center text-ink-3 animate-pulse">Looking for your audio devices…</Card>}
+          {loaded && outputs.length === 0 && <Card className="p-8 text-center text-ink-2">No other outputs found. Plug in headphones or speakers and they'll appear here.</Card>}
         </div>
       </div>
       <SyncHelper count={chosen.size} />

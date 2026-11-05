@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Puzzle } from "lucide-react";
 import { api, errText, on } from "../lib/api";
 import { usePrefs } from "../lib/prefs";
@@ -14,6 +14,14 @@ export function AddonFrame({ id, back }: { id: string; back: () => void }) {
   const { mode, font, dark } = usePrefs();
   const { addons } = useAddons();
   const a = addons.find((x) => x.id === id);
+  const [failed, setFailed] = useState(false);
+  const [nonce, setNonce] = useState(0);
+  const loadedOnce = useRef(false);
+  useEffect(() => {
+    loadedOnce.current = false; setFailed(false);
+    const t = setTimeout(() => { if (!loadedOnce.current) setFailed(true); }, 15000);
+    return () => clearTimeout(t);
+  }, [id, nonce]);
 
   const look = () => ref.current?.contentWindow?.postMessage({ __chill: "look", mode: dark ? "dark" : "light", font }, "*");
   useEffect(look, [mode, font, dark]);
@@ -47,5 +55,6 @@ export function AddonFrame({ id, back }: { id: string; back: () => void }) {
   if (!a.enabled) return <Card><Empty icon={<Puzzle />} title={`${a.name} is switched off`}>Switch it on from the Add-ons page to use it.</Empty></Card>;
   // WebView2 serves the addon:// scheme as http://addon.localhost/<id>/.
   const src = `http://addon.localhost/${id}/`;
-  return <iframe ref={ref} title={a.name} src={src} onLoad={look} className="block w-full min-h-[calc(100vh-110px)] border-0 -mx-8 -my-7" style={{ width: "calc(100% + 64px)" }} />;
+  if (failed) return <Card><Empty icon={<Puzzle />} title={`${a.name} didn't load`}><Button tone="primary" onClick={() => setNonce((n) => n + 1)}>Reload</Button></Empty></Card>;
+  return <iframe key={nonce} ref={ref} title={a.name} src={src} onLoad={() => { loadedOnce.current = true; look(); }} onError={() => setFailed(true)} className="block w-full min-h-[calc(100vh-110px)] border-0 -mx-8 -my-7" style={{ width: "calc(100% + 64px)" }} />;
 }

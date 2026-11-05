@@ -74,6 +74,15 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
   const Icon = iconFor(a);
   const working = busy.includes(a.id);
   const p = progress[a.id];
+  const [err, setErr] = useState<string | null>(null);
+  const doInstall = async () => {
+    setErr(null);
+    await install(a.id);
+    try {
+      const now = (await api.addonsList()).find((x) => x.id === a.id);
+      if (!now?.installed || now.update) setErr("That didn't finish. Check your connection and try again.");
+    } catch (e) { setErr(errText(e)); }
+  };
   const on = Boolean(a.installed) && a.enabled;
   return (
     <motion.div initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }} whileHover={{ y: -3 }}>
@@ -101,6 +110,7 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
           )}
         </div>
         <p className="text-sm text-ink-2 mt-4 line-clamp-2 flex-1">{a.description}</p>
+        {err && <div role="alert" className="mt-3 text-xs text-bad">{err}</div>}
         {working && p ? (
           <div className="mt-4">
             <div className="h-1.5 rounded-pill bg-sunk overflow-hidden" role="progressbar" aria-label={`${a.name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={p.stage === "installing" || !p.total ? undefined : Math.round((p.received / p.total) * 100)}>
@@ -111,9 +121,9 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
         ) : (
           <div className="flex items-center gap-2 mt-4" onClick={(e) => e.stopPropagation()}>
             {!a.installed ? (
-              <Button size="sm" tone="primary" busy={working} disabled={working || !a.latest} aria-label={`Get ${a.name}`} icon={<Download className="size-4" />} onClick={() => install(a.id)}>Get</Button>
+              <Button size="sm" tone="primary" busy={working} disabled={working || !a.latest} aria-label={`Get ${a.name}`} icon={<Download className="size-4" />} onClick={doInstall}>{err ? "Retry" : "Get"}</Button>
             ) : a.update ? (
-              <Button size="sm" tone="primary" busy={working} disabled={working} aria-label={`Update ${a.name}`} icon={<ArrowUpCircle className="size-4" />} onClick={() => install(a.id)}>Update to v{a.latest}</Button>
+              <Button size="sm" tone="primary" busy={working} disabled={working} aria-label={`Update ${a.name}`} icon={<ArrowUpCircle className="size-4" />} onClick={doInstall}>Update to v{a.latest}</Button>
             ) : (
               <Button size="sm" disabled={!on} onClick={open}>Open</Button>
             )}

@@ -11,7 +11,7 @@ import { Profiles } from "../ui/Profiles";
 import { Button, Card, Meter, Pill, cx } from "../ui/kit";
 
 export function Home({ go }: { go: (v: View) => void }) {
-  const { status, settings, devices, run, toast } = useStore();
+  const { status, settings, devices, run, toast, offline, refresh } = useStore();
   const { addons } = useAddons();
   const mine = addons.filter((a) => a.installed);
   const [log, setLog] = useState<LogEvent[]>([]);
@@ -40,6 +40,12 @@ export function Home({ go }: { go: (v: View) => void }) {
 
   return (
     <div className="grid gap-5 grid-cols-1 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      {offline && (
+        <div role="alert" className="lg:col-span-2 rounded-[16px] bg-bad-soft text-bad text-sm p-3.5 flex flex-wrap items-center gap-3">
+          <span className="flex-1 min-w-[200px]">Can't reach the Audio Chill background service. What you see may be out of date.</span>
+          <Button size="sm" onClick={() => refresh()}>Try again</Button>
+        </div>
+      )}
       {/* The one thing most people open the app for. */}
       <Card className="relative overflow-hidden p-8 lg:row-span-2 min-h-[380px] flex flex-col">
         <div className="blob size-72 -top-20 -right-16 bg-accent" />
@@ -58,7 +64,9 @@ export function Home({ go }: { go: (v: View) => void }) {
             ? status?.state
             : source
               ? <>From <b className="font-medium text-ink">{prettyName(source).title}</b> to {targets.length || "no"} output{targets.length === 1 ? "" : "s"}.</>
-              : "Pick where your sound comes from on the Audio page."}
+              : devices.length === 0
+                ? "No audio devices found yet. Plug in speakers or headphones and they will show up here."
+                : "Pick where your sound comes from on the Audio page."}
         </p>
 
         <div className="relative mt-auto pt-8 flex flex-wrap items-center gap-3">

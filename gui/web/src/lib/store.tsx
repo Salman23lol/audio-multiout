@@ -16,6 +16,8 @@ type Store = {
   toasts: Toast[];
   run: <T>(p: Promise<T>, ok?: string) => Promise<T | undefined>;
   visible: boolean;
+  offline: boolean;
+  loaded: boolean;
 };
 
 const Ctx = createContext<Store | null>(null);
@@ -33,6 +35,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [visible, setVisible] = useState(true);
   const seq = useRef(0);
+  const [offline, setOffline] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const fails = useRef(0);
+  const note = useCallback((ok: boolean) => {
+    if (ok) { fails.current = 0; setOffline(false); } else if (++fails.current >= 3) setOffline(true);
+  }, []);
 
   const toast = useCallback((text: string, tone: Toast["tone"] = "info") => {
     const id = ++seq.current;
@@ -42,10 +50,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     const [d, s, st] = await Promise.allSettled([api.listDevices(), api.getSettings(), api.status()]);
+    note(d.status === "fulfilled" || st.status === "fulfilled");
+    setLoaded(true);
     if (d.status === "fulfilled") setDevices(d.value);
     if (s.status === "fulfilled") setSettings(s.value);
     if (st.status === "fulfilled") setStatus(st.value);
-  }, []);
+  }, [note]);
 
   const run = useCallback(async <T,>(p: Promise<T>, ok?: string) => {
     try {
@@ -81,7 +91,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     document.documentElement.classList.toggle("playing", playing && visible);
   }, [visible, playing]);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || document.hidden) return;
     let alive = true;
     // Only hand React a new object when something actually changed; an
     // identical reading would still re-render every page once a second.
@@ -89,19 +99,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const fast = setInterval(() => {
       api.status().then((s) => {
         const sig = JSON.stringify(s);
+        note(true);
         if (alive && sig !== last) { last = sig; setStatus(s); }
-      }).catch(() => {});
+      }).catch(() => note(false));
     }, playing ? 100 : 1000);
     const slow = setInterval(() => {
       api.listDevices().then((d) => alive && setDevices((p) => (JSON.stringify(p) === JSON.stringify(d) ? p : d))).catch(() => {});
       api.getSettings().then((s) => alive && setSettings((p) => (JSON.stringify(p) === JSON.stringify(s) ? p : s))).catch(() => {});
     }, 3000);
-    return () => { alive = false; clearInterval(fast); clearInterval(slow); };
-  }, [visible, playing]);
+    const vis = () => { if (!document.hidden) setVisible((v) => v); };
+    document.addEventListener("visibilitychange", vis);
+    return () => { alive = false; clearInterval(fast); clearInterval(slow); document.removeEventListener("visibilitychange", vis); };
+  }, [visible, playing, note]);
 
   const value = useMemo(
-    () => ({ devices, status, settings, update, setUpdate, refresh, setSettings, toast, toasts, run, visible }),
-    [devices, status, settings, update, refresh, toast, toasts, run, visible],
+    () => ({ devices, status, settings, update, setUpdate, refresh, setSettings, toast, toasts, run, visible, offline, loaded }),
+    [devices, status, settings, update, refresh, toast, toasts, run, visible, offline, loaded],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

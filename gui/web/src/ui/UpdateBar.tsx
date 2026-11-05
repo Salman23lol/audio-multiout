@@ -23,7 +23,8 @@ export function UpdateBar() {
   const p = useUpdateProgress();
   const { update, toast } = useStore();
   const [hidden, setHidden] = useState(false);
-  const show = !hidden && p && p.stage !== "error";
+  const failed = !hidden && p?.stage === "error";
+  const show = !hidden && p && (p.stage !== "error" || failed);
   const pct = p && p.total ? Math.min(100, (p.received / p.total) * 100) : 0;
   return (
     <AnimatePresence>
@@ -38,12 +39,16 @@ export function UpdateBar() {
               {p!.stage === "downloading" && <>Downloading version {p!.version} · <span className="font-mono tnum">{mb(p!.received)} / {mb(p!.total)} MB</span> — keep using the app</>}
               {p!.stage === "verifying" && <>Checking the download is genuine…</>}
               {p!.stage === "ready" && <><b className="font-medium">Version {p!.version} is ready.</b> Restart to finish — it takes a few seconds and your audio comes right back.</>}
+              {p!.stage === "error" && <><b className="font-medium">The update didn't finish.</b> {p!.error ?? "Something went wrong."}</>}
               {p!.stage === "installing" && <>Installing version {p!.version}… Audio Chill will reopen by itself.</>}
             </div>
             {p!.stage === "ready" && (
               <Button size="sm" tone="primary" onClick={() => api.applyUpdate().catch((e) => toast(errText(e), "bad"))}>Restart now</Button>
             )}
-            {p!.stage === "ready" && (
+            {p!.stage === "error" && (
+              <Button size="sm" tone="primary" onClick={() => api.installUpdate().catch((e) => toast(errText(e), "bad"))}>Retry</Button>
+            )}
+            {(p!.stage === "ready" || p!.stage === "error") && (
               <button aria-label="Later" title="Later — it installs next time you quit" onClick={() => setHidden(true)} className="relative size-8 grid place-items-center rounded-pill hover:bg-card text-ink-3"><X className="size-4" /></button>
             )}
           </div>
