@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+﻿import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { Check, Copy, FolderOpen, RefreshCw, Headphones, Play, Radio, Users } from "lucide-react";
 import { call, toast } from "./bridge";
 import { mount } from "./shell";
+import { Onboarding } from "./Onboarding";
 import { Button, Card, Empty, PageHead, Pill, Select } from "../ui/kit";
 
 type State = {
@@ -40,6 +41,7 @@ function Rooms() {
   if (!s) return null;
   return (
     <div>
+      <Onboarding id="rooms" title="Rooms" bullets={["A room shares what this PC is playing, live, with other PCs on your network.","Host a room and give friends its key, or join one with a key you were given.","Everyone needs to be on the same network; allow Windows Firewall if it asks."]} />
       <PageHead title="Network Rooms" sub="Share what this PC is playing with other PCs on your network, or listen to theirs." />
       {!s.hosting && !s.joined && <Card className="p-5 mb-5 text-sm text-ink-2"><b className="text-ink">What is a room?</b> A room streams this PC's sound live to other PCs on the same network. Host one and share its key, or join a nearby room with its key. The first time you host, Windows Firewall may ask for permission - allow it on private networks, or other PCs will not see or reach the room.</Card>}
       <div className="grid gap-5 lg:grid-cols-2 items-start">
@@ -50,7 +52,7 @@ function Rooms() {
             <>
               <div className="font-display text-2xl">{s.hosting.room}</div>
               <div className="text-sm text-ink-3 mt-1 flex items-center gap-1.5"><Users className="size-4" />{s.hosting.listeners.length ? s.hosting.listeners.join(", ") : "Nobody listening yet"}</div>
-              <div className="mt-4 text-sm text-ink-2">Room key — share it with whoever should join</div>
+              <div className="mt-4 text-sm text-ink-2">Room key â€” share it with whoever should join</div>
               <div className="mt-1 flex items-center gap-2">
                 <code className="flex-1 min-w-0 truncate rounded-pill bg-paper-2 px-4 h-10 grid items-center font-mono text-xs">{s.hosting.key}</code>
                 <Button size="sm" icon={copied ? <Check className="size-4" /> : <Copy className="size-4" />} aria-label="Copy room key" onClick={() => copyKey(s.hosting!.key)}>{copied ? "Copied" : "Copy"}</Button>
