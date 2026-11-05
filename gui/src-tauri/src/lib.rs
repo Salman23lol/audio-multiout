@@ -1201,6 +1201,7 @@ pub fn run() {
             addons::addons_list,
             addons::addons_refresh,
             addons::addons_install,
+            addons::addons_cancel,
             addons::addons_remove,
             addons::addons_set_enabled,
             addons::addons_auto_update,

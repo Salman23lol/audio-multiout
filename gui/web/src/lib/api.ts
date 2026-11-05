@@ -1,4 +1,4 @@
-﻿import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /* Shapes returned by the Rust commands (gui/src-tauri/src). */
@@ -125,6 +125,7 @@ export const api = {
   addonsList: () => call<AddonView[]>("addons_list"),
   addonsRefresh: () => call<AddonView[]>("addons_refresh"),
   addonsInstall: (id: string) => call<AddonView[]>("addons_install", { id }),
+  addonsCancel: (id: string) => call<void>("addons_cancel", { id }),
   addonsRemove: (id: string) => call<AddonView[]>("addons_remove", { id }),
   addonsAutoUpdate: (on?: boolean) => call<boolean>("addons_auto_update", { on: on ?? null }),
   addonsSetEnabled: (id: string, on: boolean) => call<AddonView[]>("addons_set_enabled", { id, on }),

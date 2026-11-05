@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::Manager;
 
-use crate::update::{USER_AGENT, encode_segment, fetch_to, is_sha256, sha256_of};
+use crate::update::{CREATE_NO_WINDOW, USER_AGENT, encode_segment, is_sha256, sha256_of, sha_header};
 
 /// Prod Cloud feed for one publisher. Add-on ids map to app ids under it.
 const FEED: &str = "https://prod-cloud.vercel.app/api/apps/get/salman";
@@ -416,19 +416,115 @@ fn latest(app_id: &str) -> Result<Option<Release>, String> {
     })
 }
 
+/// Per-add-on cancel requests. Pure bookkeeping, so it is unit-testable.
+#[derive(Default)]
+pub struct CancelFlags(Mutex<std::collections::BTreeSet<String>>);
+
+impl CancelFlags {
+    pub const fn new() -> Self {
+        Self(Mutex::new(std::collections::BTreeSet::new()))
+    }
+    pub fn request(&self, id: &str) {
+        self.0.lock().unwrap().insert(id.to_string());
+    }
+    pub fn clear(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+    pub fn is_set(&self, id: &str) -> bool {
+        self.0.lock().unwrap().contains(id)
+    }
+}
+
+static CANCELS: CancelFlags = CancelFlags::new();
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn flags_are_per_id_and_clearable() {
+        let f = CancelFlags::new();
+        assert!(!f.is_set("a"));
+        f.request("a");
+        assert!(f.is_set("a"));
+        assert!(!f.is_set("b"));
+        f.clear("a");
+        assert!(!f.is_set("a"));
+    }
+
+    #[test]
+    fn cancelled_error_is_stable() {
+        assert_eq!(CANCELLED, "cancelled");
+    }
+}
+
+/// The error text for a cancelled install; the page matches on it.
+pub const CANCELLED: &str = "cancelled";
+
+/// Like `update::fetch_to`, but polls `cancelled` while curl runs; on cancel
+/// it stops curl, removes the partial file and returns `CANCELLED`.
+fn fetch_cancellable(url: &str, to: &Path, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+    let headers = to.with_extension("headers");
+    let mut cmd = Command::new("curl");
+    cmd.args(["-L", "--fail", "--silent", "--show-error", "--ssl-revoke-best-effort", "--max-time", "600", "-A", USER_AGENT, "-D"])
+        .arg(&headers)
+        .arg("-o")
+        .arg(to)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("running curl: {e}"))?;
+    let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(to);
+            let _ = std::fs::remove_file(&headers);
+            return Err(CANCELLED.into());
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("running curl: {e}")),
+        }
+    };
+    let mut err = String::new();
+    if let Some(mut s) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut s, &mut err);
+    }
+    let sent = std::fs::read_to_string(&headers).unwrap_or_default();
+    let _ = std::fs::remove_file(&headers);
+    if status.success() {
+        return Ok(sha_header(&sent));
+    }
+    let _ = std::fs::remove_file(to);
+    let err = err.trim();
+    Err(if err.is_empty() { "the download failed".into() } else { format!("the download failed: {err}") })
+}
+
+/// Ask a running install of `id` to stop. Harmless when none is running.
+#[tauri::command]
+pub fn addons_cancel(id: String) {
+    CANCELS.request(&id);
+}
 /// Download one published file and prove it is the published bytes.
-fn download(app_id: &str, file: &FeedFile, to: &Path) -> Result<(), String> {
+fn download(app_id: &str, file: &FeedFile, to: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     if !is_sha256(&file.sha256.to_ascii_lowercase()) {
         return Err("the store stated no checksum for that download".into());
     }
     let url = format!("{FEED}/{app_id}/download/{}", encode_segment(&file.name));
     // The store occasionally answers 502 while its storage wakes up.
-    let mut header = fetch_to(&url, to);
+    let mut header = fetch_cancellable(&url, to, cancelled);
     for _ in 0..3 {
         match &header {
             Err(e) if e.contains("502") || e.contains("503") => {
                 std::thread::sleep(Duration::from_secs(2));
-                header = fetch_to(&url, to);
+                header = fetch_cancellable(&url, to, cancelled);
             }
             _ => break,
         }
@@ -458,7 +554,7 @@ fn fetch_catalog(dir: &Path) -> Result<Catalog, String> {
     let file = rel.files.iter().find(|f| f.name == "catalog.json").ok_or("the store has no catalog")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let to = dir.join("catalog.json");
-    download(CATALOG_APP, file, &to)?;
+    download(CATALOG_APP, file, &to, &|| false)?;
     let text = std::fs::read_to_string(&to).map_err(|e| e.to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("the catalog is unreadable: {e}"))
 }
@@ -626,6 +722,7 @@ pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, Strin
         }
         busy.push(id.to_string());
     }
+    CANCELS.clear(id);
     progress(app, id, "downloading", 0, 0);
     let result = (|| {
         let rel = latest(&app_id(id))?.ok_or_else(|| format!("{id} is not in the store"))?;
@@ -645,7 +742,7 @@ pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, Strin
                 }
             });
         }
-        let got = download(&app_id(id), zip, &file);
+        let got = download(&app_id(id), zip, &file, &|| CANCELS.is_set(id));
         done.store(true, Ordering::Relaxed);
         got?;
         progress(app, id, "installing", zip.size, zip.size);
@@ -661,7 +758,9 @@ pub fn install(app: &tauri::AppHandle, id: &str) -> Result<Vec<AddonView>, Strin
         Ok(view(app, &state))
     })();
     state.busy.lock().unwrap().retain(|b| b != id);
-    progress(app, id, if result.is_ok() { "done" } else { "error" }, 0, 0);
+    let stage = match &result { Ok(_) => "done", Err(e) if e == CANCELLED => "cancelled", Err(_) => "error" };
+    CANCELS.clear(id);
+    progress(app, id, stage, 0, 0);
     result
 }
 

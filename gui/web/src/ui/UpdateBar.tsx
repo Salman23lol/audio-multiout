@@ -3,6 +3,7 @@ import { Download, Loader2, RotateCw, ShieldCheck, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errText, on, type UpdateProgress } from "../lib/api";
 import { useStore } from "../lib/store";
+import { useAddons } from "../lib/addons";
 import { Button } from "./kit";
 
 /** Live update state, shared by the bar and the About page. */
@@ -22,10 +23,24 @@ const mb = (b: number) => (b / 1048576).toFixed(1);
 export function UpdateBar() {
   const p = useUpdateProgress();
   const { update, toast } = useStore();
+  const { updateRun, progress } = useAddons();
   const [hidden, setHidden] = useState(false);
   const failed = !hidden && p?.stage === "error";
   const show = !hidden && p && (p.stage !== "error" || failed);
   const pct = p && p.total ? Math.min(100, (p.received / p.total) * 100) : 0;
+  if (updateRun) {
+    const cur = Object.values(progress).find((x) => x.stage === "downloading" && x.total);
+    const pc = cur ? Math.min(100, (cur.received / cur.total) * 100) : 0;
+    return (
+      <div className="px-3">
+        <div className="relative overflow-hidden rounded-[18px] bg-accent-soft flex items-center gap-3 px-4 py-2.5 mb-2">
+          <motion.div className="absolute inset-y-0 left-0 bg-accent/15" animate={{ width: `${pc}%` }} transition={{ duration: 0.25 }} />
+          <span className="relative grid place-items-center size-8 rounded-pill bg-accent text-accent-ink"><Loader2 className="size-4 animate-spin" /></span>
+          <div className="relative flex-1 min-w-0 text-sm" role="status" aria-live="polite">Updating {updateRun.name} {updateRun.index}/{updateRun.total}</div>
+        </div>
+      </div>
+    );
+  }
   return (
     <AnimatePresence>
       {show && (

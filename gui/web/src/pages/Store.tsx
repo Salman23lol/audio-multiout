@@ -70,14 +70,16 @@ export function Store({ open }: { open: (id: string) => void }) {
 }
 
 function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () => void; details: () => void }) {
-  const { busy, progress, install, setEnabled } = useAddons();
+  const { busy, progress, install, cancel, setEnabled } = useAddons();
   const Icon = iconFor(a);
   const working = busy.includes(a.id);
   const p = progress[a.id];
   const [err, setErr] = useState<string | null>(null);
   const doInstall = async () => {
     setErr(null);
-    await install(a.id);
+    const r = await install(a.id);
+    if (r === "cancelled") return;
+    if (r) { setErr(`That didn't finish: ${r}`); return; }
     try {
       const now = (await api.addonsList()).find((x) => x.id === a.id);
       if (!now?.installed || now.update) setErr("That didn't finish. Check your connection and try again.");
@@ -117,6 +119,7 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
               <motion.div className="h-full bg-accent rounded-pill" animate={{ width: p.stage === "installing" ? "100%" : p.total ? `${(p.received / p.total) * 100}%` : "8%" }} />
             </div>
             <div className="text-xs text-ink-3 mt-1" aria-live="polite">{p.stage === "installing" ? "Installing…" : `Downloading… ${p.total ? Math.round((p.received / p.total) * 100) : 0}%`}</div>
+            {p.stage !== "installing" && <div className="mt-2" onClick={(e) => e.stopPropagation()}><Button size="sm" aria-label={`Cancel ${a.name}`} onClick={() => cancel(a.id)}>Cancel</Button></div>}
           </div>
         ) : (
           <div className="flex items-center gap-2 mt-4" onClick={(e) => e.stopPropagation()}>
