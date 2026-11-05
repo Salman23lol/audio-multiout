@@ -12,7 +12,7 @@ export function SyncHelper({ count }: { count: number }) {
   const [mic, setMic] = useState("");
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<{ device: string; latency_ms: number; delay_ms: number }[] | null>(null);
-  useEffect(() => { api.listMicrophones().then((m) => { setMics(m); setMic(m.find((x) => !/cable/i.test(x)) ?? m[0] ?? ""); }); }, []);
+  useEffect(() => { api.listMicrophones().then((m) => { setMics(m); setMic(m.find((x) => !/cable/i.test(x)) ?? m[0] ?? ""); }).catch((e) => toast(errText(e), "bad")); }, []);
   if (count < 2) return null;
   return (
     <Card className="p-6 mt-5">

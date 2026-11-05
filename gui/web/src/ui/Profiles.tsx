@@ -39,9 +39,10 @@ export function Profiles() {
             const on = settings.active_profile === p.name;
             return (
               <motion.div key={p.name} layout whileHover={{ y: -3 }} transition={spring}
-                className={cx("relative group rounded-[18px] p-4 border-2 cursor-pointer transition-colors", on ? "border-accent bg-accent-soft" : "border-transparent bg-paper-2 hover:border-rule")}
+                className={cx("relative group rounded-[18px] p-4 border-2 cursor-pointer transition-colors", on ? "border-accent bg-accent-soft" : "border-transparent bg-paper-2 hover:border-rule", "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus")}
                 onClick={() => !on && go(api.profileApply(p.name), `${p.name} is on`)}
-                role="button" aria-pressed={on}>
+                role="button" tabIndex={0} aria-pressed={on} aria-label={`${p.name}${on ? " (active)" : ""}`}
+                onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); if (!on) go(api.profileApply(p.name), `${p.name} is on`); } }}>
                 <div className="flex items-start gap-3">
                   <span className="text-2xl leading-none">{p.icon || "🎧"}</span>
                   <div className="min-w-0 flex-1">
@@ -50,7 +51,8 @@ export function Profiles() {
                     <div className="text-xs text-ink-3 truncate">{p.eq.enabled ? "Equaliser on" : "Equaliser off"}{p.apps.length ? ` · auto: ${p.apps.join(", ")}` : ""}</div>
                   </div>
                 </div>
-                <button className="absolute top-2 right-2 text-xs px-2 h-6 rounded-pill bg-card text-ink-3 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-ink"
+                <button className="absolute top-2 right-2 text-xs px-2 h-6 rounded-pill bg-card text-ink-3 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-ink focus-visible:ring-2 ring-focus"
+                  aria-label={`Edit profile ${p.name}`}
                   onClick={(e) => { e.stopPropagation(); setEditing(p); }}>Edit</button>
               </motion.div>
             );
@@ -79,10 +81,10 @@ function Editor({ initial, close }: { initial: AudioProfile | null; close: () =>
   return (
     <motion.div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 backdrop-blur-sm p-6" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={close}>
       <motion.div initial={{ scale: 0.94, y: 12 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.96 }} transition={spring}
-        onClick={(e) => e.stopPropagation()} className="w-full max-w-[460px] rounded-[26px] bg-card shadow-lift p-7">
+        onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={initial ? "Edit profile" : "New profile"} className="w-full max-w-[460px] rounded-[26px] bg-card shadow-lift p-7">
         <div className="flex items-center justify-between mb-5">
           <h2 className="text-2xl">{initial ? "Edit profile" : "New profile"}</h2>
-          <button onClick={close} aria-label="Close" className="size-9 rounded-pill grid place-items-center hover:bg-paper-2"><X className="size-5" /></button>
+          <button onClick={close} aria-label="Close" className="size-9 rounded-pill grid place-items-center hover:bg-paper-2 focus-visible:ring-2 ring-focus"><X className="size-5" /></button>
         </div>
         {!initial && <p className="text-sm text-ink-3 mb-4">Saves what is set right now: the source, the outputs and the equaliser.</p>}
         <label className="block text-sm text-ink-2 mb-1">Name</label>
@@ -90,7 +92,7 @@ function Editor({ initial, close }: { initial: AudioProfile | null; close: () =>
           className="h-11 w-full rounded-pill bg-paper-2 px-4 outline-none focus-visible:ring-2 ring-focus" />
         <div className="flex flex-wrap gap-2 mt-4">
           {ICONS.map((i) => (
-            <button key={i} onClick={() => setIcon(i)} className={cx("size-10 rounded-[12px] text-xl", icon === i ? "bg-accent-soft ring-2 ring-accent" : "bg-paper-2")}>{i}</button>
+            <button key={i} onClick={() => setIcon(i)} aria-label={`Icon ${i}`} aria-pressed={icon === i} className={cx("size-10 rounded-[12px] text-xl focus-visible:ring-2 ring-focus", icon === i ? "bg-accent-soft ring-2 ring-accent" : "bg-paper-2")}>{i}</button>
           ))}
         </div>
         <label className="block text-sm text-ink-2 mt-5 mb-1">Switch to it automatically when these apps are in front</label>
