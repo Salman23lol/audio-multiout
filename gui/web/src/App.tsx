@@ -1,13 +1,14 @@
-import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  AudioLines, Cog, Info, LayoutDashboard, Minus, Moon, Puzzle, Square, SlidersHorizontal, Sun, X, Monitor,
+  AudioLines, Cog, Info, LayoutDashboard, Minus, Moon, Puzzle, Square, SlidersHorizontal, Sun, X, Monitor, Search,
 } from "lucide-react";
 import { iconFor, useAddons } from "./lib/addons";
 import { api, on } from "./lib/api";
 import { setPrefs, usePrefs } from "./lib/prefs";
 import { useStore } from "./lib/store";
 import { cx, spring } from "./ui/kit";
+import { CommandPalette, type PaletteItem } from "./ui/CommandPalette";
 import { Toasts } from "./ui/Toasts";
 import { UpdateBar } from "./ui/UpdateBar";
 import { DialogHost } from "./ui/Dialog";
@@ -38,6 +39,44 @@ export function App() {
   const { settings, update, status } = useStore();
   const { addons } = useAddons();
   const mine = addons.filter((a) => a.installed && a.enabled);
+  const reduce = useReducedMotion();
+  const { run } = useStore();
+  const prefs = usePrefs();
+  const [palette, setPalette] = useState(false);
+
+  const pages = useMemo(() => [
+    ...NAV.map((n) => ({ id: n.id, label: n.label, icon: n.icon })),
+    { id: "addons" as View, label: "Add-ons", icon: Puzzle },
+    ...addons.filter((a) => a.installed && a.enabled).map((a) => ({ id: `addon:${a.id}` as View, label: a.name, icon: iconFor(a) })),
+    ...NAV_END.filter((n) => n.id !== "addons").map((n) => ({ id: n.id, label: n.label, icon: n.icon })),
+  ], [addons]);
+
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((p) => !p); return; }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key) && !palette && !(settings && !settings.onboarded)) {
+        const p = pages[Number(e.key) - 1];
+        if (p) { e.preventDefault(); setView(p.id); }
+      }
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [pages, palette, settings]);
+
+  const items: PaletteItem[] = useMemo(() => {
+    const out: PaletteItem[] = pages.map((p, i) => {
+      const Icon = p.icon;
+      return { id: `page:${p.id}`, label: p.label, group: "Pages", hint: i < 9 ? `Alt+${i + 1}` : "Page", icon: <Icon className="size-4" />, run: () => setView(p.id) };
+    });
+    if (settings) {
+      out.push({ id: "act:eq", group: "Actions", label: settings.eq.enabled ? "Turn equaliser off" : "Turn equaliser on", run: () => { run(api.setEq({ ...settings.eq, enabled: !settings.eq.enabled })); } });
+      for (const pr of settings.profiles ?? []) {
+        out.push({ id: `act:profile:${pr.name}`, group: "Actions", label: `Apply profile: ${pr.name}`, hint: pr.name === settings.active_profile ? "Active" : "Profile", run: () => { run(api.profileApply(pr.name), `Applied ${pr.name}`); } });
+      }
+    }
+    out.push({ id: "act:theme", group: "Actions", label: prefs.dark ? "Switch to light mode" : "Switch to dark mode", run: () => setPrefs({ mode: prefs.dark ? "light" : "dark" }) });
+    return out;
+  }, [pages, settings, prefs.dark, run]);
 
   useEffect(() => on<string>("show-view", (v) => {
     if (v.startsWith("addon:")) return setView(v as View);
@@ -61,7 +100,7 @@ export function App() {
 
   return (
     <div className="h-full flex flex-col bg-paper">
-      <TitleBar playing={playing} waiting={waiting} state={status?.state} />
+      <TitleBar playing={playing} waiting={waiting} state={status?.state} onPalette={() => setPalette(true)} />
       <UpdateBar />
       <div className="flex-1 min-h-0 flex">
         <nav className="w-[220px] shrink-0 flex flex-col px-3 pb-4 pt-2 gap-1" aria-label="Pages">
@@ -81,10 +120,10 @@ export function App() {
             <AnimatePresence mode="wait">
               <motion.div
                 key={view}
-                initial={{ opacity: 0, y: 14 }}
+                initial={{ opacity: 0, y: reduce ? 0 : 14 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
+                exit={{ opacity: 0, y: reduce ? 0 : -8 }}
+                transition={{ duration: reduce ? 0.01 : 0.26, ease: [0.16, 1, 0.3, 1] }}
                 className="max-w-[1180px] mx-auto"
               >
                 {page}
@@ -95,6 +134,7 @@ export function App() {
       </div>
       <Toasts />
       <DialogHost />
+      <CommandPalette open={palette} onClose={() => setPalette(false)} items={items} />
       {settings && !settings.onboarded && <Welcome go={setView} />}
     </div>
   );
@@ -108,6 +148,7 @@ const NAV_T = { duration: 0.5 };
 
 function NavItem({ item, active, onClick, badge }: { item: (typeof NAV)[number]; active: boolean; onClick: () => void; badge?: boolean }) {
   const Icon = item.icon;
+  const reduce = useReducedMotion();
   return (
     <button
       onClick={onClick}
@@ -117,8 +158,8 @@ function NavItem({ item, active, onClick, badge }: { item: (typeof NAV)[number];
         active ? "text-ink" : "text-ink-3 hover:text-ink-2",
       )}
     >
-      {active && <motion.span layoutId="nav-pill" transition={spring} className="absolute inset-0 rounded-pill bg-card shadow-card" />}
-      <motion.span className="relative" animate={active ? WIGGLE : REST} transition={NAV_T}>
+      {active && <motion.span layoutId="nav-pill" transition={reduce ? { duration: 0 } : spring} className="absolute inset-0 rounded-pill bg-card shadow-card" />}
+      <motion.span className="relative" animate={active && !reduce ? WIGGLE : REST} transition={reduce ? { duration: 0 } : NAV_T}>
         <Icon className={cx("size-[19px]", active && "text-accent")} strokeWidth={2} />
       </motion.span>
       <span className="relative">{item.label}</span>
@@ -127,7 +168,7 @@ function NavItem({ item, active, onClick, badge }: { item: (typeof NAV)[number];
   );
 }
 
-function TitleBar({ playing, waiting, state }: { playing: boolean; waiting: boolean; state?: string }) {
+function TitleBar({ playing, waiting, state, onPalette }: { playing: boolean; waiting: boolean; state?: string; onPalette: () => void }) {
   const { mode, dark } = usePrefs();
   const next = mode === "system" ? (dark ? "light" : "dark") : mode === "dark" ? "light" : "dark";
   return (
@@ -148,6 +189,9 @@ function TitleBar({ playing, waiting, state }: { playing: boolean; waiting: bool
           <span className={cx("relative size-2 shrink-0 rounded-pill bg-current", (playing || waiting) && "ping")} />
           <span className="truncate">{playing ? "Playing" : waiting ? state || "Waiting for devices" : "Audio off"}</span>
         </span>
+        <button onClick={onPalette} aria-label="Open command palette (Ctrl+K)" title="Command palette (Ctrl+K)" className="hidden sm:inline-flex items-center gap-2 h-8 px-3 mr-1 rounded-pill bg-paper-2 text-ink-3 text-[13px] hover:text-ink transition-colors">
+          <Search className="size-3.5" />Search<kbd className="text-[11px]">Ctrl K</kbd>
+        </button>
         <IconBtn label={dark ? "Switch to light mode" : "Switch to dark mode"} onClick={() => setPrefs({ mode: next })}>
           <AnimatePresence mode="wait" initial={false}>
             <motion.span key={dark ? "m" : "s"} initial={{ rotate: -90, opacity: 0 }} animate={{ rotate: 0, opacity: 1 }} exit={{ rotate: 90, opacity: 0 }} transition={{ duration: 0.2 }}>
@@ -180,7 +224,8 @@ function IconBtn({ children, label, onClick, danger }: { children: React.ReactNo
 export function Logo({ playing: wantPlaying, size = 30 }: { playing: boolean; size?: number }) {
   // Nothing animates in a hidden window (see store: polling stops there).
   const { visible } = useStore();
-  const playing = wantPlaying && visible;
+  const reduce = useReducedMotion();
+  const playing = wantPlaying && visible && !reduce;
   return (
     <motion.img
       src="/chill-logo.png"

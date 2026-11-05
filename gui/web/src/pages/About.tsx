@@ -22,6 +22,8 @@ export function About() {
     return () => clearInterval(i);
   }, []);
 
+  const open = (what: string) => { Promise.resolve().then(() => api.openLink(what)).catch((e) => toast(errText(e), "bad")); };
+
   const check = async () => {
     setChecking(true);
     try {
@@ -50,8 +52,8 @@ export function About() {
             Made by Golden Salman at GS Minds.
           </p>
           <div className="relative flex flex-wrap gap-2 mt-6">
-            <Button tone="ghost" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => api.openLink("releases")}>Release notes</Button>
-            <Button tone="ghost" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => api.openLink("report")}>Report a problem</Button>
+            <Button tone="ghost" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => open("releases")}>Release notes</Button>
+            <Button tone="ghost" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => open("report")}>Report a problem</Button>
           </div>
         </Card>
 
@@ -82,6 +84,12 @@ export function About() {
         </Card>
 
         <Card className="p-6 lg:col-span-2">
+          <h2 className="text-xl mb-3">Keyboard shortcuts</h2>
+          <ul className="grid sm:grid-cols-2 gap-x-8 gap-y-2 text-sm text-ink-2 mb-6">
+            {[["Ctrl+K", "Open the command palette"], ["Alt+1 to Alt+9", "Jump to a page (sidebar order)"], ["Up / Down, Enter", "Move and choose in the palette"], ["Esc", "Close the palette or welcome"]].map(([k, d]) => (
+              <li key={k} className="flex items-center justify-between gap-4"><span>{d}</span><kbd className="font-mono text-xs bg-paper-2 rounded px-2 py-1">{k}</kbd></li>
+            ))}
+          </ul>
           <div className="grid grid-cols-3 gap-4 text-center">
             <Stat label="Running for" value={stats?.uptime ?? "—"} />
             <Stat label="Memory" value={stats ? `${stats.memory_mb.toFixed(0)} MB` : "—"} />
