@@ -75,7 +75,7 @@ export function Slider({
   value: number; min: number; max: number; step?: number; onChange: (v: number) => void; label: string;
   format?: (v: number) => string; accent?: "accent" | "accent-2"; vertical?: boolean; className?: string;
 }) {
-  const pct = ((value - min) / (max - min)) * 100;
+  const pct = Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100));
   const zero = min < 0 ? ((0 - min) / (max - min)) * 100 : 0;
   const lo = Math.min(pct, zero), hi = Math.max(pct, zero);
   const fill = accent === "accent" ? "var(--accent)" : "var(--accent-2)";
