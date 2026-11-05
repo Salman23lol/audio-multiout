@@ -625,4 +625,54 @@ work = "working.ani"
         assert!(release_zip("../etc").is_err());
         assert!(release_zip("a b/c").is_err());
     }
+
+    #[test]
+    fn safe_name_sanitises_and_limits() {
+        assert_eq!(safe_name("My Pack (v2)"), "My Pack (v2)");
+        assert_eq!(safe_name("..\\..\\evil"), "_.._evil");
+        assert_eq!(safe_name("  ..hidden.. "), "hidden");
+        assert_eq!(safe_name("a:b*c?"), "a_b_c_");
+        assert_eq!(safe_name(&"x".repeat(100)).len(), 60);
+        assert_eq!(safe_name("..."), "");
+    }
+
+    #[test]
+    fn split_csv_respects_quotes() {
+        assert_eq!(split_csv(r#"a,"b,c",d"#), ["a", r#""b,c""#, "d"]);
+        assert_eq!(split_csv(""), [""]);
+        assert_eq!(split_csv("a,,b"), ["a", "", "b"]);
+    }
+
+    #[test]
+    fn resolve_expands_percent_vars() {
+        let inf = parse_inf("[Strings]\nA = \"x.cur\"\nB=\"%A%\"\n");
+        assert_eq!(inf.resolve(r#""%10%\Cursors\%A%""#), "x.cur");
+        assert_eq!(inf.resolve("%B%"), "x.cur");
+        assert_eq!(inf.resolve("%missing%"), "");
+        assert_eq!(inf.resolve("plain.cur"), "plain.cur");
+    }
+
+    #[test]
+    fn parse_inf_ignores_comments_and_short_lines() {
+        let inf = parse_inf("[Strings]\n; c = \"no\"\nK=\"v\"\n[Reg]\n; HKCU,\"Control Panel\\Cursors\",Arrow,0,\"a.cur\"\nHKCU,x\n");
+        assert!(!inf.strings.contains_key("; c".trim()));
+        assert!(inf.roles.is_empty() && inf.scheme.is_empty());
+        assert!(inf.slots().is_none());
+        assert!(inf.name.is_none());
+    }
+
+    #[test]
+    fn to_found_filters_and_maps() {
+        let items = vec![
+            json!({"full_name":"a/b","name":"b","description":"d","stargazers_count":5,"html_url":"u","pushed_at":"2024-01-02T03:04:05Z"}),
+            json!({"full_name":"a/old","archived":true}),
+            json!({"full_name":"a/fork","fork":true}),
+            json!({"name":"noname"}),
+        ];
+        let f = to_found(&items);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].repo, "a/b");
+        assert_eq!(f[0].stars, 5);
+        assert_eq!(f[0].updated, "2024-01-02");
+    }
 }
