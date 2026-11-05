@@ -1,4 +1,4 @@
-import { motion } from "motion/react";
+﻿import { motion } from "motion/react";
 import { ArrowRight, AudioLines, Play, Power, Puzzle, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { View } from "../App";
@@ -7,6 +7,7 @@ import { useAddons } from "../lib/addons";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
 import { DeviceIcon } from "../ui/DeviceIcon";
+import { HomeHealth } from "../ui/HomeHealth";
 import { Profiles } from "../ui/Profiles";
 import { Button, Card, Meter, Pill, cx } from "../ui/kit";
 
@@ -55,6 +56,8 @@ export function Home({ go }: { go: (v: View) => void }) {
             {playing ? "Playing now" : waiting ? "Waiting for devices" : "Audio off"}
           </Pill>
           {eqOn && <Pill tone="accent">Equaliser on</Pill>}
+          <Pill tone="neutral">{targets.length} output{targets.length === 1 ? "" : "s"}</Pill>
+          {playing && <Pill tone={status!.fault || status!.gaps > 0 || status!.dropped > 0 ? "warn" : "good"}>{status!.fault || status!.gaps > 0 || status!.dropped > 0 ? "Sync drifting" : "In sync"}</Pill>}
         </div>
         <h1 className="relative mt-6 text-[clamp(34px,4.4vw,54px)] leading-[1.02] max-w-[14ch] [overflow-wrap:anywhere]">
           {playing ? <>Your sound is going everywhere.</> : waiting ? <>Ready the moment your devices are.</> : <>One sound, every speaker.</>}
@@ -105,6 +108,8 @@ export function Home({ go }: { go: (v: View) => void }) {
         value={mine.length ? `${mine.length} installed` : "None yet"}
         sub={mine.length ? mine.map((a) => a.name).join(" · ") : "Keyboard Mapper, Cursor Manager and more"}
       />
+
+      <HomeHealth go={go} source={source} targets={targets} />
 
       <Profiles />
 
@@ -184,3 +189,4 @@ function Tile({ icon, title, value, sub, tint, onClick }: {
     </motion.button>
   );
 }
+
