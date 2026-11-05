@@ -6,7 +6,7 @@ import { cx } from "./kit";
 export function Toasts() {
   const { toasts } = useStore();
   return (
-    <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-2 pointer-events-none" aria-live="polite">
+    <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-2 pointer-events-none" role="status" aria-live="polite" aria-atomic="false">
       <AnimatePresence initial={false}>
         {toasts.map((t) => {
           const Icon = t.tone === "good" ? CheckCircle2 : t.tone === "bad" ? AlertCircle : Info;
