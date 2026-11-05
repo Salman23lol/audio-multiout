@@ -1,0 +1,9 @@
+{
+  "id": "mictools",
+  "name": "Mic Tools",
+  "version": "1.2.0",
+  "exe": "mictools.exe",
+  "ui": "ui/index.html",
+  "icon": "mictools",
+  "description": "Clean up your microphone, and find and fix every hidden mute in Windows: privacy, the Sound panel, and driver-level mutes the Sound panel never shows."
+}

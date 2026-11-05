@@ -508,6 +508,7 @@ fn build_capture(
             device.build_input_stream::<$t, _, _>(
                 config,
                 move |data: &[$t], _| {
+                    crate::realtime::pro_audio();
                     for block in data.chunks(convert.len()) {
                         let n = block.len();
                         for (d, s) in convert[..n].iter_mut().zip(block) {
@@ -526,7 +527,10 @@ fn build_capture(
         // Already f32: hand the samples straight on without copying them.
         SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
             config,
-            move |data: &[f32], _| capture.feed(data),
+            move |data: &[f32], _| {
+                crate::realtime::pro_audio();
+                capture.feed(data)
+            },
             err,
             None,
         )?,

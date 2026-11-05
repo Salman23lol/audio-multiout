@@ -61,22 +61,32 @@ pub struct Settings {
     /// nothing here ever touches the network unless a button was pressed.
     #[serde(default = "yes")]
     pub check_updates: bool,
-    /// The room this machine hosts: its name, and the key that opens it.
-    ///
-    /// Kept between runs because an invite is something you give people, and a
-    /// key that changed every time the room was reopened would make every
-    /// invite ever sent stop working — including on an ordinary restart. The
-    /// room being closed is not the room being different.
-    ///
-    /// It is a secret, and it is on disk in the clear. That is a deliberate
-    /// trade: anybody who can read this file can already read the settings of
-    /// an app running as you, and the alternative is an invite that expires
-    /// every time the app does. **New key** on the rooms page replaces it,
-    /// which is the answer if one gets out.
+    /// The version that wrote this file last, so the first launch after an
+    /// update can say what changed. Empty in a file from before the field
+    /// existed — indistinguishable from a fresh install, which errs the right
+    /// way: no banner rather than a wrong one.
     #[serde(default)]
-    pub room_name: String,
+    pub last_run_version: String,
+    /// Add a device to the running outputs the moment Windows publishes it.
+    ///
+    /// Off unless asked for: a headset plugged in to take a call should not
+    /// find itself playing the room's music because it arrived. When it is
+    /// on, the device also lands in the remembered targets, so the next
+    /// manual start includes it — attached is attached.
     #[serde(default)]
-    pub room_key: String,
+    pub auto_attach: bool,
+    /// Global shortcut that shows or hides the window, e.g. "Ctrl+Alt+M".
+    /// Empty means none. Absent from an older settings file, the default
+    /// applies -- the shortcut is how a tray-hidden app is reached, so having
+    /// one out of the box is the point of it.
+    #[serde(default = "default_toggle_hotkey")]
+    pub toggle_hotkey: String,
+    /// Global shortcuts that open one page each, keyed by the page id the
+    /// interface routes on ("equalizer", "keyboard", ...). Only ids the build
+    /// knows are acted on, so a file from another version cannot conjure a
+    /// page.
+    #[serde(default)]
+    pub page_hotkeys: BTreeMap<String, String>,
     /// Where the floating room panel was last left, in logical pixels. Absent
     /// until somebody moves it, which is what leaves "the corner" as the
     /// answer for everybody who never does.
@@ -84,6 +94,38 @@ pub struct Settings {
     pub mini_x: Option<f64>,
     #[serde(default)]
     pub mini_y: Option<f64>,
+    /// Windows endpoint ID for each remembered device name. Names change when
+    /// a USB device moves port; IDs do not. Absent from older files, in which
+    /// case devices are found by name until they are next started.
+    #[serde(default)]
+    pub device_ids: BTreeMap<String, String>,
+    /// Saved setups: where sound comes from, where it goes, and how it is
+    /// shaped. Applied with one click, or automatically when one of its apps
+    /// is in front.
+    #[serde(default)]
+    pub profiles: Vec<AudioProfile>,
+    /// The profile last applied, if any.
+    #[serde(default)]
+    pub active_profile: Option<String>,
+    /// Switch profiles by the app in front.
+    #[serde(default)]
+    pub auto_profiles: bool,
+}
+
+/// One saved setup.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioProfile {
+    pub name: String,
+    /// One emoji or short glyph, for the card and the tray.
+    #[serde(default)]
+    pub icon: String,
+    pub source: Option<String>,
+    pub targets: Vec<String>,
+    pub eq: multiout_engine::EqSettings,
+    /// Executables that switch to this profile when they are in front,
+    /// e.g. `valorant.exe`. Empty means manual only.
+    #[serde(default)]
+    pub apps: Vec<String>,
 }
 
 /// What one output remembers between runs.
@@ -94,6 +136,11 @@ pub struct TargetSetting {
     pub muted: bool,
     /// Extra delay, for lining a device up against a slower one.
     pub delay_ms: u32,
+    /// This device's own voicing, on top of the chain every output shares.
+    /// `None` is the common case — the device hears the master chain alone —
+    /// and costs nothing in the file or the callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq: Option<multiout_engine::EqSettings>,
 }
 
 impl Default for TargetSetting {
@@ -102,6 +149,7 @@ impl Default for TargetSetting {
             gain: 1.0,
             muted: false,
             delay_ms: 0,
+            eq: None,
         }
     }
 }
@@ -122,12 +170,22 @@ impl Default for Settings {
             target_settings: BTreeMap::new(),
             rendezvous_server: String::new(),
             check_updates: yes(),
-            room_name: String::new(),
-            room_key: String::new(),
+            auto_attach: false,
+            last_run_version: String::new(),
+            toggle_hotkey: default_toggle_hotkey(),
+            page_hotkeys: BTreeMap::new(),
             mini_x: None,
             mini_y: None,
+            device_ids: BTreeMap::new(),
+            profiles: Vec::new(),
+            active_profile: None,
+            auto_profiles: false,
         }
     }
+}
+
+fn default_toggle_hotkey() -> String {
+    crate::hotkey::DEFAULT_COMBO.to_string()
 }
 
 fn default_theme() -> String {
@@ -179,7 +237,12 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
     let Ok(text) = std::fs::read_to_string(&p) else {
         return Settings::default();
     };
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
+    let mut s: Settings =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    if s.toggle_hotkey == crate::hotkey::OLD_DEFAULT_COMBO {
+        s.toggle_hotkey = crate::hotkey::DEFAULT_COMBO.to_string();
+    }
+    s
 }
 
 pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {
@@ -254,64 +317,5 @@ mod tests {
         // Nothing is left beside it for the next save to trip over.
         assert!(!file.with_extension("json.new").exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A settings file written before rooms remembered anything must still
-    /// load. Every field here is `#[serde(default)]` for exactly this reason,
-    /// and the cost of getting it wrong is somebody's whole configuration
-    /// silently reverting to defaults after an update.
-    #[test]
-    fn an_older_settings_file_still_loads() {
-        let older = r#"{
-            "source": "Speakers",
-            "targets": ["Headphones"],
-            "latency_ms": 80,
-            "theme": "midnight"
-        }"#;
-        let read: Settings = serde_json::from_str(older).expect("it should load");
-        assert_eq!(read.source.as_deref(), Some("Speakers"));
-        assert_eq!(read.latency_ms, 80);
-        // Nothing was remembered, which is how the first room gets a new key.
-        assert!(read.room_key.is_empty());
-        assert!(read.room_name.is_empty());
-    }
-
-    /// The whole point of keeping the key: an invite is something you gave
-    /// somebody, and it has to still work tomorrow.
-    #[test]
-    fn a_rooms_key_survives_being_written_down() {
-        let settings = Settings {
-            room_name: "Living room".into(),
-            room_key: multiout_net::crypto::RoomKey::generate()
-                .expect("randomness")
-                .to_text(),
-            ..Settings::default()
-        };
-
-        let text = serde_json::to_string(&settings).expect("it should write");
-        let read: Settings = serde_json::from_str(&text).expect("it should load");
-
-        assert_eq!(read.room_name, "Living room");
-        assert_eq!(read.room_key, settings.room_key);
-        // And it is still a key, not merely a string that came back.
-        multiout_net::crypto::RoomKey::parse(&read.room_key).expect("it should still parse");
-    }
-
-    /// A key nobody chose is a key nobody can guess, and two machines must
-    /// never mint the same one.
-    #[test]
-    fn a_minted_key_is_not_a_guessable_one() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..50 {
-            let key = multiout_net::crypto::RoomKey::generate()
-                .expect("randomness")
-                .to_text();
-            assert!(seen.insert(key), "two rooms minted the same key");
-        }
     }
 }

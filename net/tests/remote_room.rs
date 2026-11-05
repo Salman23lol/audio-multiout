@@ -114,6 +114,7 @@ impl Server {
             role: rendezvous::Role::Host,
             peer: PeerId::HOST,
             private: Vec::new(),
+            pairing: false,
         })
         .expect("a hello encodes");
 
@@ -323,4 +324,57 @@ fn closing_internet_access_drops_the_remote_receiver() {
 
 fn a_key() -> RoomKey {
     RoomKey::generate().expect("the machine should have randomness")
+}
+
+#[test]
+fn two_receivers_from_outside_hear_the_room_at_once() {
+    // The reason pair rooms exist. The first guest is sent off to a room of
+    // its own, which frees the lobby, and the second is met exactly as the
+    // first was — by a host that is already busy serving somebody else.
+    let server = Server::start();
+    let key = a_key();
+    let (room, _src) = open_room(&key);
+    room.open_remote(server.address).expect("registered");
+
+    let (prod_a, cons_a) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let (listener_a, _) = receiver::join_remote(server.address, &key, "First", prod_a, PATIENCE)
+        .expect("the first guest should be admitted");
+
+    let (prod_b, cons_b) = HeapRb::<f32>::new(RATE as usize * 2).split();
+    let (listener_b, _) = receiver::join_remote(server.address, &key, "Second", prod_b, PATIENCE)
+        .expect("the second guest should be admitted while the first is playing");
+
+    // Both at once, not in turns: each must keep receiving after the other
+    // arrived, or "two receivers" is really one receiver twice.
+    wait_for("audio to reach the first guest", PATIENCE, || {
+        cons_a.occupied_len() > FRAMES * CH as usize * 4
+    });
+    wait_for("audio to reach the second guest", PATIENCE, || {
+        cons_b.occupied_len() > FRAMES * CH as usize * 4
+    });
+
+    wait_for("the host to list both remote receivers", PATIENCE, || {
+        let names: Vec<String> = room
+            .status()
+            .receivers
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        names.contains(&"First".to_string()) && names.contains(&"Second".to_string())
+    });
+
+    // One leaving must not take the other's audio with it.
+    listener_a.leave();
+    wait_for("the host to notice the first guest leaving", PATIENCE, || {
+        room.status().receivers.len() == 1
+    });
+    let before = cons_b.occupied_len();
+    wait_for("the second guest to keep receiving", PATIENCE, || {
+        cons_b.occupied_len() != before
+    });
+
+    listener_b.leave();
+    wait_for("the room to empty", PATIENCE, || {
+        room.status().receivers.is_empty()
+    });
 }

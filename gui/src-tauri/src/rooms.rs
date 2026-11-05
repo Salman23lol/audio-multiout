@@ -778,7 +778,7 @@ fn receiver_view(r: &multiout_net::host::ReceiverStatus) -> ReceiverView {
 fn display_name(room: &str) -> String {
     let trimmed = room.trim();
     if trimmed.is_empty() {
-        "Audio MultiOut".to_string()
+        "Audio Chill".to_string()
     } else {
         trimmed.chars().take(48).collect()
     }

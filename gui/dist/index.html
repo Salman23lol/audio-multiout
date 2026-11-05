@@ -3,108 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>audio-multiout</title>
-    <link rel="stylesheet" href="styles.css" />
-    <link rel="stylesheet" href="themes.css" />
+    <title>Audio Chill</title>
+    <link rel="icon" href="/chill-logo.png" />
+    <script type="module" crossorigin src="/assets/main-CQYb43tJ.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/kit-Df7zrW3A.js">
+    <link rel="stylesheet" crossorigin href="/assets/kit-BNtBLUdu.css">
   </head>
   <body>
-    <!-- The window is frameless, so the title bar is ours to draw. -->
-    <div class="titlebar">
-      <div class="brand">
-        <span class="logo-mark">
-          <img class="logo" src="assets/multiout-mark.svg" alt="" />
-        </span>
-        <span class="brand-copy">
-          <div class="name">Audio <strong>MultiOut</strong></div>
-          <div class="tag">Audio &amp; input control</div>
-        </span>
-      </div>
-      <div class="spacer"></div>
-      <div class="health">
-        <span class="dot green" id="health-dot"></span>
-        <span>
-          <div class="label" id="health-label">Running</div>
-          <div class="sub" id="health-sub">All systems operational</div>
-        </span>
-      </div>
-      <div class="win-buttons">
-        <button class="theme" id="btn-theme" title="Theme" data-icon="sun"></button>
-        <button id="btn-min" title="Minimize" data-icon="minimize"></button>
-        <button id="btn-max" title="Maximize" data-icon="maximize"></button>
-        <button class="close" id="btn-close" title="Close to tray" data-icon="close"></button>
-      </div>
-    </div>
-
-    <div class="shell">
-      <aside class="sidebar">
-        <nav class="nav" id="nav"></nav>
-
-        <div class="mode-card">
-          <div class="mode-head">
-            <span class="mode-ico" data-icon="power" data-size="12"></span>
-            <span class="mode-title">App Mode</span>
-            <span class="mode-live">
-              <span class="dot green" id="mode-dot"></span>
-              <span id="mode-label">Live</span>
-            </span>
-          </div>
-
-          <!-- Reads as "you are here, click the other one to switch", which
-               makes hiding to the tray discoverable instead of hidden behind
-               the window close button. -->
-          <div class="segmented" role="group" aria-label="App mode">
-            <span class="seg active" id="seg-window">
-              <span data-icon="monitor" data-size="13"></span>Window
-            </span>
-            <button class="seg" id="seg-tray" title="Hide the window; everything keeps running">
-              <span data-icon="tray" data-size="13"></span>Tray
-            </button>
-          </div>
-
-          <div class="mode-note" id="mode-note">Closing the window keeps it running.</div>
-        </div>
-
-        <div class="side-foot">
-          <button data-link="discord">
-            <span data-icon="discord" data-size="16"></span><span>Discord</span>
-          </button>
-          <button data-link="github">
-            <span data-icon="github" data-size="16"></span><span>GitHub</span>
-          </button>
-          <button data-link="updates">
-            <span data-icon="refresh" data-size="16"></span><span>Updates</span>
-          </button>
-        </div>
-      </aside>
-
-      <main class="main" id="view"></main>
-    </div>
-
-    <div class="statusbar">
-      <span class="item">
-        <span data-icon="wave" data-size="15"></span>
-        <span id="sb-version">Audio MultiOut</span>
-      </span>
-      <span class="grow"></span>
-      <button class="item" id="sb-updates">
-        <span data-icon="cloud" data-size="15"></span> Check for Updates
-      </button>
-      <span class="grow"></span>
-      <span class="item">
-        Start with Windows
-        <button class="switch" id="sw-startup" aria-label="Start with Windows"></button>
-      </span>
-      <span class="item">
-        <span data-icon="tray" data-size="15"></span>
-        Minimize to tray
-        <button class="switch" id="sw-tray" aria-label="Minimize to tray"></button>
-      </span>
-    </div>
-
-    <!-- First-run walkthrough. Empty and inert until the app opens it. -->
-    <div class="overlay" id="overlay"></div>
-
-    <script src="icons.js"></script>
-    <script src="app.js"></script>
+    <div id="root"></div>
   </body>
 </html>

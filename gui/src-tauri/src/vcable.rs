@@ -441,7 +441,10 @@ fn fetch_pack(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let mut got = false;
     for url in PACKS {
         let out = std::process::Command::new("curl")
-            .args(["-L", "--fail", "--silent", "--show-error", "-o"])
+            // Best-effort revocation for the same reason the updater asks
+            // for it: an unreachable revocation server is not a bad
+            // certificate.
+            .args(["-L", "--fail", "--silent", "--show-error", "--ssl-revoke-best-effort", "-o"])
             .arg(&zip)
             .arg(url)
             .output()

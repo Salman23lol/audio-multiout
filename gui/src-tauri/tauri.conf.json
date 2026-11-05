@@ -1,20 +1,30 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Audio MultiOut",
-  "version": "0.3.0",
+  "productName": "Audio Chill",
+  "version": "0.10.0",
   "identifier": "com.audiomultiout.app",
   "build": {
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../web",
+      "wait": false
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../web"
+    }
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Audio MultiOut",
-        "width": 1520,
-        "height": 950,
-        "minWidth": 1040,
-        "minHeight": 680,
+        "title": "Audio Chill",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 980,
+        "minHeight": 640,
         "resizable": true,
         "visible": false,
         "decorations": false,
@@ -22,17 +32,26 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; frame-src 'self' http://addon.localhost; connect-src 'self' ipc: http://ipc.localhost http://addon.localhost"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["msi", "nsis"],
+    "targets": [
+      "msi",
+      "nsis"
+    ],
     "icon": [
-      "icons/multiout-32.png",
-      "icons/multiout-128.png",
-      "icons/multiout-256.png",
+      "icons/chill-32.png",
+      "icons/chill-128.png",
+      "icons/chill-256.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis-hooks.nsh",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
   }
 }

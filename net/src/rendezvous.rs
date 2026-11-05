@@ -166,6 +166,27 @@ impl RoomId {
     pub fn to_hex(self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    /// Mint an identifier for a private pair room, on the server.
+    ///
+    /// When a guest meets a host in a room, the server sends them both off to
+    /// a room of their own so the one they met in is free for the next guest.
+    /// The id only has to be unique — the punch token still gates the audio,
+    /// and the server already sees every room id there is — but unique it must
+    /// be, so it is hashed from the lobby, the moment, and a counter the
+    /// server never repeats. Domain-separated from [`RoomId::of`] so no key
+    /// could ever hash to something a mint might also produce.
+    pub fn mint(lobby: RoomId, nanos: u128, counter: u64) -> Self {
+        let mut hasher = Blake2s::<U16>::new();
+        hasher.update(b"audio-multiout/pair-room/v1");
+        hasher.update(lobby.0);
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(counter.to_le_bytes());
+        let out = hasher.finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&out);
+        Self(id)
+    }
 }
 
 /// Printed as hex, never as bytes, so a log line is readable and a room id is
@@ -256,6 +277,12 @@ pub enum ToServer {
         /// Who is speaking. A host says [`PeerId::HOST`].
         peer: PeerId,
         private: Vec<SocketAddr>,
+        /// Whether this peer understands pair rooms — being sent, with the
+        /// other side, to a room of their own so this one stays free for the
+        /// next arrival. Absent from older clients, which is exactly the
+        /// point: a server that never sees it behaves as it always did.
+        #[serde(default)]
+        pairing: bool,
     },
     /// Still here. Also what keeps the router's mapping open, which is the
     /// real reason this is sent so often.
@@ -298,6 +325,12 @@ pub enum FromServer {
         peer: PeerId,
         public: SocketAddr,
         private: Vec<SocketAddr>,
+        /// A room of your own, minted because both of you can migrate: finish
+        /// meeting there, and leave this one free for the next guest. Absent
+        /// when either side is too old to follow, and everything then works
+        /// as it did when a room only ever held one guest.
+        #[serde(default)]
+        pair: Option<RoomId>,
     },
     /// The other side is not here yet. Keep waiting.
     Waiting,

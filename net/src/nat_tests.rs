@@ -158,6 +158,9 @@ fn joining_introduces_us_to_the_server() {
                 role,
                 peer,
                 private,
+                // A guest says it can be sent to a pair room, so a server
+                // that can mint one knows it may.
+                pairing: true,
             },
             from,
         ) => {
@@ -209,6 +212,7 @@ fn waiting_becomes_found_when_the_other_side_arrives() {
             peer: named,
             public: "203.0.113.9:45778".parse().unwrap(),
             private: vec!["192.168.1.4:45778".parse().unwrap()],
+            pair: None,
         },
     );
     let peer = client
@@ -237,6 +241,7 @@ fn a_late_wait_does_not_forget_the_peer_we_already_have() {
             peer: named,
             public: "203.0.113.9:45778".parse().unwrap(),
             private: vec![],
+            pair: None,
         },
     );
     client.until("found the peer", |r| matches!(r.status(), Status::Found(_)));
@@ -615,6 +620,7 @@ fn the_local_network_is_tried_before_the_internet() {
             "192.168.1.4:45778".parse().unwrap(),
             "10.0.0.2:45778".parse().unwrap(),
         ],
+        pair: None,
     };
     let order = peer.candidates();
     assert_eq!(order.len(), 3);
@@ -632,6 +638,7 @@ fn an_address_is_not_tried_twice() {
         id: PeerId::generate().unwrap(),
         public: same,
         private: vec![same],
+        pair: None,
     };
     assert_eq!(peer.candidates(), vec![same]);
 }
@@ -645,6 +652,7 @@ fn peer_at(role: Role, id: PeerId, address: SocketAddr) -> Peer {
         id,
         public: address,
         private: vec![],
+        pair: None,
     }
 }
 

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use multiout_net::crypto::RoomKey;
-use multiout_net::rendezvous::{self, FromServer, PeerId, RELAY_OVERHEAD, Role, RoomId, ToServer};
+use multiout_net::rendezvous::{self, FromServer, RELAY_OVERHEAD, Role, RoomId, ToServer};
 
 /// Ports are handed out in sequence so two tests running at once never pick the
 /// same one. Bound to 0.0.0.0 by the server, so this has to be a real port.
@@ -67,28 +67,16 @@ impl Drop for Server {
 struct Peer {
     socket: UdpSocket,
     role: Role,
-    /// The name this peer registers under. A room may hold several listeners,
-    /// so a role no longer identifies anybody.
-    id: PeerId,
     name: &'static str,
 }
 
 impl Peer {
     fn new(name: &'static str, role: Role) -> Self {
-        let id = match role {
-            Role::Host => PeerId::HOST,
-            Role::Guest => PeerId::generate().expect("randomness"),
-        };
         let socket = UdpSocket::bind("127.0.0.1:0").expect("no socket");
         socket
             .set_read_timeout(Some(Duration::from_millis(400)))
             .unwrap();
-        Self {
-            socket,
-            role,
-            id,
-            name,
-        }
+        Self { socket, role, name }
     }
 
     fn address(&self) -> SocketAddr {
@@ -106,8 +94,21 @@ impl Peer {
             &ToServer::Hello {
                 room,
                 role: self.role,
-                peer: self.id,
                 private: vec![self.address()],
+                pairing: false,
+            },
+        );
+    }
+
+    /// A hello from a guest new enough to be sent to a pair room.
+    fn hello_pairing(&self, server: &Server, room: RoomId) {
+        self.send(
+            server,
+            &ToServer::Hello {
+                room,
+                role: self.role,
+                private: vec![self.address()],
+                pairing: true,
             },
         );
     }
@@ -155,22 +156,9 @@ impl Peer {
         }
     }
 
-    /// Ask for the pair between this peer and the host to be carried.
-    fn ask_to_relay(&self, server: &Server, room: RoomId, with: PeerId) {
-        self.send(
-            server,
-            &ToServer::NeedRelay {
-                room,
-                role: self.role,
-                peer: self.id,
-                with,
-            },
-        );
-    }
-
-    fn relay(&self, server: &Server, room: RoomId, to: PeerId, payload: &[u8]) {
+    fn relay(&self, server: &Server, room: RoomId, payload: &[u8]) {
         let mut out = vec![0u8; RELAY_OVERHEAD + payload.len()];
-        let len = rendezvous::wrap_relay(&mut out, room, self.id, to, payload).unwrap();
+        let len = rendezvous::wrap_relay(&mut out, room, payload).unwrap();
         self.socket.send_to(&out[..len], server.addr).unwrap();
     }
 
@@ -181,9 +169,8 @@ impl Peer {
             let Ok((len, _)) = self.socket.recv_from(&mut buf) else {
                 continue;
             };
-            if let Some((got, _, to, payload)) = rendezvous::unwrap_relay(&buf[..len]) {
+            if let Some((got, payload)) = rendezvous::unwrap_relay(&buf[..len]) {
                 assert_eq!(got, room, "{} got a packet from another room", self.name);
-                assert_eq!(to, self.id, "{} got somebody else's packet", self.name);
                 return payload.to_vec();
             }
         }
@@ -209,9 +196,10 @@ fn peer(message: FromServer) -> Option<(Role, SocketAddr)> {
     }
 }
 
-fn named_peer(message: FromServer) -> Option<(PeerId, SocketAddr)> {
+/// The introduction with whatever pair room it carries, minted or not.
+fn peer_pair(message: FromServer) -> Option<Option<RoomId>> {
     match message {
-        FromServer::Peer { peer, public, .. } => Some((peer, public)),
+        FromServer::Peer { pair, .. } => Some(pair),
         _ => None,
     }
 }
@@ -318,7 +306,6 @@ fn a_keepalive_follows_a_peer_whose_address_moved() {
         &ToServer::Keepalive {
             room,
             role: Role::Host,
-            peer: PeerId::HOST,
         },
     );
 
@@ -343,7 +330,6 @@ fn a_keepalive_for_a_room_that_is_gone_says_so() {
         &ToServer::Keepalive {
             room: a_room(),
             role: Role::Host,
-            peer: PeerId::HOST,
         },
     );
 
@@ -370,7 +356,6 @@ fn leaving_empties_the_room() {
         &ToServer::Bye {
             room,
             role: Role::Host,
-            peer: PeerId::HOST,
         },
     );
 
@@ -383,7 +368,6 @@ fn leaving_empties_the_room() {
             &ToServer::Keepalive {
                 room,
                 role: Role::Guest,
-                peer: guest.id,
             },
         );
         match guest.next() {
@@ -412,23 +396,21 @@ fn the_server_carries_packets_when_asked_to() {
         &ToServer::NeedRelay {
             room,
             role: Role::Guest,
-            peer: guest.id,
-            with: PeerId::HOST,
         },
     );
     // Both ends are told, because relaying is a property of the pair: if one of
     // them cannot be punched to, neither can reach the other directly.
     for who in [&host, &guest] {
         who.expect("the relay signal", |m| {
-            matches!(m, FromServer::Relaying { .. }).then_some(())
+            matches!(m, FromServer::Relaying).then_some(())
         });
     }
 
-    host.relay(&server, room, guest.id, b"sealed audio goes here");
+    host.relay(&server, room, b"sealed audio goes here");
     assert_eq!(guest.expect_relayed(room), b"sealed audio goes here");
 
     // And the other way, since audio is only one direction of a room's traffic.
-    guest.relay(&server, room, PeerId::HOST, b"control");
+    guest.relay(&server, room, b"control");
     assert_eq!(host.expect_relayed(room), b"control");
 }
 
@@ -447,7 +429,7 @@ fn the_server_does_not_carry_packets_for_a_stranger() {
     guest.hello(&server, room);
     guest.expect("the host", peer);
 
-    stranger.relay(&server, room, PeerId::HOST, b"free bandwidth please");
+    stranger.relay(&server, room, b"free bandwidth please");
     host.expect_no_relay();
     guest.expect_no_relay();
 }
@@ -466,13 +448,8 @@ fn a_relayed_packet_arrives_exactly_as_it_was_sent() {
     guest.hello(&server, room);
     guest.expect("the host", peer);
 
-    guest.ask_to_relay(&server, room, PeerId::HOST);
-    guest.expect("the relay signal", |m| {
-        matches!(m, FromServer::Relaying { .. }).then_some(())
-    });
-
     let payload: Vec<u8> = (0..1_000u32).map(|i| (i * 7) as u8).collect();
-    host.relay(&server, room, guest.id, &payload);
+    host.relay(&server, room, &payload);
     assert_eq!(guest.expect_relayed(room), payload);
 }
 
@@ -480,7 +457,7 @@ fn a_relayed_packet_arrives_exactly_as_it_was_sent() {
 fn relaying_into_a_room_that_does_not_exist_is_ignored() {
     let server = Server::start();
     let nobody = Peer::new("nobody", Role::Host);
-    nobody.relay(&server, a_room(), PeerId::HOST, b"hello?");
+    nobody.relay(&server, a_room(), b"hello?");
     nobody.expect_no_relay();
 }
 
@@ -537,230 +514,101 @@ fn the_number_of_rooms_is_capped() {
     assert!(refusals > 0, "the server took every room it was offered");
 }
 
-/* ------------------------------------------------------- several guests -- */
+/* ------------------------------------------------------------- pair rooms -- */
 
 #[test]
-fn a_host_is_introduced_to_every_listener() {
-    // The whole point of naming peers. A room used to hold two, and the second
-    // listener to arrive simply took the first one's place.
+fn a_pairing_couple_is_sent_to_a_room_of_their_own() {
     let server = Server::start();
     let room = a_room();
     let host = Peer::new("host", Role::Host);
-    let one = Peer::new("one", Role::Guest);
-    let two = Peer::new("two", Role::Guest);
-    let three = Peer::new("three", Role::Guest);
+    let guest = Peer::new("guest", Role::Guest);
 
     host.hello(&server, room);
-    for guest in [&one, &two, &three] {
-        guest.hello(&server, room);
-    }
+    guest.hello_pairing(&server, room);
 
-    let mut met = std::collections::HashSet::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while met.len() < 3 && Instant::now() < deadline {
-        if let Some((who, _)) = host.next().and_then(named_peer) {
-            met.insert(who.to_hex());
-        }
-    }
-    for guest in [&one, &two, &three] {
-        assert!(
-            met.contains(&guest.id.to_hex()),
-            "the host was never told about {}",
-            guest.name
-        );
-    }
+    let told_guest = guest.expect("a pair room", peer_pair);
+    let told_host = host.expect("a pair room", peer_pair);
+    let minted = told_guest.expect("the guest should be sent to a pair room");
+    assert_eq!(
+        told_host,
+        Some(minted),
+        "both sides must be sent to the same room, or neither arrives anywhere"
+    );
+    assert_ne!(minted, room, "the pair room must not be the lobby itself");
 }
 
 #[test]
-fn a_listener_is_told_about_the_host_and_nobody_else() {
-    // A listener has no business knowing who else is in the room: it would be a
-    // way to enumerate the other people listening, and it has nothing to send
-    // them in any case.
+fn an_old_guest_is_served_where_it_stands() {
+    // A guest from before pair rooms existed never says it can follow, so it
+    // must never be sent anywhere: the meeting finishes in the lobby, exactly
+    // as it always did.
     let server = Server::start();
     let room = a_room();
     let host = Peer::new("host", Role::Host);
-    let one = Peer::new("one", Role::Guest);
-    let two = Peer::new("two", Role::Guest);
+    let guest = Peer::new("guest", Role::Guest);
 
     host.hello(&server, room);
-    one.hello(&server, room);
-    two.hello(&server, room);
+    guest.hello(&server, room);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut heard_about_the_host = false;
-    while Instant::now() < deadline {
-        if let Some((who, _)) = one.next().and_then(named_peer) {
-            assert!(who.is_host(), "a listener was told about another listener");
-            heard_about_the_host = true;
-        }
-    }
-    assert!(heard_about_the_host, "one was never told about the host");
+    assert_eq!(guest.expect("an introduction", peer_pair), None);
+    assert_eq!(host.expect("an introduction", peer_pair), None);
 }
 
 #[test]
-fn a_second_listener_does_not_displace_the_first() {
+fn the_lobby_frees_up_and_the_next_guest_gets_a_room_of_its_own() {
     let server = Server::start();
     let room = a_room();
     let host = Peer::new("host", Role::Host);
+
     let first = Peer::new("first", Role::Guest);
-    let second = Peer::new("second", Role::Guest);
-
     host.hello(&server, room);
-    first.hello(&server, room);
-    first.expect("the host", peer);
-    second.hello(&server, room);
-    second.expect("the host", peer);
+    first.hello_pairing(&server, room);
+    let first_pair = first
+        .expect("a pair room", peer_pair)
+        .expect("the first guest should be sent off");
 
-    // The first listener is still known: its keepalive is answered with an
-    // introduction rather than with "say hello again".
+    // The guest moves: hello in its pair room, goodbye to the lobby.
+    first.hello_pairing(&server, first_pair);
     first.send(
         &server,
-        &ToServer::Keepalive {
+        &ToServer::Bye {
             room,
             role: Role::Guest,
-            peer: first.id,
-        },
-    );
-    first.expect("another introduction", peer);
-}
-
-#[test]
-fn a_relayed_packet_goes_to_the_listener_it_names() {
-    // With one listener, "the other one" was an answer. With three it is not,
-    // and getting this wrong would play one person's room to somebody else.
-    let server = Server::start();
-    let room = a_room();
-    let host = Peer::new("host", Role::Host);
-    let one = Peer::new("one", Role::Guest);
-    let two = Peer::new("two", Role::Guest);
-
-    host.hello(&server, room);
-    one.hello(&server, room);
-    two.hello(&server, room);
-    one.expect("the host", peer);
-    two.expect("the host", peer);
-
-    for guest in [&one, &two] {
-        guest.ask_to_relay(&server, room, PeerId::HOST);
-        guest.expect("the relay signal", |m| {
-            matches!(m, FromServer::Relaying { .. }).then_some(())
-        });
-    }
-
-    host.relay(&server, room, two.id, b"for two only");
-    assert_eq!(two.expect_relayed(room), b"for two only");
-    one.expect_no_relay();
-}
-
-#[test]
-fn listeners_cannot_talk_to_each_other_through_the_server() {
-    // A room is a host and its audience. Forwarding between listeners would
-    // make this a general-purpose relay for anybody holding a room id.
-    let server = Server::start();
-    let room = a_room();
-    let host = Peer::new("host", Role::Host);
-    let one = Peer::new("one", Role::Guest);
-    let two = Peer::new("two", Role::Guest);
-
-    host.hello(&server, room);
-    one.hello(&server, room);
-    two.hello(&server, room);
-    one.expect("the host", peer);
-    two.expect("the host", peer);
-    for guest in [&one, &two] {
-        guest.ask_to_relay(&server, room, PeerId::HOST);
-    }
-
-    one.relay(&server, room, two.id, b"psst");
-    two.expect_no_relay();
-}
-
-#[test]
-fn one_listener_on_the_relay_does_not_put_the_others_on_it() {
-    // Being relayed is a property of a pair. One person behind a router that
-    // refuses to be punched must not move everybody else onto this server's
-    // bandwidth.
-    let server = Server::start();
-    let room = a_room();
-    let host = Peer::new("host", Role::Host);
-    let stuck = Peer::new("stuck", Role::Guest);
-    let fine = Peer::new("fine", Role::Guest);
-
-    host.hello(&server, room);
-    stuck.hello(&server, room);
-    fine.hello(&server, room);
-    stuck.expect("the host", peer);
-    fine.expect("the host", peer);
-
-    stuck.ask_to_relay(&server, room, PeerId::HOST);
-    stuck.expect("the relay signal", |m| {
-        matches!(m, FromServer::Relaying { .. }).then_some(())
-    });
-
-    // The host is told, and told which listener it applies to.
-    let with = host.expect("the relay signal", |m| match m {
-        FromServer::Relaying { with } => Some(with),
-        _ => None,
-    });
-    assert_eq!(with, stuck.id);
-
-    // The other listener's traffic is still refused, because nobody asked for
-    // it to be carried.
-    host.relay(&server, room, fine.id, b"should not be carried");
-    fine.expect_no_relay();
-}
-
-#[test]
-fn a_listener_cannot_claim_the_hosts_name() {
-    // The host's name is reserved and carries privileges a listener does not
-    // have. Letting one take it would let anybody evict a room's host.
-    let server = Server::start();
-    let pretender = Peer::new("pretender", Role::Guest);
-    pretender.send(
-        &server,
-        &ToServer::Hello {
-            room: a_room(),
-            role: Role::Guest,
-            peer: PeerId::HOST,
-            private: vec![pretender.address()],
         },
     );
 
-    pretender.expect("a refusal", |m| match m {
-        FromServer::Refused { reason } => Some(reason),
-        _ => None,
-    });
+    let second = Peer::new("second", Role::Guest);
+    second.hello_pairing(&server, room);
+    let second_pair = second
+        .expect("a pair room of its own", peer_pair)
+        .expect("the second guest should be sent off too");
+    assert_ne!(
+        second_pair, first_pair,
+        "two couples in one room is the problem, not the feature"
+    );
 }
 
 #[test]
-fn a_room_holds_only_as_many_listeners_as_it_is_allowed() {
-    // Without a cap, one room is a way to make this server allocate for ever.
-    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-    let child = Command::new(env!("CARGO_BIN_EXE_rendezvous"))
-        .args(["--port", &port.to_string(), "--max-guests", "2"])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .expect("could not start the server");
-    let server = Server {
-        child,
-        addr: format!("127.0.0.1:{port}").parse().unwrap(),
-    };
-    server.wait_until_listening();
-
+fn a_pair_room_never_mints_another() {
+    // Both sides arrive in the minted room saying they could migrate again.
+    // If the server obliged, rooms would beget rooms for ever and nobody
+    // would ever finish meeting.
+    let server = Server::start();
     let room = a_room();
     let host = Peer::new("host", Role::Host);
+    let guest = Peer::new("guest", Role::Guest);
+
     host.hello(&server, room);
+    guest.hello_pairing(&server, room);
+    let minted = guest
+        .expect("a pair room", peer_pair)
+        .expect("a mint in the lobby");
 
-    let one = Peer::new("one", Role::Guest);
-    let two = Peer::new("two", Role::Guest);
-    let three = Peer::new("three", Role::Guest);
-    one.hello(&server, room);
-    two.hello(&server, room);
-    three.hello(&server, room);
-
-    let reason = three.expect("a refusal", |m| match m {
-        FromServer::Refused { reason } => Some(reason),
-        _ => None,
-    });
-    assert!(reason.contains("full"), "unhelpful refusal: {reason}");
+    host.hello(&server, minted);
+    guest.hello_pairing(&server, minted);
+    assert_eq!(
+        guest.expect("an introduction in the pair room", peer_pair),
+        None,
+        "a pair room minted a further pair room"
+    );
 }

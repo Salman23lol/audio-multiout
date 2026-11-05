@@ -34,7 +34,7 @@ use crate::jitter::JitterBuffer;
 use crate::lan::{self, CONTROL_TIMEOUT, Counter};
 use crate::nat;
 use crate::protocol::{self, MAX_PACKET, ReceiverReport, Request, Response};
-use crate::rendezvous::{PeerId, PunchToken, Role, RoomId};
+use crate::rendezvous::{PunchToken, Role, RoomId};
 use crate::wire;
 
 /// The format a room turned out to be in, learned when joining.
@@ -336,19 +336,6 @@ pub enum JoinFailure {
     Unreachable(anyhow::Error),
     /// The host answered and turned us away.
     Refused(String),
-    /// The host took the connection and then said nothing at all.
-    ///
-    /// Deliberately its own thing, because it means two different situations
-    /// that want opposite answers. A host given the wrong key drops the
-    /// connection without a word — saying anything would confirm to a guesser
-    /// that they had found a room — and there is no point asking again. A host
-    /// that is shutting down does exactly the same thing, and asking again is
-    /// the only sensible response.
-    ///
-    /// What separates them is whether the key has ever worked. Before it has,
-    /// this is a wrong key; afterwards it cannot be, because a key does not go
-    /// stale, so it is a host that went away mid-sentence.
-    Vanished,
 }
 
 impl std::fmt::Display for JoinFailure {
@@ -356,7 +343,6 @@ impl std::fmt::Display for JoinFailure {
         match self {
             Self::Unreachable(e) => write!(f, "{e:#}"),
             Self::Refused(reason) => write!(f, "{reason}"),
-            Self::Vanished => write!(f, "{WRONG_KEY}"),
         }
     }
 }
@@ -371,15 +357,6 @@ struct Link {
 
 /// What a successful join yields.
 type Joining = (Link, Session, Joined);
-
-/// What a receiver says while it is trying to get back to a room that is not
-/// answering, when the room did not manage to say anything itself.
-const LOST_THE_HOST: &str = "lost the host";
-
-/// What a host that will not talk to us looks like on a first attempt.
-///
-/// It is a guess, and phrased as one, because the host is not going to say.
-const WRONG_KEY: &str = "wrong room key, or that is not a room";
 
 /// Prove we know the room key, then say hello.
 ///
@@ -412,12 +389,12 @@ fn handshake(
 
     let answer = lan::read_frame(&mut reader)
         .map_err(|e| unreachable(e.into()))?
-        // A host that drops the connection without answering is what a wrong key
-        // looks like from here — there is nothing it could send back that would
-        // not tell an attacker something — and also what a host shutting down
-        // looks like. The caller decides which, because only the caller knows
-        // whether this key has worked before.
-        .ok_or(JoinFailure::Vanished)?;
+        .ok_or_else(|| {
+            // A host that drops the connection without answering is what a
+            // wrong key looks like from here: there is nothing to send back
+            // that would not tell an attacker something.
+            JoinFailure::Refused("wrong room key, or that is not a room".into())
+        })?;
     shake.read(&answer).map_err(JoinFailure::Refused)?;
     let cipher = shake
         .into_session()
@@ -615,15 +592,6 @@ fn spawn_control(
                         *shared.state.lock().unwrap() = Connection::Stopped(reason);
                         return;
                     }
-                    // Silence, from a host whose key we have already used. That
-                    // is a host on its way down, not a key that has gone wrong,
-                    // and giving up on it here is how a receiver used to stay
-                    // stopped for ever because its host restarted at an awkward
-                    // moment.
-                    Err(JoinFailure::Vanished) => {
-                        *shared.state.lock().unwrap() =
-                            Connection::Reconnecting("the host went quiet".into());
-                    }
                     Ok((relinked, cipher, j)) => {
                         // A fresh connection means a fresh handshake and fresh
                         // keys, so the cipher is replaced along with the
@@ -651,11 +619,7 @@ fn spawn_control(
                     *shared.state.lock().unwrap() = Connection::Stopped(reason);
                     return;
                 }
-                // Say why while trying again: "the host closed the room" and
-                // "lost the host" look the same on screen otherwise, and one
-                // of them is somebody pressing a button.
-                HoldEnd::Dropped(why) => {
-                    *shared.state.lock().unwrap() = Connection::Reconnecting(why);
+                HoldEnd::Dropped => {
                     live = None;
                 }
             }
@@ -665,23 +629,10 @@ fn spawn_control(
 }
 
 enum HoldEnd {
-    /// This receiver was turned away for good. Do not reconnect: it would only
-    /// be turned away again, and the host holds it out for a while precisely so
-    /// that it is.
+    /// The host said the room is over. Do not reconnect.
     Closed(String),
-    /// The room is not there. Try again, and say why while trying.
-    ///
-    /// A room that closed and a connection that failed are the same thing here,
-    /// deliberately. A host on its way down cannot guarantee that its goodbye
-    /// arrives — it is one packet, sent while everything is being torn down —
-    /// so treating it differently from silence would make the outcome depend on
-    /// whether that packet landed. It did land sometimes and not others, and
-    /// the same restart would either reconnect or stop for ever accordingly.
-    ///
-    /// Removal can afford to be terminal because it does not rely on the
-    /// message: the host refuses the rejoin as well, so a lost goodbye still
-    /// ends the same way.
-    Dropped(String),
+    /// The connection failed. Try again.
+    Dropped,
 }
 
 fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
@@ -693,13 +644,13 @@ fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
     let Some(cipher) = shared.cipher.lock().unwrap().clone() else {
         // Only a remote room leaves this empty, and a remote room never
         // calls this.
-        return HoldEnd::Dropped(LOST_THE_HOST.into());
+        return HoldEnd::Dropped;
     };
     let Ok(mut writer) = stream.try_clone() else {
-        return HoldEnd::Dropped(LOST_THE_HOST.into());
+        return HoldEnd::Dropped;
     };
     let Ok(cloned) = stream.try_clone() else {
-        return HoldEnd::Dropped(LOST_THE_HOST.into());
+        return HoldEnd::Dropped;
     };
     let mut reader = BufReader::new(cloned);
     let mut last = Instant::now();
@@ -725,22 +676,16 @@ fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
             if lan::send_sealed(&mut writer, &cipher, &mut sending, &Request::Report(report))
                 .is_err()
             {
-                return HoldEnd::Dropped(LOST_THE_HOST.into());
+                return HoldEnd::Dropped;
             }
             match lan::read_sealed::<Response, _>(&mut reader, &cipher, &mut receiving) {
                 Ok(Some(Response::Ack)) => {
                     *shared.state.lock().unwrap() = Connection::Playing;
                 }
-                Ok(Some(Response::Closed { reason, permanent })) => {
-                    return if permanent {
-                        HoldEnd::Closed(reason)
-                    } else {
-                        HoldEnd::Dropped(reason)
-                    };
-                }
+                Ok(Some(Response::Closed { reason })) => return HoldEnd::Closed(reason),
                 Ok(Some(_)) => {}
-                Ok(None) => return HoldEnd::Dropped(LOST_THE_HOST.into()),
-                Err(_) => return HoldEnd::Dropped(LOST_THE_HOST.into()),
+                Ok(None) => return HoldEnd::Dropped,
+                Err(_) => return HoldEnd::Dropped,
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -750,6 +695,13 @@ fn hold(shared: &Arc<Shared>, link: Link, joined: &Joined) -> HoldEnd {
 }
 
 /* --------------------------------------------------------------- remote -- */
+
+/// How long to wait in a minted pair room for the host to arrive there.
+///
+/// It learned the address in the same introduction we did and has no lid to
+/// open; if it has not turned up in this long, it is a host from before pair
+/// rooms existed and the lobby is where the meeting finishes.
+const PAIR_ARRIVAL: Duration = Duration::from_secs(8);
 
 /// How long one punching burst is given before settling for the relay.
 ///
@@ -813,14 +765,11 @@ fn connect_remote(
     let rendezvous = Arc::new(
         nat::Rendezvous::start(
             Arc::clone(&socket),
-            nat::Membership {
-                server,
-                room: RoomId::of(key),
-                role: Role::Guest,
-                me: PeerId::generate().map_err(|e| unreachable(anyhow::anyhow!(e)))?,
-                token: PunchToken::of(key),
-                private,
-            },
+            server,
+            RoomId::of(key),
+            Role::Guest,
+            PunchToken::of(key),
+            private.clone(),
             sink,
         )
         .map_err(|e| unreachable(e.into()))?,
@@ -839,6 +788,67 @@ fn connect_remote(
         Err(why) => return Err(unreachable(anyhow::anyhow!(why))),
     };
 
+    // The server may have minted the two of us a room of our own, so the one
+    // we met in is free for the next guest — that is what lets one host carry
+    // several of us. Same socket, so every mapping already opened stays
+    // open; only the registration moves. A host too old to follow will
+    // never arrive there, so a quiet pair room falls back to the lobby and
+    // the meeting finishes the old way.
+    let (rendezvous, inbox, peer) = if let Some(pair) = peer.pair {
+        drop(inbox);
+        if let Ok(mut lobby) = Arc::try_unwrap(rendezvous) {
+            lobby.stop(); // says goodbye, which is what frees the lobby slot
+        }
+        let (sink, pair_inbox) = wire::inbox();
+        let paired = Arc::new(
+            nat::Rendezvous::start(
+                Arc::clone(&socket),
+                server,
+                pair,
+                Role::Guest,
+                PunchToken::of(key),
+                private.clone(),
+                sink,
+            )
+            .map_err(|e| unreachable(e.into()))?,
+        );
+        let wait = PAIR_ARRIVAL.min(deadline.saturating_duration_since(Instant::now()));
+        match paired.wait_for_peer(wait) {
+            Ok(Some(peer)) => (paired, pair_inbox, peer),
+            _ => {
+                // Back to the lobby, as an old-fashioned guest.
+                drop(pair_inbox);
+                if let Ok(mut r) = Arc::try_unwrap(paired) {
+                    r.stop();
+                }
+                let (sink, lobby_inbox) = wire::inbox();
+                let lobby = Arc::new(
+                    nat::Rendezvous::start(
+                        Arc::clone(&socket),
+                        server,
+                        RoomId::of(key),
+                        Role::Guest,
+                        PunchToken::of(key),
+                        private.clone(),
+                        sink,
+                    )
+                    .map_err(|e| unreachable(e.into()))?,
+                );
+                let left = deadline.saturating_duration_since(Instant::now());
+                match lobby.wait_for_peer(left) {
+                    Ok(Some(peer)) => (lobby, lobby_inbox, peer),
+                    _ => {
+                        return Err(unreachable(anyhow::anyhow!(
+                            "the host never met us in the room the server chose"
+                        )));
+                    }
+                }
+            }
+        }
+    } else {
+        (rendezvous, inbox, peer)
+    };
+
     // Try for a direct path, but do not insist on one: `punch` asks the
     // server to relay before it gives up, and from then on `send_to_peer`
     // uses whichever path is on offer without the caller choosing.
@@ -846,10 +856,9 @@ fn connect_remote(
     let _ = rendezvous.punch(&peer, burst);
 
     let left = deadline.saturating_duration_since(Instant::now());
-    // A listener has exactly one peer, and it is the host.
-    let session = wire::handshake_initiator(&rendezvous, &inbox, PeerId::HOST, key, left)
+    let session = wire::handshake_initiator(&rendezvous, &inbox, key, left)
         .map_err(|e| unreachable(anyhow::anyhow!(e)))?;
-    let link = wire::Link::new(rendezvous, PeerId::HOST, session);
+    let link = wire::Link::new(rendezvous, session);
 
     // Ask to join, and keep asking: the request is a datagram now, and
     // whoever awaits an answer repeats the question. The host recognises a
@@ -881,9 +890,7 @@ fn connect_remote(
             // lost on the way; it is not worth keeping under a session
             // number we have not been told yet, and the jitter buffer will
             // treat the little that is skipped as ordinary loss.
-            let Some(wire::Incoming::Control { counter, body }) =
-                inbox.recv_from(PeerId::HOST, left)
-            else {
+            let Some(wire::Incoming::Control { counter, body }) = inbox.recv(left) else {
                 continue;
             };
             let Ok(response) = link.open_control::<Response>(counter, &body) else {
@@ -993,10 +1000,7 @@ fn spawn_remote(
                     *shared.state.lock().unwrap() = Connection::Stopped(reason);
                     return;
                 }
-                HoldEnd::Dropped(why) => {
-                    *shared.state.lock().unwrap() = Connection::Reconnecting(why);
-                    live = None;
-                }
+                HoldEnd::Dropped => live = None,
             }
         }
         *shared.state.lock().unwrap() = Connection::Stopped("left the room".into());
@@ -1030,7 +1034,7 @@ fn hold_remote(
             return HoldEnd::Closed("left the room".into());
         }
 
-        match inbox.recv_from(PeerId::HOST, REMOTE_POLL) {
+        match inbox.recv(REMOTE_POLL) {
             Some(wire::Incoming::Audio(packet)) => {
                 // Bounded exactly as the LAN socket's read buffer bounds it,
                 // so an oversized datagram cannot make `feed` grow anything.
@@ -1047,13 +1051,7 @@ fn hold_remote(
                         Response::Ack => {
                             *shared.state.lock().unwrap() = Connection::Playing;
                         }
-                        Response::Closed { reason, permanent } => {
-                            return if permanent {
-                                HoldEnd::Closed(reason)
-                            } else {
-                                HoldEnd::Dropped(reason)
-                            };
-                        }
+                        Response::Closed { reason } => return HoldEnd::Closed(reason),
                         // A repeated welcome is the host answering a join it
                         // has already answered — a straggler, or the echo of
                         // a caller's earlier join. Nothing in it is news.
@@ -1086,7 +1084,7 @@ fn hold_remote(
         }
 
         if last_heard.elapsed() >= REMOTE_QUIET {
-            return HoldEnd::Dropped(LOST_THE_HOST.into());
+            return HoldEnd::Dropped;
         }
     }
 }

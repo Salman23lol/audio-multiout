@@ -1,0 +1,9 @@
+[package]
+name = "chill-addon-sdk"
+version.workspace = true
+edition.workspace = true
+description = "What an Audio Chill add-on links against: the host protocol and the folders it is given."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = "1"

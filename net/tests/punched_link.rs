@@ -148,6 +148,7 @@ impl Server {
             role: Role::Host,
             peer: PeerId::HOST,
             private: vec![],
+            pairing: false,
         })
         .unwrap();
 

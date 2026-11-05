@@ -897,6 +897,7 @@ fn wide() -> EqSettings {
         surround: 8.0,
         dynamic_boost: 6.0,
         bass_boost: 5.0,
+        rotation: 0.0,
         auto_headroom: true,
     }
 }

@@ -18,7 +18,7 @@ use serde::Serialize;
 use tauri::Manager;
 
 /// Shown in the Start menu, on the desktop, and in the uninstall list.
-const APP_NAME: &str = "Audio MultiOut";
+const APP_NAME: &str = "Audio Chill";
 
 /// One row on the setup screen.
 #[derive(Serialize)]
@@ -264,7 +264,7 @@ pub fn setup_status(app: tauri::AppHandle) -> SetupStatus {
         Err(e) => (0, format!("could not read the device list: {e:#}")),
     };
 
-    let keys_running = crate::keyboard::is_running(&app.state::<crate::keyboard::KeyboardState>());
+    let keys_running = app.state::<crate::addons::Addons>().is_running("keyboard");
 
     let checks = vec![
         Check::new(
@@ -494,13 +494,14 @@ pub fn uninstall(
         // Stop first: the audio engine and the keyboard hook both write their
         // state back, which would recreate the files being deleted here.
         *state.engine.lock().unwrap() = None;
-        crate::keyboard::disable(&app, &app.state::<crate::keyboard::KeyboardState>());
+        app.state::<crate::addons::Addons>().stop_all();
 
         let mut errors = Vec::new();
         match config_dir(&app) {
             None => errors.push("no configuration folder is available".to_string()),
             Some(dir) => {
-                for name in ["settings.json", "keys.json", "keys-log.txt"] {
+                let _ = std::fs::remove_dir_all(dir.join("addons"));
+                for name in ["settings.json", "keys.json", "keys-log.txt", "mictools.json"] {
                     if let Err(e) = remove_file_if_present(&dir.join(name)) {
                         errors.push(e);
                     }
@@ -540,13 +541,15 @@ pub fn run_windows_uninstaller(
 ) -> Result<(), String> {
     let entry = windows_uninstaller().ok_or("Windows has no uninstall entry for this app")?;
 
-    // The recorded string is a whole command line, quoting included, so it is
-    // handed to the shell verbatim rather than split into arguments here.
+    // Silent: the app already asked "are you sure" in its own window, so the
+    // uninstaller runs without a wizard. Add-ons and the app's settings go
+    // with it (removed by the app first, see the page).
     #[cfg(windows)]
     let spawned = {
         use std::os::windows::process::CommandExt;
         std::process::Command::new("cmd")
-            .raw_arg(format!("/C {}", entry.command))
+            .raw_arg(format!("/C {} /S", entry.command))
+            .creation_flags(crate::update::CREATE_NO_WINDOW)
             .spawn()
     };
     #[cfg(not(windows))]
@@ -559,7 +562,7 @@ pub fn run_windows_uninstaller(
 
     // Release the devices and the hook before the files go away.
     *state.engine.lock().unwrap() = None;
-    crate::keyboard::shutdown(&app.state::<crate::keyboard::KeyboardState>());
+    app.state::<crate::addons::Addons>().stop_all();
     app.exit(0);
     Ok(())
 }

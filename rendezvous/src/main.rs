@@ -26,11 +26,11 @@
 //! One UDP port, no state on disk, no dependencies at runtime. It forgets a
 //! room a minute after both sides stop talking.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use multiout_net::rendezvous::{self, DEFAULT_PORT, FromServer, PeerId, Role, RoomId, ToServer};
+use multiout_net::rendezvous::{self, DEFAULT_PORT, FromServer, Role, RoomId, ToServer};
 
 /// A peer is forgotten this long after it last said anything.
 ///
@@ -49,89 +49,64 @@ struct Peer {
     last_seen: Instant,
 }
 
-/// A room holds one host and as many listeners as it is allowed.
-///
-/// It used to hold exactly two, and a role was identity enough. It is not any
-/// more: with several listeners, "the other one" stops being an answer to who a
-/// packet is for, so everybody is kept by name.
 struct Room {
     host: Option<Peer>,
-    guests: HashMap<PeerId, Peer>,
-    /// Listeners that could not be punched to, and so are being carried.
-    ///
-    /// Per listener rather than per room: one of them behind a router that
-    /// refuses to be opened must not put everybody else on this server's
-    /// bandwidth.
-    relaying: HashSet<PeerId>,
+    guest: Option<Peer>,
+    /// Set once either side gives up on punching. Sticky: if one of them
+    /// cannot be reached directly, neither can the other.
+    relaying: bool,
     /// Bytes forwarded, for the rate limit and for the log.
     relayed_bytes: u64,
     opened: Instant,
+    /// True for a room this server minted for one pair. A pair room never
+    /// mints another — that way lies rooms begetting rooms for ever.
+    is_pair: bool,
+    /// Whether the guest here said it can migrate to a pair room. Recorded at
+    /// its hello, because keepalives do not repeat it.
+    guest_pairs: bool,
+    /// The pair room minted for the couple currently here, until the guest
+    /// leaves for it. Repeated in every introduction so a lost datagram costs
+    /// a retry, not the feature.
+    pair: Option<RoomId>,
 }
 
 impl Room {
     fn new() -> Self {
         Self {
             host: None,
-            guests: HashMap::new(),
-            relaying: HashSet::new(),
+            guest: None,
+            relaying: false,
             relayed_bytes: 0,
             opened: Instant::now(),
+            is_pair: false,
+            guest_pairs: false,
+            pair: None,
         }
     }
 
-    fn peer(&self, who: PeerId) -> Option<&Peer> {
-        if who.is_host() {
-            return self.host.as_ref();
-        }
-        self.guests.get(&who)
-    }
-
-    fn peer_mut(&mut self, who: PeerId) -> Option<&mut Peer> {
-        if who.is_host() {
-            return self.host.as_mut();
-        }
-        self.guests.get_mut(&who)
-    }
-
-    fn admit(&mut self, who: PeerId, peer: Peer) {
-        if who.is_host() {
-            self.host = Some(peer);
-        } else {
-            self.guests.insert(who, peer);
+    fn pair_room() -> Self {
+        Self {
+            is_pair: true,
+            ..Self::new()
         }
     }
 
-    fn forget(&mut self, who: PeerId) {
-        if who.is_host() {
-            self.host = None;
-        } else {
-            self.guests.remove(&who);
-            self.relaying.remove(&who);
+    fn slot(&mut self, role: Role) -> &mut Option<Peer> {
+        match role {
+            Role::Host => &mut self.host,
+            Role::Guest => &mut self.guest,
         }
     }
 
-    /// Whoever is registered here, by name.
-    fn everybody(&self) -> Vec<PeerId> {
-        let mut all: Vec<PeerId> = self.guests.keys().copied().collect();
-        if self.host.is_some() {
-            all.push(PeerId::HOST);
+    fn peer(&self, role: Role) -> Option<&Peer> {
+        match role {
+            Role::Host => self.host.as_ref(),
+            Role::Guest => self.guest.as_ref(),
         }
-        all
-    }
-
-    /// Which peer is at an address, if any is.
-    fn named(&self, address: SocketAddr) -> Option<PeerId> {
-        if self.host.as_ref().is_some_and(|p| p.public == address) {
-            return Some(PeerId::HOST);
-        }
-        self.guests
-            .iter()
-            .find(|(_, p)| p.public == address)
-            .map(|(id, _)| *id)
     }
 
     fn is_empty(&self) -> bool {
-        self.host.is_none() && self.guests.is_empty()
+        self.host.is_none() && self.guest.is_none()
     }
 }
 
@@ -144,9 +119,6 @@ struct Config {
     /// about 1.6 Mbit/s in each direction; the default leaves headroom without
     /// letting a single pair saturate a link.
     relay_limit_kbps: u64,
-    /// How many listeners one room may hold. A room with a thousand of them is
-    /// somebody using this as a broadcast service, which it is not.
-    max_guests: usize,
 }
 
 fn main() {
@@ -202,8 +174,8 @@ fn handle(
 ) {
     // Forwarding is checked first: it is by far the most common thing to
     // arrive, and it must not pay for a JSON parse that would always fail.
-    if let Some((room_id, _, addressee, payload)) = rendezvous::unwrap_relay(datagram) {
-        relay(socket, cfg, rooms, room_id, addressee, payload, from);
+    if let Some((room_id, payload)) = rendezvous::unwrap_relay(datagram) {
+        relay(socket, cfg, rooms, room_id, payload, from);
         return;
     }
 
@@ -215,23 +187,9 @@ fn handle(
         ToServer::Hello {
             room,
             role,
-            peer,
             private,
+            pairing,
         } => {
-            // A host must say so with the reserved name, and a listener must
-            // not: the two carry different privileges, and letting either claim
-            // the other's name would be letting anybody evict a room's host.
-            if peer.is_host() != matches!(role, Role::Host) {
-                let _ = reply(
-                    socket,
-                    from,
-                    &FromServer::Refused {
-                        reason: "that name does not go with that role".into(),
-                    },
-                );
-                return;
-            }
-
             if !rooms.contains_key(&room) && rooms.len() >= cfg.max_rooms {
                 let _ = reply(
                     socket,
@@ -244,33 +202,28 @@ fn handle(
             }
 
             let entry = rooms.entry(room).or_insert_with(Room::new);
-            if entry.peer(peer).is_none() && entry.guests.len() >= cfg.max_guests {
-                let _ = reply(
-                    socket,
-                    from,
-                    &FromServer::Refused {
-                        reason: "this room is full".into(),
-                    },
-                );
-                return;
+            *entry.slot(role) = Some(Peer {
+                public: from,
+                private,
+                last_seen: Instant::now(),
+            });
+            if role == Role::Guest {
+                entry.guest_pairs = pairing;
+                // A fresh guest is a fresh couple. Whatever was minted for
+                // the one before is not theirs to be sent to.
+                entry.pair = None;
             }
-
-            entry.admit(
-                peer,
-                Peer {
-                    public: from,
-                    private,
-                    last_seen: Instant::now(),
-                },
-            );
 
             // Always answer with what we saw. This is the job a STUN server
             // would otherwise be doing, and the packet is already here.
             let _ = reply(socket, from, &FromServer::Seen { public: from });
-            introduce(socket, entry, peer);
+            pair_up(rooms, &room, cfg);
+            if let Some(entry) = rooms.get(&room) {
+                introduce(socket, entry, role);
+            }
         }
 
-        ToServer::Keepalive { room, role, peer } => {
+        ToServer::Keepalive { room, role } => {
             let Some(entry) = rooms.get_mut(&room) else {
                 // The server restarted, or the room expired. Saying so gets a
                 // fresh Hello rather than a peer waiting for ever.
@@ -283,53 +236,48 @@ fn handle(
                 );
                 return;
             };
-            let _ = role;
-            if let Some(known) = entry.peer_mut(peer) {
-                known.last_seen = Instant::now();
+            if let Some(peer) = entry.slot(role).as_mut() {
+                peer.last_seen = Instant::now();
                 // A router can move a mapping. Follow it rather than keep
                 // handing the other side an address that has stopped working.
-                known.public = from;
+                peer.public = from;
             }
-            introduce(socket, entry, peer);
+            pair_up(rooms, &room, cfg);
+            if let Some(entry) = rooms.get(&room) {
+                introduce(socket, entry, role);
+            }
         }
 
-        ToServer::NeedRelay {
-            room,
-            role,
-            peer,
-            with,
-        } => {
-            let _ = role;
+        ToServer::NeedRelay { room, role } => {
             let Some(entry) = rooms.get_mut(&room) else {
                 return;
             };
-            // The pair is named by whichever of the two is a listener: a host
-            // relays to a listener, never to itself.
-            let listener = if peer.is_host() { with } else { peer };
-            if listener.is_host() || entry.peer(listener).is_none() {
-                return;
+            if !entry.relaying {
+                entry.relaying = true;
+                println!("room {} fell back to relay", room.to_hex());
             }
-            if entry.relaying.insert(listener) {
-                println!(
-                    "room {} is relaying for {}",
-                    room.to_hex(),
-                    listener.to_hex()
-                );
+            if let Some(peer) = entry.slot(role).as_mut() {
+                peer.last_seen = Instant::now();
             }
-            if let Some(known) = entry.peer_mut(peer) {
-                known.last_seen = Instant::now();
+            // Both sides are told, not just the one that asked: relaying is a
+            // property of the pair.
+            for who in [Role::Host, Role::Guest] {
+                if let Some(peer) = entry.peer(who) {
+                    let _ = reply(socket, peer.public, &FromServer::Relaying);
+                }
             }
-            // Both ends of the pair are told, not just the one that asked:
-            // being relayed is a property of the pair, and the other end has no
-            // other way to find out.
-            tell_pair(socket, entry, listener);
         }
 
-        ToServer::Bye { room, role, peer } => {
-            let _ = role;
+        ToServer::Bye { room, role } => {
             if let Some(entry) = rooms.get_mut(&room) {
-                entry.forget(peer);
-                if entry.is_empty() {
+                *entry.slot(role) = None;
+                if role == Role::Guest {
+                    // Gone to its pair room, or gone entirely. Either way the
+                    // next guest gets a mint of its own.
+                    entry.pair = None;
+                    entry.guest_pairs = false;
+                }
+                if entry.is_empty() && !entry.is_pair {
                     rooms.remove(&room);
                 }
             }
@@ -337,98 +285,86 @@ fn handle(
     }
 }
 
-/// Tell a peer who else is here, and tell them about it.
+/// Send a couple that has met in a lobby off to a room of their own.
 ///
-/// A listener only ever needs the host. A host needs every listener, and needs
-/// each one the moment it arrives rather than on its next keepalive a few
-/// seconds later — a join that waits on a timer is a join that feels broken.
-fn introduce(socket: &UdpSocket, room: &Room, asking: PeerId) {
-    let Some(me) = room.peer(asking) else {
-        return;
-    };
-
-    // A listener's whole world is the host; a host's is every listener.
-    let others: Vec<PeerId> = if asking.is_host() {
-        room.guests.keys().copied().collect()
-    } else if room.host.is_some() {
-        vec![PeerId::HOST]
-    } else {
-        Vec::new()
-    };
-
-    if others.is_empty() {
-        let _ = reply(socket, me.public, &FromServer::Waiting);
+/// Minted once per couple and repeated in every introduction until the guest
+/// leaves for it. Only when the guest said it can follow — an older guest is
+/// simply served in the lobby, one at a time, as every guest once was — and
+/// never inside a pair room, which is what stops rooms minting rooms.
+fn pair_up(rooms: &mut HashMap<RoomId, Room>, id: &RoomId, cfg: &Config) {
+    let Some(room) = rooms.get_mut(id) else { return };
+    if room.is_pair
+        || !room.guest_pairs
+        || room.pair.is_some()
+        || room.host.is_none()
+        || room.guest.is_none()
+    {
         return;
     }
+    if rooms.len() >= cfg.max_rooms {
+        return; // full is full; the lobby still works the old way
+    }
 
-    for other_id in others {
-        let Some(other) = room.peer(other_id) else {
-            continue;
-        };
+    static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let minted = RoomId::mint(
+        *id,
+        nanos,
+        MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    );
+
+    rooms.insert(minted, Room::pair_room());
+    // The borrow was given up to insert; the lobby is still where it was.
+    if let Some(room) = rooms.get_mut(id) {
+        room.pair = Some(minted);
+        println!("room {} paired off into {}", id.to_hex(), minted.to_hex());
+    }
+}
+
+/// Tell a peer about the other side, if the other side is here.
+fn introduce(socket: &UdpSocket, room: &Room, asking: Role) {
+    let (Some(me), Some(other)) = (room.peer(asking), room.peer(asking.other())) else {
+        if let Some(me) = room.peer(asking) {
+            let _ = reply(socket, me.public, &FromServer::Waiting);
+        }
+        return;
+    };
+
+    // Both are told, not only the one that asked: a peer that arrived first
+    // learns of the second the moment it turns up, rather than on its next
+    // keepalive a few seconds later.
+    for (to, about, role) in [
+        (me.public, other, asking.other()),
+        (other.public, me, asking),
+    ] {
         let _ = reply(
             socket,
-            me.public,
+            to,
             &FromServer::Peer {
-                role: role_of(other_id),
-                peer: other_id,
-                public: other.public,
-                private: other.private.clone(),
+                role,
+                public: about.public,
+                private: about.private.clone(),
+                pair: room.pair,
             },
         );
-        let _ = reply(
-            socket,
-            other.public,
-            &FromServer::Peer {
-                role: role_of(asking),
-                peer: asking,
-                public: me.public,
-                private: me.private.clone(),
-            },
-        );
+    }
 
-        // A pair already known to need the server is told so again here, so a
-        // peer that restarted does not spend its patience punching at a router
-        // that has already refused once.
-        let listener = if asking.is_host() { other_id } else { asking };
-        if room.relaying.contains(&listener) {
-            tell_pair(socket, room, listener);
+    if room.relaying {
+        for peer in [me, other] {
+            let _ = reply(socket, peer.public, &FromServer::Relaying);
         }
     }
 }
 
-fn role_of(who: PeerId) -> Role {
-    if who.is_host() {
-        Role::Host
-    } else {
-        Role::Guest
-    }
-}
-
-/// Tell both ends of one pair that they are being carried.
-fn tell_pair(socket: &UdpSocket, room: &Room, listener: PeerId) {
-    if let Some(guest) = room.peer(listener) {
-        let _ = reply(
-            socket,
-            guest.public,
-            &FromServer::Relaying { with: PeerId::HOST },
-        );
-    }
-    if let Some(host) = room.host.as_ref() {
-        let _ = reply(
-            socket,
-            host.public,
-            &FromServer::Relaying { with: listener },
-        );
-    }
-}
-
-/// Carry one packet from one peer in a room to another.
+/// Carry one packet to the other side of a room.
 fn relay(
     socket: &UdpSocket,
     cfg: &Config,
     rooms: &mut HashMap<RoomId, Room>,
     id: RoomId,
-    addressee: PeerId,
     payload: &[u8],
     from: SocketAddr,
 ) {
@@ -436,28 +372,15 @@ fn relay(
         return;
     };
 
-    // Only peers already registered in this room may use it as a relay, and
-    // the sender is taken from the address the packet actually came from
-    // rather than from what it claims. Without the first, anybody who learned
-    // a room id could push their bandwidth through here; without the second,
-    // any peer could put words in another's mouth.
-    let Some(sender) = room.named(from) else {
+    // Only the two peers already registered in this room may use it as a
+    // relay. Without this the server would forward for anybody who learned a
+    // room id, which is a bandwidth bill waiting to happen.
+    let sender = [Role::Host, Role::Guest]
+        .into_iter()
+        .find(|r| room.peer(*r).is_some_and(|p| p.public == from));
+    let Some(sender) = sender else {
         return;
     };
-    if sender == addressee {
-        return;
-    }
-
-    // A listener may only ever be carried to the host, and a host only to a
-    // listener it is actually relaying for. Two listeners in one room have no
-    // business talking through this at all.
-    let listener = if sender.is_host() { addressee } else { sender };
-    if listener.is_host() || !room.relaying.contains(&listener) {
-        return;
-    }
-    if !sender.is_host() && !addressee.is_host() {
-        return;
-    }
 
     let allowance = cfg.relay_limit_kbps * 1000 / 8 * room.opened.elapsed().as_secs().max(1);
     if room.relayed_bytes > allowance {
@@ -466,21 +389,18 @@ fn relay(
         return;
     }
 
-    if let Some(peer) = room.peer_mut(sender) {
+    if let Some(peer) = room.slot(sender).as_mut() {
         peer.last_seen = Instant::now();
     }
-    let Some(other) = room.peer(addressee) else {
+    let Some(other) = room.peer(sender.other()) else {
         return;
     };
-    let there = other.public;
 
     let mut out = [0u8; MAX_DATAGRAM];
-    // The sender is written from what was observed, not from what was sent, so
-    // the far end can trust the name it reads.
-    let Ok(len) = rendezvous::wrap_relay(&mut out, id, sender, addressee, payload) else {
+    let Ok(len) = rendezvous::wrap_relay(&mut out, id, payload) else {
         return;
     };
-    if socket.send_to(&out[..len], there).is_ok() {
+    if socket.send_to(&out[..len], other.public).is_ok() {
         room.relayed_bytes += len as u64;
     }
 }
@@ -494,15 +414,24 @@ fn reply(socket: &UdpSocket, to: SocketAddr, message: &FromServer) -> std::io::R
 /// Forget peers that have stopped talking, and rooms that have emptied.
 fn sweep(rooms: &mut HashMap<RoomId, Room>) {
     rooms.retain(|id, room| {
-        for who in room.everybody() {
+        for who in [Role::Host, Role::Guest] {
             let gone = room
                 .peer(who)
                 .is_some_and(|p| p.last_seen.elapsed() > FORGET_AFTER);
             if gone {
-                room.forget(who);
+                *room.slot(who) = None;
+                if who == Role::Guest {
+                    room.pair = None;
+                    room.guest_pairs = false;
+                }
             }
         }
         if room.is_empty() {
+            // A pair room is created empty and arrived at moments later;
+            // sweeping it before anyone could reach it would undo the mint.
+            if room.is_pair && room.opened.elapsed() < FORGET_AFTER {
+                return true;
+            }
             println!("room {} closed", id.to_hex());
             return false;
         }
@@ -515,7 +444,6 @@ fn parse_args() -> Result<Option<Config>, String> {
         port: DEFAULT_PORT,
         max_rooms: 500,
         relay_limit_kbps: 2_000,
-        max_guests: 16,
     };
     let mut args = std::env::args().skip(1);
 
@@ -536,7 +464,6 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--port" | "-p" => cfg.port = value()? as u16,
             "--max-rooms" => cfg.max_rooms = value()? as usize,
             "--relay-limit-kbps" => cfg.relay_limit_kbps = value()?,
-            "--max-guests" => cfg.max_guests = value()? as usize,
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
     }
@@ -549,7 +476,6 @@ rendezvous — introduces two Audio MultiOut machines that cannot address each o
   --port, -p <n>            UDP port to listen on (default 45780)
   --max-rooms <n>           rooms allowed at once (default 500)
   --relay-limit-kbps <n>    per-room relay ceiling (default 2000)
-  --max-guests <n>          listeners allowed in one room (default 16)
   --help, -h
 
 It holds no state on disk and never learns a room key: rooms are identified by

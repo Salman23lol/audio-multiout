@@ -6,6 +6,8 @@ use cpal::{Device, SampleFormat, SupportedStreamConfig};
 
 pub struct Entry {
     pub device: Device,
+    /// Windows' endpoint ID. Survives renames and reboots, unlike the name.
+    pub id: Option<String>,
     pub name: String,
     pub is_default: bool,
 }
@@ -21,12 +23,14 @@ pub fn output_devices() -> Result<Vec<Entry>> {
             .description()
             .map(|d| d.name().to_owned())
             .unwrap_or_else(|_| "<unnamed device>".into());
-        let is_default = match (&default_id, device.id().ok()) {
-            (Some(a), Some(b)) => *a == b,
+        let id = device.id().ok();
+        let is_default = match (&default_id, &id) {
+            (Some(a), Some(b)) => a == b,
             _ => false,
         };
         out.push(Entry {
             device,
+            id: id.map(|i| i.to_string()),
             name,
             is_default,
         });

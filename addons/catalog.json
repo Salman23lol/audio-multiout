@@ -1,0 +1,40 @@
+{
+  "addons": [
+    {
+      "id": "keyboard",
+      "name": "KeyForge",
+      "icon": "keyboard",
+      "description": "The full key remapper: make any key do something else with tap, hold, double-tap and chord triggers, macros, text, per-app rules and layers — with a full on-screen keyboard that lights up as you type. Your old Keyboard Mapper settings move over by themselves."
+    },
+    {
+      "id": "cursors",
+      "name": "Cursor Manager",
+      "icon": "cursors",
+      "description": "Swap the whole pointer set in one click. Preview a pack before you use it, and undo any change."
+    },
+    {
+      "id": "nowplaying",
+      "name": "Now Playing",
+      "icon": "nowplaying",
+      "description": "See what's playing in Spotify, your browser or any media app — with cover art — and control it from a floating island at the top of your screen."
+    },
+    {
+      "id": "mictools",
+      "name": "Mic Tools",
+      "icon": "mictools",
+      "description": "Make your mic sound great: AI noise removal, tone, levelling, gate and limiter with one-tap voice presets, a live signal view, hear-yourself test — and Microphone health that finds every hidden mute in Windows."
+    },
+    {
+      "id": "appvolume",
+      "name": "App Volume",
+      "icon": "appvolume",
+      "description": "A mixer for every app: real app icons and names, live level meters, mute, and boost quiet apps past 100%."
+    },
+    {
+      "id": "rooms",
+      "name": "Network Rooms",
+      "icon": "rooms",
+      "description": "Share what your PC is playing with other PCs on your network, join theirs, and use a soundboard to drop sounds into the room."
+    }
+  ]
+}

@@ -16,7 +16,7 @@ use super::*;
 use ringbuf::HeapRb;
 use ringbuf::traits::Split;
 
-use crate::rendezvous::{FromServer, PeerId, RELAY_OVERHEAD, ToServer, decode, encode};
+use crate::rendezvous::{FromServer, RELAY_OVERHEAD, ToServer, decode, encode};
 
 const RATE: u32 = 48_000;
 const CH: u16 = 2;
@@ -67,44 +67,19 @@ struct Seat {
     private: Vec<SocketAddr>,
 }
 
-/// One room, as the server knows it: a host and however many are listening.
+/// The two ends of one room, as the server knows them.
 #[derive(Default)]
 struct Seats {
     host: Option<Seat>,
-    guests: HashMap<PeerId, Seat>,
+    guest: Option<Seat>,
 }
 
 impl Seats {
-    fn take(&mut self, who: PeerId, seat: Seat) {
-        if who.is_host() {
-            self.host = Some(seat);
-        } else {
-            self.guests.insert(who, seat);
+    fn of(&mut self, role: Role) -> &mut Option<Seat> {
+        match role {
+            Role::Host => &mut self.host,
+            Role::Guest => &mut self.guest,
         }
-    }
-
-    fn seat(&self, who: PeerId) -> Option<&Seat> {
-        if who.is_host() {
-            return self.host.as_ref();
-        }
-        self.guests.get(&who)
-    }
-
-    fn seat_mut(&mut self, who: PeerId) -> Option<&mut Seat> {
-        if who.is_host() {
-            return self.host.as_mut();
-        }
-        self.guests.get_mut(&who)
-    }
-
-    fn named(&self, address: SocketAddr) -> Option<PeerId> {
-        if self.host.as_ref().is_some_and(|s| s.address == address) {
-            return Some(PeerId::HOST);
-        }
-        self.guests
-            .iter()
-            .find(|(_, seat)| seat.address == address)
-            .map(|(id, _)| *id)
     }
 }
 
@@ -162,19 +137,18 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
         let datagram = &buf[..len];
 
         // A packet asked to be forwarded goes to whichever end did not send it.
-        if let Some((room, _, addressee, payload)) = crate::rendezvous::unwrap_relay(datagram) {
+        if let Some((room, payload)) = crate::rendezvous::unwrap_relay(datagram) {
             let Some(seats) = rooms.get(&room.0) else {
                 continue;
             };
-            let Some(sender) = seats.named(from) else {
-                continue;
-            };
-            let Some(seat) = seats.seat(addressee) else {
-                continue;
-            };
-            let mut out = vec![0u8; RELAY_OVERHEAD + payload.len()];
-            if crate::rendezvous::wrap_relay(&mut out, room, sender, addressee, payload).is_ok() {
-                let _ = socket.send_to(&out, seat.address);
+            for seat in [&seats.host, &seats.guest].into_iter().flatten() {
+                if seat.address == from {
+                    continue;
+                }
+                let mut out = vec![0u8; RELAY_OVERHEAD + payload.len()];
+                if crate::rendezvous::wrap_relay(&mut out, room, payload).is_ok() {
+                    let _ = socket.send_to(&out, seat.address);
+                }
             }
             continue;
         }
@@ -183,123 +157,76 @@ fn introduce_forever(socket: UdpSocket, stop: Arc<AtomicBool>) {
             continue;
         };
         match message {
+            // This little server plays the part of one from before pair rooms
+            // existed: whatever a peer says it can do, it is introduced the
+            // old way, in the room it arrived in.
             ToServer::Hello {
                 room,
                 role,
-                peer,
                 private,
+                pairing: _,
             } => {
-                let _ = role;
                 let seats = rooms.entry(room.0).or_default();
-                seats.take(
-                    peer,
-                    Seat {
-                        address: from,
-                        private,
-                    },
-                );
+                *seats.of(role) = Some(Seat {
+                    address: from,
+                    private,
+                });
                 say(&socket, from, &FromServer::Seen { public: from });
-                introduce(&socket, seats, peer);
+                introduce(&socket, seats);
             }
-            ToServer::Keepalive { room, peer, .. } => {
+            ToServer::Keepalive { room, role } => {
                 let seats = rooms.entry(room.0).or_default();
-                if let Some(seat) = seats.seat_mut(peer) {
+                if let Some(seat) = seats.of(role).as_mut() {
                     seat.address = from;
                 }
-                introduce(&socket, seats, peer);
+                introduce(&socket, seats);
             }
-            ToServer::NeedRelay {
-                room, peer, with, ..
-            } => {
+            ToServer::NeedRelay { room, .. } => {
                 let Some(seats) = rooms.get(&room.0) else {
                     continue;
                 };
-                // Relaying is settled per pair, so each end is told the name of
-                // the other rather than merely that something is being carried.
-                let listener = if peer.is_host() { with } else { peer };
-                if let Some(seat) = seats.seat(listener) {
-                    say(
-                        &socket,
-                        seat.address,
-                        &FromServer::Relaying { with: PeerId::HOST },
-                    );
-                }
-                if let Some(host) = seats.host.as_ref() {
-                    say(
-                        &socket,
-                        host.address,
-                        &FromServer::Relaying { with: listener },
-                    );
+                for seat in [&seats.host, &seats.guest].into_iter().flatten() {
+                    say(&socket, seat.address, &FromServer::Relaying);
                 }
             }
-            ToServer::Bye { room, peer, .. } => {
+            ToServer::Bye { room, role } => {
                 if let Some(seats) = rooms.get_mut(&room.0) {
-                    if peer.is_host() {
-                        seats.host = None;
-                    } else {
-                        seats.guests.remove(&peer);
-                    }
+                    *seats.of(role) = None;
                 }
             }
         }
     }
 }
 
-/// Tell a peer who else is here, and tell them about it.
-///
-/// A listener's world is the host; the host's is every listener. Both ends are
-/// told at once, so a host already waiting hears about a listener the moment it
-/// arrives rather than on its next keepalive.
-fn introduce(socket: &UdpSocket, seats: &Seats, asking: PeerId) {
-    let Some(me) = seats.seat(asking) else {
-        return;
-    };
-
-    let others: Vec<PeerId> = if asking.is_host() {
-        seats.guests.keys().copied().collect()
-    } else if seats.host.is_some() {
-        vec![PeerId::HOST]
-    } else {
-        Vec::new()
-    };
-
-    if others.is_empty() {
-        say(socket, me.address, &FromServer::Waiting);
-        return;
-    }
-
-    for other_id in others {
-        let Some(other) = seats.seat(other_id) else {
-            continue;
-        };
-        say(
-            socket,
-            me.address,
-            &FromServer::Peer {
-                role: role_of(other_id),
-                peer: other_id,
-                public: other.address,
-                private: other.private.clone(),
-            },
-        );
-        say(
-            socket,
-            other.address,
-            &FromServer::Peer {
-                role: role_of(asking),
-                peer: asking,
-                public: me.address,
-                private: me.private.clone(),
-            },
-        );
-    }
-}
-
-fn role_of(who: PeerId) -> Role {
-    if who.is_host() {
-        Role::Host
-    } else {
-        Role::Guest
+/// Tell each end about the other, or tell whoever is alone to keep waiting.
+fn introduce(socket: &UdpSocket, seats: &Seats) {
+    match (&seats.host, &seats.guest) {
+        (Some(host), Some(guest)) => {
+            say(
+                socket,
+                host.address,
+                &FromServer::Peer {
+                    role: Role::Guest,
+                    public: guest.address,
+                    private: guest.private.clone(),
+                    pair: None,
+                },
+            );
+            say(
+                socket,
+                guest.address,
+                &FromServer::Peer {
+                    role: Role::Host,
+                    public: host.address,
+                    private: host.private.clone(),
+                    pair: None,
+                },
+            );
+        }
+        (Some(alone), None) | (None, Some(alone)) => {
+            say(socket, alone.address, &FromServer::Waiting)
+        }
+        (None, None) => {}
     }
 }
 
@@ -328,14 +255,11 @@ impl Guest {
         let (sink, inbox) = wire::inbox();
         let rendezvous = Rendezvous::start(
             Arc::new(socket),
-            nat::Membership {
-                server,
-                room: RoomId::of(key),
-                role: Role::Guest,
-                me: PeerId::generate().expect("randomness"),
-                token: PunchToken::of(key),
-                private,
-            },
+            server,
+            RoomId::of(key),
+            Role::Guest,
+            PunchToken::of(key),
+            private,
             sink,
         )
         .expect("the guest should register");
@@ -352,24 +276,13 @@ impl Guest {
             .rendezvous
             .wait_for_peer(Duration::from_secs(10))
             .expect("the server should not refuse")
-            .unwrap_or_else(|| {
-                panic!(
-                    "the server never introduced the host; the guest got as far as {:?}",
-                    self.rendezvous.status()
-                )
-            });
+            .expect("the server never introduced the host");
         self.rendezvous.punch(&peer, Duration::from_secs(3));
-        let session = wire::handshake_initiator(
-            &self.rendezvous,
-            &self.inbox,
-            PeerId::HOST,
-            key,
-            Duration::from_secs(10),
-        )
-        .expect("the host should answer the handshake");
+        let session =
+            wire::handshake_initiator(&self.rendezvous, &self.inbox, key, Duration::from_secs(10))
+                .expect("the host should answer the handshake");
         self.link = Some(Arc::new(wire::Link::new(
             Arc::clone(&self.rendezvous),
-            PeerId::HOST,
             session,
         )));
     }
@@ -395,7 +308,7 @@ impl Guest {
             let _ = self.link().send_control(request);
             let asked = Instant::now();
             while asked.elapsed() < wire::RETRY_EVERY {
-                if let Some((_, Incoming::Control { counter, body })) =
+                if let Some(Incoming::Control { counter, body }) =
                     self.inbox.recv(Duration::from_millis(50))
                     && let Ok(response) = self.link().open_control::<Response>(counter, &body)
                     && want(&response)
@@ -416,7 +329,7 @@ impl Guest {
     fn hears_audio(&self, session: u64, patience: Duration) -> bool {
         let deadline = Instant::now() + patience;
         while Instant::now() < deadline {
-            if let Some((_, Incoming::Audio(packet))) = self.inbox.recv(Duration::from_millis(100))
+            if let Some(Incoming::Audio(packet)) = self.inbox.recv(Duration::from_millis(100))
                 && let Ok(header) = protocol::decode_header(&packet)
                 && header.session == session
             {
@@ -676,184 +589,4 @@ fn closing_the_remote_half_drops_the_receiver_it_let_in() {
     assert!(!shut.enabled);
     assert_eq!(shut.state, "off");
     assert!(shut.peer.is_none());
-}
-
-/* ----------------------------------------------------- more than one -- */
-
-/// Bring a second listener into a room that already has one.
-fn another_listener(server: &FakeServer, key: &RoomKey, name: &str) -> (Guest, u64) {
-    let mut guest = Guest::arrive(server.address(), key);
-    guest.connect(key);
-    let answer = guest.ask(&joining(name), Duration::from_secs(10), |r| {
-        matches!(r, Response::Joined { .. })
-    });
-    let Some(Response::Joined { session, .. }) = answer else {
-        panic!("the host never let {name} in");
-    };
-    (guest, session)
-}
-
-#[test]
-fn several_listeners_from_outside_are_admitted_at_once() {
-    // The thing the whole naming exercise was for. A room used to hold one
-    // peer from outside, and the second to arrive took the first one's place
-    // at the rendezvous without either of them being told.
-    let server = FakeServer::start();
-    let key = a_key();
-    let (room, _prod, _first, first_session) =
-        a_room_and_a_remote_receiver(&server, &key, "Kitchen");
-    let (_second, second_session) = another_listener(&server, &key, "Garage");
-    let (_third, third_session) = another_listener(&server, &key, "Shed");
-
-    wait_for("all three to be listed", Duration::from_secs(5), || {
-        room.status().receivers.len() == 3
-    });
-
-    let listed: Vec<String> = room
-        .status()
-        .receivers
-        .into_iter()
-        .map(|receiver| receiver.name)
-        .collect();
-    for name in ["Kitchen", "Garage", "Shed"] {
-        assert!(listed.iter().any(|had| had == name), "{name} is missing");
-    }
-
-    // Each has a session of its own, so one listener's packets are unreadable
-    // to the others even though they arrive on the same socket.
-    assert_ne!(first_session, second_session);
-    assert_ne!(second_session, third_session);
-    assert_ne!(first_session, third_session);
-}
-
-#[test]
-fn every_listener_hears_the_room() {
-    // Being admitted is not the same as being fed. The audio thread sends to
-    // each of them separately, down a link sealed for that listener alone.
-    let server = FakeServer::start();
-    let key = a_key();
-    let (_room, _prod, first, first_session) =
-        a_room_and_a_remote_receiver(&server, &key, "Kitchen");
-    let (second, second_session) = another_listener(&server, &key, "Garage");
-
-    assert!(
-        first.hears_audio(first_session, Duration::from_secs(5)),
-        "the first listener heard nothing"
-    );
-    assert!(
-        second.hears_audio(second_session, Duration::from_secs(5)),
-        "the second listener heard nothing"
-    );
-}
-
-#[test]
-fn removing_one_listener_leaves_the_others_playing() {
-    // With one listener, removing it and closing the room were the same thing.
-    // With several they are not, and confusing them would silence a room
-    // because somebody else was asked to leave.
-    let server = FakeServer::start();
-    let key = a_key();
-    let (room, _prod, _first, _first_session) =
-        a_room_and_a_remote_receiver(&server, &key, "Kitchen");
-    let (second, second_session) = another_listener(&server, &key, "Garage");
-
-    wait_for("both to be listed", Duration::from_secs(5), || {
-        room.status().receivers.len() == 2
-    });
-    let kitchen = room
-        .status()
-        .receivers
-        .into_iter()
-        .find(|receiver| receiver.name == "Kitchen")
-        .expect("the kitchen should be listed");
-
-    assert!(room.remove(kitchen.id));
-    wait_for("the kitchen to go", Duration::from_secs(5), || {
-        room.status().receivers.len() == 1
-    });
-    assert_eq!(room.status().receivers[0].name, "Garage");
-
-    // And the one that stayed is still being fed.
-    assert!(
-        second.hears_audio(second_session, Duration::from_secs(5)),
-        "removing one listener stopped the audio to another"
-    );
-}
-
-#[test]
-fn a_removed_listener_is_refused_while_the_others_carry_on() {
-    let server = FakeServer::start();
-    let key = a_key();
-    let (room, _prod, removed, _) = a_room_and_a_remote_receiver(&server, &key, "Kitchen");
-    let (_staying, _) = another_listener(&server, &key, "Garage");
-
-    wait_for("both to be listed", Duration::from_secs(5), || {
-        room.status().receivers.len() == 2
-    });
-    let kitchen = room
-        .status()
-        .receivers
-        .into_iter()
-        .find(|receiver| receiver.name == "Kitchen")
-        .expect("the kitchen should be listed");
-    assert!(room.remove(kitchen.id));
-
-    let refusal = removed.ask(&joining("Kitchen"), Duration::from_secs(5), |r| {
-        matches!(r, Response::Refused { .. })
-    });
-    let Some(Response::Refused { reason }) = refusal else {
-        panic!("a removed listener was let back in");
-    };
-    assert!(reason.contains("removed"), "unexpected refusal: {reason}");
-
-    // The other one is untouched by any of it.
-    wait_for(
-        "the garage to be the only one",
-        Duration::from_secs(5),
-        || {
-            let listed = room.status().receivers;
-            listed.len() == 1 && listed[0].name == "Garage"
-        },
-    );
-}
-
-#[test]
-fn one_listener_leaving_does_not_disturb_the_rest() {
-    let server = FakeServer::start();
-    let key = a_key();
-    let (room, _prod, leaving, _) = a_room_and_a_remote_receiver(&server, &key, "Kitchen");
-    let (staying, staying_session) = another_listener(&server, &key, "Garage");
-
-    wait_for("both to be listed", Duration::from_secs(5), || {
-        room.status().receivers.len() == 2
-    });
-
-    leaving.tell(&Request::Leave);
-    wait_for("the kitchen to go", Duration::from_secs(5), || {
-        let listed = room.status().receivers;
-        listed.len() == 1 && listed[0].name == "Garage"
-    });
-
-    assert!(
-        staying.hears_audio(staying_session, Duration::from_secs(5)),
-        "one listener leaving stopped the audio to another"
-    );
-}
-
-#[test]
-fn the_status_counts_listeners_rather_than_naming_them_all() {
-    // One is worth naming. Several are a number: a status line is read at a
-    // glance, and the receivers panel below has every name in it anyway.
-    let server = FakeServer::start();
-    let key = a_key();
-    let (room, _prod, _first, _) = a_room_and_a_remote_receiver(&server, &key, "Kitchen");
-    wait_for("the first to show by name", Duration::from_secs(5), || {
-        room.remote().peer.as_deref() == Some("Kitchen")
-    });
-
-    let (_second, _) = another_listener(&server, &key, "Garage");
-    wait_for("the count to show instead", Duration::from_secs(5), || {
-        room.remote().peer.as_deref() == Some("2 listening")
-    });
-    assert_eq!(room.remote().state, "connected");
 }
