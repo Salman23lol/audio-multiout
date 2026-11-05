@@ -418,6 +418,11 @@ pub fn reveal_path(path: String) -> Result<(), String> {
     } else {
         cmd.arg("/select,").arg(&p);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::update::CREATE_NO_WINDOW);
+    }
     // Explorer returns a non-zero exit code even when it succeeds, so only
     // failing to launch it at all counts as an error.
     cmd.spawn()

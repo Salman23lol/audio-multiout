@@ -496,6 +496,19 @@ pub(crate) fn sha_header(headers: &str) -> Option<String> {
         .rfind(|h| is_sha256(h))
 }
 
+/// Upper bound for an installer download (bytes); also passed to curl.
+const MAX_DOWNLOAD_BYTES: u64 = 600_000_000;
+
+/// Pick the checksum a download must match: the header and the feed, when
+/// both are present, must agree; with neither there is nothing to trust.
+fn choose_checksum(header: Option<String>, feed: Option<String>) -> Result<String, String> {
+    match (header, feed) {
+        (Some(h), Some(f)) if h != f => Err("the update server gave two different checksums".into()),
+        (Some(h), _) | (None, Some(h)) => Ok(h),
+        (None, None) => Err("the update server stated no checksum for the download".into()),
+    }
+}
+
 /// Where an update stands, for the page's progress UI.
 #[derive(Clone, Serialize)]
 pub struct Progress {
@@ -535,6 +548,9 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         }
         check.latest.as_ref().and_then(|r| r.download.clone()).ok_or("that release has no installer attached to download")?
     };
+    if asset.size > MAX_DOWNLOAD_BYTES {
+        return Err("that installer is larger than expected, so it was not downloaded".into());
+    }
     if !is_our_download(&asset.url) {
         return Err("that download address is not one of this app's releases".into());
     }
@@ -570,15 +586,11 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
             let _ = std::fs::remove_file(&file);
             return fail(format!("the download is {got} bytes but should be {} — it was cut short", asset.size));
         }
-        let want = match (header, asset.sha256.clone()) {
-            (Some(h), Some(f)) if h != f => { let _ = std::fs::remove_file(&file); return fail("the update server gave two different checksums".into()) }
-            (Some(h), _) | (None, Some(h)) => h,
-            (None, None) => { let _ = std::fs::remove_file(&file); return fail("the update server stated no checksum for the download".into()) }
-        };
+        let want = match choose_checksum(header, asset.sha256.clone()) { Ok(w) => w, Err(e) => { let _ = std::fs::remove_file(&file); return fail(e) } };
         match sha256_of(&file) {
             Ok(have) if have.eq_ignore_ascii_case(&want) => {}
             Ok(_) => { let _ = std::fs::remove_file(&file); return fail("the download does not match the published checksum".into()) }
-            Err(e) => return fail(e),
+            Err(e) => { let _ = std::fs::remove_file(&file); return fail(e) }
         }
         *READY.lock().unwrap() = Some(file.clone());
         handle.state::<crate::appinfo::AppInfo>().record("app", format!("Update {} downloaded and verified", version.clone().unwrap_or_default()));
@@ -628,6 +640,8 @@ pub(crate) fn fetch_to(url: &str, to: &std::path::Path) -> Result<Option<String>
         "--ssl-revoke-best-effort",
         "--max-time",
         "600",
+        "--max-filesize",
+        "600000000",
         "-A",
         USER_AGENT,
         "-D",
@@ -746,7 +760,7 @@ fn open(_target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FEED_BASE, download_url, is_our_download, newer_than, sha256_of, sha_header, to_release,
+        FEED_BASE, choose_checksum, download_url, is_our_download, newer_than, sha256_of, sha_header, to_release,
     };
 
     #[test]
@@ -875,6 +889,15 @@ mod tests {
         ] {
             assert!(!is_our_download(url), "accepted {url}");
         }
+    }
+
+    #[test]
+    fn checksum_choice_requires_agreement_and_presence() {
+        let a = Some("aa".to_string());
+        assert_eq!(choose_checksum(a.clone(), a.clone()).unwrap(), "aa");
+        assert_eq!(choose_checksum(None, a.clone()).unwrap(), "aa");
+        assert!(choose_checksum(a, Some("bb".into())).is_err());
+        assert!(choose_checksum(None, None).is_err());
     }
 
     #[test]
