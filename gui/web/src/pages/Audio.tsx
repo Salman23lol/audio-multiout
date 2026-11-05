@@ -1,7 +1,7 @@
-import { AnimatePresence, motion } from "motion/react";
+﻿import { AnimatePresence, motion } from "motion/react";
 import { ChevronDown, Info, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, errText, on, type Device, type Level } from "../lib/api";
+import { api, errText, on, type CableHealth, type Device, type Level } from "../lib/api";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
 import { DeviceIcon } from "../ui/DeviceIcon";
@@ -11,33 +11,55 @@ import { Button, Card, Fade, Meter, PageHead, Pill, Select, Slider, Switch, cx }
 function CableSetup() {
   const { devices, refresh, toast } = useStore();
   const [busy, setBusy] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [health, setHealth] = useState<CableHealth | null>(null);
   useEffect(() => on<string>("cable-stage", setBusy), []);
-  if (devices.some((d) => d.is_cable)) return null;
+  const hasCable = devices.some((d) => d.is_cable);
+  useEffect(() => {
+    if (hasCable) { setHealth("ready"); return; }
+    api.virtualInput().then((v) => setHealth(v.health)).catch(() => setHealth("not_installed"));
+  }, [hasCable, busy]);
+  if (hasCable && !failure) return null;
   const labels: Record<string, string> = { downloading: "Downloading the driver…", extracting: "Unpacking…", installing: "Installing — approve the Windows prompt…", waiting: "Waiting for Windows to show the new device…", done: "Done" };
   const install = async () => {
     setBusy("downloading");
+    setFailure(null);
     try {
       const name = await api.installCable();
       toast(`Virtual cable ready: ${name}`, "good");
     } catch (e) {
-      toast(errText(e), "bad");
+      setFailure(errText(e));
     } finally {
       setBusy(null);
       await refresh();
     }
   };
+  const disabled = health === "disabled";
+  const state = busy ? "installing" : failure ? "failed" : disabled ? "disabled" : "missing";
+  const title = { installing: "Installing the virtual cable…", failed: "Virtual cable setup did not finish", disabled: "Virtual cable is installed but turned off", missing: "Set up your virtual cable" }[state];
+  const body = {
+    installing: labels[busy ?? ""] ?? busy ?? "",
+    failed: failure ?? "",
+    disabled: "Windows knows about the cable but it is disabled or not visible as a playback device. In Sound settings, open More sound settings → Playback, right-click empty space, tick “Show disabled devices”, then enable CABLE Input.",
+    missing: "Audio Chill needs a free virtual audio cable (VB-CABLE) to capture sound on a PC with a single output. Installing takes about a minute and asks for administrator permission.",
+  }[state];
   return (
     <Card className="p-5 mb-5 flex flex-wrap items-center gap-4">
-      <div className="min-w-0 flex-1">
-        <div className="font-display text-lg">Set up your virtual cable</div>
-        <div className="text-sm text-ink-3 mt-1">Audio Chill needs a free virtual audio cable (VB-CABLE) to capture sound on a PC with a single output. {busy ? labels[busy] ?? busy : "Installing it takes about a minute and asks for administrator permission."}</div>
+      <div className="min-w-0 flex-1" role="status" aria-live="polite">
+        <div className={cx("font-display text-lg", state === "failed" && "text-bad")}>{title}</div>
+        <div className="text-sm text-ink-3 mt-1">{body}</div>
+        {state === "failed" && <div className="text-xs text-ink-3 mt-1">If it keeps failing, use “Get it manually”, or restart Windows if the driver was installed.</div>}
+        {state === "installing" && <div className="mt-2 h-1.5 rounded-full bg-ink-3/20 overflow-hidden" role="progressbar" aria-label="Installing virtual cable"><div className="h-full w-1/3 bg-accent-2 animate-pulse" /></div>}
       </div>
-      <Button tone="ghost" disabled={busy !== null} onClick={() => api.openCableDownload()}>Get it manually</Button>
-      <Button tone="primary" disabled={busy !== null} onClick={install}>{busy ? "Installing…" : "Install virtual cable"}</Button>
+      {(state === "missing" || state === "failed") && <Button tone="ghost" onClick={() => api.openCableDownload()}>Get it manually</Button>}
+      {state === "disabled" ? (
+        <Button tone="primary" onClick={() => api.openOutputSettings()}>Open sound settings</Button>
+      ) : (
+        <Button tone="primary" disabled={busy !== null} onClick={install}>{busy ? "Installing…" : state === "failed" ? "Retry" : "Install virtual cable"}</Button>
+      )}
     </Card>
   );
 }
-
 export function Audio() {
   const { devices, status, settings, run, loaded } = useStore();
   const playing = Boolean(status?.running);

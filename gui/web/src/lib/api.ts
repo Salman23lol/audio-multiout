@@ -1,8 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+﻿import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /* Shapes returned by the Rust commands (gui/src-tauri/src). */
 
+export type CableHealth = "not_installed" | "disabled" | "ready";
+export type VirtualInput = { cables: string[]; inactive_cables: string[]; health: CableHealth; cable_is_default: boolean; default_output: string | null };
 export type Device = { index: number; name: string; is_default: boolean; detail: string; is_cable: boolean };
 export type Level = {
   name: string; gain_pct: number; muted: boolean; delay_ms: number; detail: string;
@@ -128,6 +130,7 @@ export const api = {
   addonsSetEnabled: (id: string, on: boolean) => call<AddonView[]>("addons_set_enabled", { id, on }),
   addonCall: <T = unknown>(id: string, method: string, params?: unknown) => call<T>("addon_call", { id, method, params: params ?? null }),
 
+  virtualInput: () => call<VirtualInput>("virtual_input"),
   installCable: () => call<string>("install_cable"),
   uninstallCable: () => call<void>("uninstall_cable"),
   openCableDownload: () => call<void>("open_cable_download"),
