@@ -1,10 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+﻿import { useEffect, useRef, useState } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { api, errText, type Settings } from "../lib/api";
 import { setPrefs, usePrefs, type Font } from "../lib/prefs";
 import { useStore } from "../lib/store";
 import { Button, Card, PageHead, Row, Segmented, Slider, Switch, cx } from "../ui/kit";
 import { Uninstall } from "../ui/Uninstall";
+import { ask } from "../ui/Dialog";
+
+function Head({ title, desc, onReset }: { title: string; desc: string; onReset?: () => void }) {
+  return (
+    <div className="mb-3 flex items-start justify-between gap-3">
+      <div>
+        <h2 className="text-xl">{title}</h2>
+        <p className="text-sm text-ink-3">{desc}</p>
+      </div>
+      {onReset && <Button tone="ghost" size="sm" onClick={onReset}>Reset to defaults</Button>}
+    </div>
+  );
+}
 
 export function SettingsPage() {
   const { settings, setSettings, toast, run } = useStore();
@@ -17,12 +30,22 @@ export function SettingsPage() {
     try { setSettings(await api.setSettings(next)); } catch (e) { toast(errText(e), "bad"); }
   };
 
+  const reset = async (what: string, apply: () => Promise<void>) => {
+    if (!(await ask({ title: `Reset ${what} to defaults?`, body: "Only the settings in this section change. Your profiles and devices are not touched.", ok: "Reset" }))) return;
+    try { await apply(); toast(`${what} reset`, "good"); } catch (e) { toast(errText(e), "bad"); }
+  };
+  const resetLook = () => reset("Look", async () => setPrefs({ mode: "system", font: "metrophobic" }));
+  const resetStartup = () => reset("Startup", async () => {
+    setSettings(await api.setSettings({ ...settings, start_with_windows: false, start_hidden: false, auto_mirror: false, auto_attach: false, check_updates: true }));
+  });
+  const resetBuffer = () => reset("Audio buffer", async () => { setSettings(await api.setLatency(80)); });
+
   return (
     <div>
       <PageHead title="Settings" sub="How the app looks, starts and behaves in the background." />
       <div className="grid gap-5 lg:grid-cols-2 items-start">
         <Card className="p-6">
-          <h2 className="text-xl mb-4">Look</h2>
+          <Head title="Look" desc="Colours and lettering. Changes apply straight away." onReset={resetLook} />
           <div className="text-sm text-ink-2 mb-2">Appearance</div>
           <Segmented value={p.mode} onChange={(mode) => setPrefs({ mode })} options={[
             { value: "system", label: <><Monitor className="size-4" />System</> },
@@ -37,7 +60,7 @@ export function SettingsPage() {
         </Card>
 
         <Card className="p-6">
-          <h2 className="text-xl mb-2">Startup</h2>
+          <Head title="Startup" desc="What happens when Windows starts and when the app opens." onReset={resetStartup} />
           <Row title="Start with Windows" sub="Launch quietly when you sign in.">
             <Switch label="Start with Windows" on={settings.start_with_windows} onChange={(v) => put({ start_with_windows: v })} />
           </Row>
@@ -56,7 +79,7 @@ export function SettingsPage() {
         </Card>
 
         <Card className="p-6">
-          <h2 className="text-xl mb-2">Shortcuts</h2>
+          <Head title="Shortcuts" desc="Keys that work from anywhere in Windows. Click one, then press the new keys." />
           <ShortcutRow what="toggle" title="Show or hide the window" sub="Works from anywhere in Windows." value={settings.toggle_hotkey} />
           <ShortcutRow what="volume-up" title="Every output louder" sub="Raises all outputs together." value={settings.page_hotkeys["volume-up"] ?? ""} />
           <ShortcutRow what="volume-down" title="Every output quieter" sub="Lowers all outputs together." value={settings.page_hotkeys["volume-down"] ?? ""} />
@@ -64,8 +87,8 @@ export function SettingsPage() {
         </Card>
 
         <Card className="p-6">
-          <h2 className="text-xl mb-2">Audio buffer</h2>
-          <p className="text-sm text-ink-3 mb-4">Lower keeps devices tighter in sync; higher is safer against crackles. Applies next time audio starts.</p>
+          <Head title="Audio buffer" desc="A buffer is a short wait that gives audio time to arrive smoothly." onReset={resetBuffer} />
+          <p className="text-sm text-ink-3 mb-4">Lower keeps devices tighter in sync; higher is safer against crackles. Applies next time audio starts. For devices that still drift apart, use the sync helper on the Audio page; it measures each output and adds delay so they line up. Headroom (volume left below the loudest point) is handled by the equaliser page.</p>
           <BufferSlider value={settings.latency_ms} />
           <div className="mt-5 flex gap-2">
             <Button tone="ghost" size="sm" onClick={() => run(api.openAudioLog())}>Open log file</Button>
@@ -143,3 +166,4 @@ function ShortcutRow({ what, title, value, sub }: { what: string; title: string;
     </Row>
   );
 }
+

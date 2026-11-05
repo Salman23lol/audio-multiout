@@ -1,5 +1,5 @@
-import { motion } from "motion/react";
-import { Download, ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
+﻿import { motion } from "motion/react";
+import { ClipboardCopy, Download, ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Logo } from "../App";
 import { api, errText, type Stats } from "../lib/api";
@@ -23,6 +23,16 @@ export function About() {
   }, []);
 
   const open = (what: string) => { Promise.resolve().then(() => api.openLink(what)).catch((e) => toast(errText(e), "bad")); };
+
+  const copyDiag = async () => {
+    try {
+      const [devs, vin] = await Promise.all([api.listDevices(), api.virtualInput()]);
+      const text = [`Audio Chill ${stats?.version ?? "unknown"}`, `OS: ${navigator.userAgent.match(/Windows NT [\d.]+/)?.[0] ?? navigator.platform}`,
+        `Output devices: ${devs.length}`, `Virtual cable: ${vin.health}`].join("\n");
+      await navigator.clipboard.writeText(text);
+      toast("Diagnostics copied", "good");
+    } catch (e) { toast(errText(e), "bad"); }
+  };
 
   const check = async () => {
     setChecking(true);
@@ -54,6 +64,7 @@ export function About() {
           <div className="relative flex flex-wrap gap-2 mt-6">
             <Button tone="ghost" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => open("releases")}>Release notes</Button>
             <Button tone="ghost" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => open("report")}>Report a problem</Button>
+            <Button tone="ghost" size="sm" icon={<ClipboardCopy className="size-4" />} onClick={copyDiag}>Copy diagnostics</Button>
           </div>
         </Card>
 
@@ -109,3 +120,4 @@ function Stat({ label, value }: { label: string; value: string }) {
     </div>
   );
 }
+

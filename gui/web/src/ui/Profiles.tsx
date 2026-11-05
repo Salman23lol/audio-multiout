@@ -1,9 +1,10 @@
-import { AnimatePresence, motion } from "motion/react";
+﻿import { AnimatePresence, motion } from "motion/react";
 import { Check, Plus, Trash2, Wand2, X } from "lucide-react";
 import { useState } from "react";
 import { api, errText, type AudioProfile } from "../lib/api";
 import { prettyName } from "../lib/audio";
 import { useStore } from "../lib/store";
+import { ask } from "./Dialog";
 import { Button, Card, Switch, cx, spring } from "./kit";
 
 const ICONS = ["🎧", "🎮", "🎬", "🎵", "💼", "🌙", "🔊", "📞"];
@@ -42,7 +43,8 @@ export function Profiles() {
                 className={cx("relative group rounded-[18px] p-4 border-2 cursor-pointer transition-colors", on ? "border-accent bg-accent-soft" : "border-transparent bg-paper-2 hover:border-rule", "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus")}
                 onClick={() => !on && go(api.profileApply(p.name), `${p.name} is on`)}
                 role="button" tabIndex={0} aria-pressed={on} aria-label={`${p.name}${on ? " (active)" : ""}`}
-                onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); if (!on) go(api.profileApply(p.name), `${p.name} is on`); } }}>
+                onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === "Delete") { e.preventDefault(); ask({ title: `Delete "${p.name}"?`, body: "The profile is removed. Your current audio setup is not changed.", ok: "Delete", danger: true }).then((y) => { if (y) void go(api.profileDelete(p.name), `${p.name} deleted`); }); return; }
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); if (!on) go(api.profileApply(p.name), `${p.name} is on`); } }}>
                 <div className="flex items-start gap-3">
                   <span className="text-2xl leading-none">{p.icon || "🎧"}</span>
                   <div className="min-w-0 flex-1">
@@ -64,14 +66,40 @@ export function Profiles() {
   );
 }
 
+function uniqueName(base: string, taken: string[]) {
+  let n = `${base} copy`.slice(0, 32), i = 2;
+  while (taken.includes(n)) n = `${base.slice(0, 26)} copy ${i++}`;
+  return n;
+}
+
 function Editor({ initial, close }: { initial: AudioProfile | null; close: () => void }) {
   const { setSettings, toast } = useStore();
   const [name, setName] = useState(initial?.name ?? "");
   const [icon, setIcon] = useState(initial?.icon || "🎧");
   const [apps, setApps] = useState((initial?.apps ?? []).join(", "));
   const list = () => apps.split(/[,\s]+/).map((a) => a.trim()).filter(Boolean).map((a) => (a.includes(".") ? a : a + ".exe"));
+  const { settings } = useStore();
+  const taken = (settings?.profiles ?? []).map((p) => p.name);
+  const del = async () => {
+    if (!initial) return;
+    if (!(await ask({ title: `Delete "${initial.name}"?`, body: "The profile is removed. Your current audio setup is not changed.", ok: "Delete", danger: true }))) return;
+    try { setSettings(await api.profileDelete(initial.name)); close(); } catch (e) { toast(errText(e), "bad"); }
+  };
+  /** Copies via the existing API: apply the profile, then save that setup under the new name. */
+  const copyAs = async (newName: string, dropOld: boolean) => {
+    if (!initial) return;
+    try {
+      await api.profileApply(initial.name);
+      let s = await api.profileSave(newName, icon, list());
+      if (dropOld) s = await api.profileDelete(initial.name);
+      setSettings(s);
+      toast(dropOld ? `Renamed to "${newName}"` : `Duplicated as "${newName}"`, "good");
+      close();
+    } catch (e) { toast(errText(e), "bad"); }
+  };
   const save = async () => {
     try {
+      if (initial && initial.name !== name.trim() && !taken.includes(name.trim())) return copyAs(name.trim(), true);
       if (initial && initial.name === name.trim()) setSettings(await api.profileSetApps(initial.name, list(), icon));
       else setSettings(await api.profileSave(name, icon, list()));
       toast(initial ? "Profile saved" : `Saved “${name.trim()}” from your current setup`, "good");
@@ -100,9 +128,10 @@ function Editor({ initial, close }: { initial: AudioProfile | null; close: () =>
           className="h-11 w-full rounded-pill bg-paper-2 px-4 outline-none focus-visible:ring-2 ring-focus" />
         <div className="flex items-center gap-2 mt-7">
           {initial && (
-            <Button tone="danger" icon={<Trash2 className="size-4" />} onClick={async () => { try { setSettings(await api.profileDelete(initial.name)); close(); } catch (e) { toast(errText(e), "bad"); } }}>Delete</Button>
+            <Button tone="danger" icon={<Trash2 className="size-4" />} onClick={del}>Delete</Button>
           )}
           <span className="flex-1" />
+          {initial && <Button tone="ghost" onClick={() => copyAs(uniqueName(initial.name, taken), false)}>Duplicate</Button>}
           {initial && <Button tone="ghost" onClick={async () => { try { setSettings(await api.profileSave(initial.name, icon, list())); toast("Updated with your current setup", "good"); close(); } catch (e) { toast(errText(e), "bad"); } }}>Update from current</Button>}
           <Button tone="primary" disabled={!name.trim()} onClick={save}>Save</Button>
         </div>
@@ -110,3 +139,5 @@ function Editor({ initial, close }: { initial: AudioProfile | null; close: () =>
     </motion.div>
   );
 }
+
+

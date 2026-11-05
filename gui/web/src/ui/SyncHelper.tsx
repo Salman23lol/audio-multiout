@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+﻿import { useEffect, useState } from "react";
 import { Timer } from "lucide-react";
 import { api, errText } from "../lib/api";
 import { prettyName } from "../lib/audio";
@@ -11,6 +11,7 @@ export function SyncHelper({ count }: { count: number }) {
   const [mics, setMics] = useState<string[]>([]);
   const [mic, setMic] = useState("");
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
   const [res, setRes] = useState<{ device: string; latency_ms: number; delay_ms: number }[] | null>(null);
   useEffect(() => { api.listMicrophones().then((m) => { setMics(m); setMic(m.find((x) => !/cable/i.test(x)) ?? m[0] ?? ""); }).catch((e) => toast(errText(e), "bad")); }, []);
   if (count < 2) return null;
@@ -24,13 +25,25 @@ export function SyncHelper({ count }: { count: number }) {
         </div>
         <Select label="Microphone" value={mic} onChange={setMic} options={mics.map((m) => ({ value: m, label: m }))} />
         <Button tone="primary" busy={busy} disabled={!mic} onClick={async () => {
-          setBusy(true); setRes(null);
+          setBusy(true); setRes(null); setErr(null);
           try { const r = await api.syncOutputs(mic); setRes(r); toast("Outputs lined up", "good"); await refresh(); }
-          catch (e) { toast(errText(e), "bad"); }
+          catch (e) { setErr(errText(e)); toast(errText(e), "bad"); }
           setBusy(false);
         }}>{busy ? "Listening…" : "Line up"}</Button>
       </div>
-      {res && (
+      {busy && (
+        <div className="mt-5" role="status">
+          <div className="h-1.5 rounded-full bg-ink-3/20 overflow-hidden" role="progressbar" aria-label="Measuring outputs"><div className="h-full w-1/3 bg-accent-2 animate-pulse" /></div>
+          <p className="text-sm text-ink-3 mt-2">Measuring {count} outputs, about 5 seconds each. Keep the room quiet and do not change the volume.</p>
+        </div>
+      )}
+      {err && !busy && (
+        <div className="mt-5 text-sm text-bad" role="alert">
+          Could not line up the outputs: {err}. Check that the microphone is plugged in and not muted, then try again.
+        </div>
+      )}
+      {res && res.length === 0 && !busy && <p className="mt-5 text-sm text-warn">No outputs were measured. Make sure audio is running to at least two devices.</p>}
+      {res && res.length > 0 && (
         <div className="grid gap-1.5 mt-5">
           {res.map((r) => (
             <div key={r.device} className="flex items-center gap-3 text-sm">
@@ -44,3 +57,4 @@ export function SyncHelper({ count }: { count: number }) {
     </Card>
   );
 }
+
