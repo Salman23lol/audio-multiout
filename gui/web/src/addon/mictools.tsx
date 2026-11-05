@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity, AlertTriangle, ArrowRight, AudioWaveform, Cable, CheckCircle2, CircleDot, Ear, ExternalLink, Headphones,
@@ -31,17 +31,34 @@ const PRESETS: Record<string, { why: string; set: Partial<Cfg> }> = {
 
 type Tab = "voice" | "health" | "setup";
 
+/* Live status lives outside React state so a poll tick re-renders only the meters that read it. */
+let statusNow: St | null = null;
+const statusSubs = new Set<() => void>();
+const setStatus = (s: St) => { statusNow = s; statusSubs.forEach((f) => f()); };
+const subStatus = (f: () => void) => { statusSubs.add(f); return () => { statusSubs.delete(f); }; };
+const useStatus = () => useSyncExternalStore(subStatus, () => statusNow);
+
 function MicTools() {
   const [cfg, setCfg] = useState<Cfg | null>(null);
-  const [st, setSt] = useState<St | null>(null);
   const [dev, setDev] = useState<{ mics: string[]; outputs: string[] }>({ mics: [], outputs: [] });
   const [tab, setTab] = useState<Tab>("voice");
   const t = useRef<number | undefined>(undefined);
+  const fast = useRef(true);
+  fast.current = tab === "voice";
   useEffect(() => {
     call<Cfg>("config").then(setCfg).catch((e) => toast(String(e), "bad"));
     call<{ mics: string[]; outputs: string[] }>("devices").then(setDev).catch((e) => toast(String(e), "bad"));
-    const i = setInterval(() => { if (!document.hidden) call<St>("status").then(setSt).catch(() => {}); }, 80);
-    return () => clearInterval(i);
+    // adaptive poll: ~120ms while live meters are visible, 1.2s otherwise, idle while the window is hidden
+    let stop = false; let timer: number | undefined;
+    const tick = () => {
+      const next = () => { if (!stop) timer = window.setTimeout(tick, document.hidden ? 1500 : fast.current ? 120 : 1200); };
+      if (document.hidden) return next();
+      call<St>("status").then(setStatus).catch(() => {}).finally(next);
+    };
+    tick();
+    const vis = () => { if (!document.hidden) { window.clearTimeout(timer); tick(); } };
+    document.addEventListener("visibilitychange", vis);
+    return () => { stop = true; window.clearTimeout(timer); document.removeEventListener("visibilitychange", vis); };
   }, []);
   if (!cfg) return <div className="p-6 text-sm text-ink-3" role="status">Loading Mic Tools...</div>;
   const save = (next: Cfg, now = false) => {
@@ -49,10 +66,9 @@ function MicTools() {
     clearTimeout(t.current);
     t.current = window.setTimeout(() => call("save", { config: next }).catch((e) => toast(String(e), "bad")), now ? 0 : 120);
   };
-  const on = Boolean(st?.running);
   return (
     <div>
-      <Hero cfg={cfg} st={st} on={on} toggle={(v) => save({ ...cfg, enabled: v }, true)} />
+      <Hero cfg={cfg} toggle={(v) => save({ ...cfg, enabled: v }, true)} />
       <div className="flex items-center gap-3 my-5">
         <Segmented value={tab} onChange={setTab} options={[
           { value: "voice", label: <><Wand2 className="size-4" />Voice</> },
@@ -62,7 +78,7 @@ function MicTools() {
       </div>
       <AnimatePresence mode="wait">
         <motion.div key={tab} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.18 }}>
-          {tab === "voice" && <Voice cfg={cfg} st={st} save={save} />}
+          {tab === "voice" && <Voice cfg={cfg} save={save} />}
           {tab === "health" && <HealthPanel />}
           {tab === "setup" && <Setup cfg={cfg} dev={dev} save={save} />}
         </motion.div>
@@ -73,7 +89,9 @@ function MicTools() {
 
 /* ------------------------------------------------------------- hero --- */
 
-function Hero({ cfg, st, on, toggle }: { cfg: Cfg; st: St | null; on: boolean; toggle: (v: boolean) => void }) {
+function Hero({ cfg, toggle }: { cfg: Cfg; toggle: (v: boolean) => void }) {
+  const st = useStatus();
+  const on = Boolean(st?.running);
   const short = (n: string | null) => (n ? n.replace(/\s*\(.*\)\s*$/, "") : "Windows default");
   return (
     <Card className="relative overflow-hidden p-7">
@@ -140,7 +158,16 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: "go
 
 /* ------------------------------------------------------------ voice --- */
 
-function Voice({ cfg, st, save }: { cfg: Cfg; st: St | null; save: (c: Cfg, now?: boolean) => void }) {
+function SquashMeter() {
+  const st = useStatus();
+  return st?.running ? <span className="text-xs font-mono text-ink-3">−{st.squash_db.toFixed(1)} dB</span> : null;
+}
+function GateMeter() {
+  const st = useStatus();
+  return st?.running ? <Pill tone={st.gate_open ? "good" : "neutral"} dot>{st.gate_open ? "Open" : "Closed"}</Pill> : null;
+}
+
+function Voice({ cfg, save }: { cfg: Cfg; save: (c: Cfg, now?: boolean) => void }) {
   const set = (p: Partial<Cfg>) => save({ ...cfg, ...p, preset: null });
   return (
     <div className="grid gap-5">
@@ -174,20 +201,20 @@ function Voice({ cfg, st, save }: { cfg: Cfg; st: St | null; save: (c: Cfg, now?
         </Card>
         <Card className="p-6">
           <Module icon={<Activity className="size-5" />} title="Levelling" sub="Brings quiet words up and loud ones down, so you sound even." on={cfg.comp > 0} toggle={(v) => set({ comp: v ? 4 : 0 })}
-            meter={cfg.comp > 0 && st?.running ? <span className="text-xs font-mono text-ink-3">−{(st.squash_db).toFixed(1)} dB</span> : null}>
+            meter={cfg.comp > 0 ? <SquashMeter /> : null}>
             <Knob label="Amount" value={cfg.comp} min={0} max={10} step={0.5} onChange={(v) => set({ comp: v })} />
             <Knob label="Boost" value={cfg.gain_db} min={-12} max={24} step={1} unit=" dB" center onChange={(v) => set({ gain_db: v })} />
           </Module>
           <div className="h-px bg-rule my-5" />
           <Module icon={<CircleDot className="size-5" />} title="Gate" sub="Silence between words — no breathing or background." on={cfg.gate_db > -99} toggle={(v) => set({ gate_db: v ? -50 : -100 })}
-            meter={cfg.gate_db > -99 && st?.running ? <Pill tone={st.gate_open ? "good" : "neutral"} dot>{st.gate_open ? "Open" : "Closed"}</Pill> : null}>
+            meter={cfg.gate_db > -99 ? <GateMeter /> : null}>
             <Knob label="Opens above" value={cfg.gate_db <= -99 ? -70 : cfg.gate_db} min={-80} max={-20} step={1} unit=" dB" off={cfg.gate_db <= -99} onChange={(v) => set({ gate_db: v })} />
           </Module>
           <div className="h-px bg-rule my-5" />
           <Module icon={<ShieldCheck className="size-5" />} title="Limiter" sub="Stops shouts and laughs from clipping." on={cfg.limiter} toggle={(v) => set({ limiter: v })} />
         </Card>
       </div>
-      <TestCard on={Boolean(st?.running)} />
+      <TestCard />
     </div>
   );
 }
@@ -215,7 +242,8 @@ function Knob({ label, value, min, max, step = 1, unit = "", center, off, onChan
   );
 }
 
-function TestCard({ on }: { on: boolean }) {
+function TestCard() {
+  const on = Boolean(useStatus()?.running);
   const [s, setS] = useState<{ recording: boolean; progress: number; ready: boolean } | null>(null);
   useEffect(() => {
     if (!s?.recording) return;

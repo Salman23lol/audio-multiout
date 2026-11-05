@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Compass, Download, ExternalLink, Eye, MousePointer2, RotateCcw, Search, Trash2, Undo2, X } from "lucide-react";
+import { Check, Compass, Star, Download, ExternalLink, Eye, MousePointer2, RotateCcw, Search, Trash2, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { errText, type CursorLibrary, type CursorScheme } from "../lib/api";
 import { call, confirm, toast } from "./bridge";
@@ -37,11 +37,40 @@ const preview = (path: string, size = 64) => {
   return art.get(key)!;
 };
 
+/* Favourites and the first-run hint live in localStorage; every access is guarded (storage can be blocked). */
+const FAV_KEY = "cursors.favs.v1";
+const HINT_KEY = "cursors.hint.v1";
+const readFavs = (): Set<string> => {
+  try { const v = JSON.parse(localStorage.getItem(FAV_KEY) ?? "[]"); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === "string") : []); } catch { return new Set(); }
+};
+function useFavs() {
+  const [favs, setFavs] = useState<Set<string>>(readFavs);
+  const toggle = (id: string) => setFavs((f) => {
+    const n = new Set(f); n.has(id) ? n.delete(id) : n.add(id);
+    try { localStorage.setItem(FAV_KEY, JSON.stringify([...n])); } catch { /* ignore */ }
+    return n;
+  });
+  return { favs, toggle };
+}
+function FavButton({ on, name, onClick }: { on: boolean; name: string; onClick: () => void }) {
+  return (
+    <button onClick={onClick} aria-pressed={on} aria-label={on ? `Remove ${name} from favourites` : `Add ${name} to favourites`} title={on ? "Favourite" : "Add to favourites"}
+      className="size-8 shrink-0 rounded-pill grid place-items-center text-ink-3 hover:bg-paper-2 focus-visible:ring-2 ring-accent outline-none">
+      <Star className={cx("size-4", on && "fill-warn text-warn")} />
+    </button>
+  );
+}
+
 export function Cursors() {
   const { run } = useStore();
   const [lib, setLib] = useState<CursorLibrary | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [peek, setPeek] = useState<CursorScheme | null>(null);
+  const { favs, toggle: toggleFav } = useFavs();
+  const [onlyFavs, setOnlyFavs] = useState(false);
+  const [sortBy, setSortBy] = useState<"smart" | "name" | "files">("smart");
+  const [hint, setHint] = useState(() => { try { return !localStorage.getItem(HINT_KEY); } catch { return false; } });
+  const dismissHint = () => { setHint(false); try { localStorage.setItem(HINT_KEY, "1"); } catch { /* ignore */ } };
   const load = () => api.cursorSchemes().then((l) => { setLib(l); setErr(null); }).catch((e) => setErr(String(e)));
   useEffect(() => { load(); }, []);
 
@@ -70,7 +99,11 @@ export function Cursors() {
     await act(api.remove(s.name));
   };
 
-  const schemes = [...(lib?.schemes ?? [])].sort((a, b) => Number(b.active) - Number(a.active) || Number(b.source === "user") - Number(a.source === "user") || a.name.localeCompare(b.name));
+  const all = lib?.schemes ?? [];
+  const schemes = all.filter((s) => !onlyFavs || favs.has(s.name)).sort((a, b) =>
+    Number(b.active) - Number(a.active)
+    || (sortBy === "files" ? b.available - a.available : sortBy === "name" ? 0 : Number(favs.has(b.name)) - Number(favs.has(a.name)) || Number(b.source === "user") - Number(a.source === "user"))
+    || a.name.localeCompare(b.name));
 
   return (
     <div>
@@ -86,14 +119,32 @@ export function Cursors() {
         }
       />
       {job?.busy && <Card className="p-4 mb-4 text-sm text-ink-2">Installing {job.what}… {job.stage}</Card>}
-      {tab === "discover" && <Discover job={job} onInstall={install} />}
+      {hint && (
+        <Card className="p-4 mb-4 flex items-start gap-3 text-sm text-ink-2" role="note">
+          <MousePointer2 className="size-4 mt-0.5 text-accent shrink-0" />
+          <div className="flex-1">New here? Hover or focus a pack to enlarge its pointers, press <b className="font-medium text-ink">Preview</b> to try it without changing anything, and star the ones you like. <b className="font-medium text-ink">Windows default</b> and <b className="font-medium text-ink">Undo last change</b> are always one click away.</div>
+          <button onClick={dismissHint} aria-label="Dismiss hint" className="size-7 rounded-pill grid place-items-center text-ink-3 hover:bg-paper-2"><X className="size-4" /></button>
+        </Card>
+      )}
+      {tab === "discover" && <Discover job={job} onInstall={install} favs={favs} onFav={toggleFav} />}
       {tab === "mine" && <>
-      {err && <Card className="p-6 text-bad">{err}</Card>}
-      {lib && schemes.length === 0 && <Card><Empty icon={<MousePointer2 />} title="No cursor packs installed">Open Discover to find and install one in a click.</Empty></Card>}
+      {err && <Card className="p-6 text-bad" role="alert">{err} <Button tone="ghost" onClick={load}>Retry</Button></Card>}
+      {all.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2 mb-4">
+          <button aria-pressed={onlyFavs} onClick={() => setOnlyFavs(!onlyFavs)} className={cx("px-3.5 h-8 rounded-pill text-sm inline-flex items-center gap-1.5 transition-colors", onlyFavs ? "bg-accent text-accent-ink" : "bg-paper-2 text-ink-2 hover:bg-sunk")}><Star className="size-3.5" />Favourites</button>
+          <label className="text-sm text-ink-3 ml-auto flex items-center gap-2">Sort
+            <select value={sortBy} onChange={(e) => setSortBy(e.target.value as typeof sortBy)} className="h-8 rounded-pill bg-paper-2 px-3 text-sm text-ink outline-none focus:ring-2 ring-accent">
+              <option value="smart">Favourites first</option><option value="name">Name</option><option value="files">Most files</option>
+            </select>
+          </label>
+        </div>
+      )}
+      {lib && schemes.length === 0 && all.length > 0 && <Card><Empty icon={<Star />} title="No favourites yet">Press the star on a pack to keep it here. <Button tone="ghost" onClick={() => setOnlyFavs(false)}>Show all</Button></Empty></Card>}
+      {lib && all.length === 0 && <Card><Empty icon={<MousePointer2 />} title="No cursor packs installed">Open Discover to find and install one in a click. <Button tone="primary" icon={<Compass className="size-4" />} onClick={() => setTab("discover")}>Open Discover</Button></Empty></Card>}
       <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(260px,1fr))]">
         {schemes.map((s, i) => (
           <motion.div key={s.source + s.name} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: Math.min(i, 12) * 0.03 }}>
-            <SchemeCard s={s} onUse={() => act(api.cursorActivate(s.name))} onPreview={() => setPeek(s)} onRemove={s.removable && !s.active ? () => uninstall(s) : undefined} />
+            <SchemeCard s={s} fav={favs.has(s.name)} onFav={() => toggleFav(s.name)} onUse={() => act(api.cursorActivate(s.name))} onPreview={() => setPeek(s)} onRemove={s.removable && !s.active ? () => uninstall(s) : undefined} />
           </motion.div>
         ))}
       </div>
@@ -204,7 +255,7 @@ function Preview({ s, onClose, onUse }: { s: CursorScheme; onClose: () => void; 
   );
 }
 
-function SchemeCard({ s, onUse, onPreview, onRemove }: { s: CursorScheme; onUse: () => void; onPreview: () => void; onRemove?: () => void }) {
+function SchemeCard({ s, fav, onFav, onUse, onPreview, onRemove }: { s: CursorScheme; fav: boolean; onFav: () => void; onUse: () => void; onPreview: () => void; onRemove?: () => void }) {
   const show = ["Arrow", "Hand", "IBeam", "Wait", "SizeAll"].map((k) => s.roles.find((r) => r.key === k)).filter(Boolean);
   return (
     <Card className={cx("p-5 h-full flex flex-col", s.active && "ring-2 ring-accent")}>
@@ -214,12 +265,11 @@ function SchemeCard({ s, onUse, onPreview, onRemove }: { s: CursorScheme; onUse:
           <div className="text-xs text-ink-3">{s.source === "user" ? "Installed pack" : "Built into Windows"} · {s.available}/{s.defined} files</div>
         </div>
         {s.active && <Pill tone="accent">In use</Pill>}
+        <FavButton on={fav} name={s.name} onClick={onFav} />
       </div>
-      <button onClick={onPreview} className="group relative flex gap-2 my-4 rounded-[16px] bg-paper-2 hover:bg-sunk p-3 justify-between transition-colors" aria-label={`Preview ${s.name}`}>
-        {show.map((r) => <Art key={r!.key} path={r!.available ? r!.path : ""} title={r!.name} />)}
-        <span className="absolute inset-0 rounded-[16px] grid place-items-center bg-card/80 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity text-sm font-medium">
-          <span className="inline-flex items-center gap-1.5"><Eye className="size-4" />Preview</span>
-        </span>
+      <button onClick={onPreview} className="group relative flex gap-2 my-4 rounded-[16px] bg-paper-2 hover:bg-sunk focus-visible:ring-2 ring-accent outline-none p-3 justify-between transition-colors" aria-label={`Preview ${s.name}`}>
+        {show.map((r) => <span key={r!.key} className="transition-transform duration-150 group-hover:scale-125 group-focus-visible:scale-125 outline-none"><Art path={r!.available ? r!.path : ""} title={r!.name} size={36} /></span>)}
+        <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 rounded-pill bg-card shadow-card px-2.5 py-0.5 text-xs font-medium opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none inline-flex items-center gap-1"><Eye className="size-3" />Preview</span>
       </button>
       <div className="mt-auto">
         {s.healthy ? (
@@ -240,7 +290,10 @@ function SchemeCard({ s, onUse, onPreview, onRemove }: { s: CursorScheme; onUse:
 
 /* Discover: curated packs, GitHub search, or any zip link. */
 const FILTERS = ["all", "popular", "dark", "light", "colour", "apple", "modern", "flat", "classic"];
-function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (source: string, label: string) => void }) {
+function Discover({ job, onInstall, favs, onFav }: { job: InstallJob | null; onInstall: (source: string, label: string) => void; favs: Set<string>; onFav: (id: string) => void }) {
+  const [sizeCap, setSizeCap] = useState(0);
+  const [sort, setSort] = useState<"default" | "small" | "large" | "name">("default");
+  const [favOnly, setFavOnly] = useState(false);
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [filter, setFilter] = useState("all");
   const [q, setQ] = useState("");
@@ -251,7 +304,8 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
   const [catErr, setCatErr] = useState<string | null>(null);
   const busy = Boolean(job?.busy);
   useEffect(() => { api.catalog().then((l) => { setItems(l); setCatErr(null); }).catch((e) => setCatErr(errText(e))).finally(() => setLoading(false)); }, [job?.serial]);
-  const shown = items.filter((i) => (filter === "all" || i.tags.includes(filter)) && (!q.trim() || (i.name + i.author + i.blurb).toLowerCase().includes(q.trim().toLowerCase())));
+  const shown = items.filter((i) => (filter === "all" || i.tags.includes(filter)) && (!sizeCap || i.size_mb <= sizeCap) && (!favOnly || favs.has("d:" + i.id)) && (!q.trim() || (i.name + i.author + i.blurb).toLowerCase().includes(q.trim().toLowerCase())))
+    .sort((a, b) => Number(favs.has("d:" + b.id)) - Number(favs.has("d:" + a.id)) || (sort === "small" ? a.size_mb - b.size_mb : sort === "large" ? b.size_mb - a.size_mb : sort === "name" ? a.name.localeCompare(b.name) : 0));
   const search = async () => {
     if (!q.trim() || searching) return;
     setSearching(true);
@@ -273,6 +327,20 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
           <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)} className={cx("px-3.5 h-8 rounded-pill text-sm capitalize transition-colors", filter === f ? "bg-accent text-accent-ink" : "bg-paper-2 text-ink-2 hover:bg-sunk")}>{f}</button>
         ))}
       </div>
+      <div className="flex flex-wrap items-center gap-3 text-sm text-ink-3">
+        <button aria-pressed={favOnly} onClick={() => setFavOnly(!favOnly)} className={cx("px-3.5 h-8 rounded-pill inline-flex items-center gap-1.5 transition-colors", favOnly ? "bg-accent text-accent-ink" : "bg-paper-2 text-ink-2 hover:bg-sunk")}><Star className="size-3.5" />Favourites</button>
+        <label className="flex items-center gap-2">Size
+          <select value={sizeCap} onChange={(e) => setSizeCap(Number(e.target.value))} className="h-8 rounded-pill bg-paper-2 px-3 text-ink outline-none focus:ring-2 ring-accent">
+            <option value={0}>Any</option><option value={2}>Up to 2 MB</option><option value={10}>Up to 10 MB</option><option value={50}>Up to 50 MB</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2">Sort
+          <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} className="h-8 rounded-pill bg-paper-2 px-3 text-ink outline-none focus:ring-2 ring-accent">
+            <option value="default">Favourites first</option><option value="small">Smallest first</option><option value="large">Largest first</option><option value="name">Name</option>
+          </select>
+        </label>
+        {!loading && <span className="ml-auto">{shown.length} of {items.length} packs</span>}
+      </div>
       <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(280px,1fr))]">
         {shown.map((i) => (
           <Card key={i.id} className="p-5 flex flex-col">
@@ -282,6 +350,7 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
                 <div className="text-xs text-ink-3">by {i.author} · {i.size_mb} MB</div>
               </div>
               {i.installed && <Pill tone="good">Installed</Pill>}
+              <FavButton on={favs.has("d:" + i.id)} name={i.name} onClick={() => onFav("d:" + i.id)} />
             </div>
             <p className="text-sm text-ink-2 mt-3 flex-1">{i.blurb}</p>
             <div className="flex flex-wrap gap-1.5 mt-3">{i.tags.map((t) => <Pill key={t}>{t}</Pill>)}</div>
@@ -295,7 +364,7 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
         ))}
         {loading && <Card className="p-6 text-ink-2 col-span-full" role="status">Loading packs...</Card>}
         {!loading && catErr && <Card className="p-6 text-bad col-span-full" role="alert">Could not load the pack list: {catErr}</Card>}
-        {!loading && !catErr && shown.length === 0 && <Card className="p-6 text-ink-2 col-span-full">Nothing in the list matches. Try Search GitHub.</Card>}
+        {!loading && !catErr && shown.length === 0 && <Card className="p-6 text-ink-2 col-span-full">Nothing matches these filters. {(sizeCap > 0 || favOnly || filter !== "all") && <Button tone="ghost" onClick={() => { setSizeCap(0); setFavOnly(false); setFilter("all"); }}>Clear filters</Button>} {q.trim() ? "Or try Search GitHub." : ""}</Card>}
       </div>
 
       {found && (
