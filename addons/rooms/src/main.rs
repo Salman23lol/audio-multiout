@@ -144,6 +144,10 @@ fn join(address: &str, key: &str, name: &str, device: &str) -> Result<Joined, St
 /// Decode a 16-bit PCM WAV into 48 kHz stereo floats.
 fn load_wav(path: &PathBuf) -> Result<Vec<f32>, String> {
     let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    decode_wav(&b)
+}
+
+fn decode_wav(b: &[u8]) -> Result<Vec<f32>, String> {
     if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" { return Err("only .wav files can go on the soundboard".into()) }
     let (mut ch, mut rate, mut bits, mut data) = (2u16, 48_000u32, 16u16, None);
     let mut i = 12;
@@ -160,6 +164,7 @@ fn load_wav(path: &PathBuf) -> Result<Vec<f32>, String> {
     }
     let data = data.ok_or("the WAV has no audio")?;
     if bits != 16 { return Err("use a 16-bit WAV".into()) }
+    if rate == 0 { return Err("the WAV has no sample rate".into()) }
     let s: Vec<f32> = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
     let ch = ch.max(1) as usize;
     let frames = s.len() / ch;
@@ -244,4 +249,74 @@ fn main() {
         "summary" => Ok(json!({ "running": true, "text": if hosting.is_some() { "Hosting" } else if joined.is_some() { "Listening" } else { "Idle" } })),
         other => Err(format!("unknown method {other}")),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav(ch: u16, rate: u32, bits: u16, samples: &[i16]) -> Vec<u8> {
+        let mut d = Vec::new();
+        for s in samples { d.extend_from_slice(&s.to_le_bytes()); }
+        let mut b = b"RIFF".to_vec();
+        b.extend_from_slice(&(36 + d.len() as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&ch.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * ch as u32 * 2).to_le_bytes());
+        b.extend_from_slice(&(ch * 2).to_le_bytes());
+        b.extend_from_slice(&bits.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        b.extend_from_slice(&d);
+        b
+    }
+
+    #[test]
+    fn stereo_48k_is_scaled_by_point_eight() {
+        let out = decode_wav(&wav(2, 48_000, 16, &[16384, -16384, 0, 32767])).unwrap();
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 0.4).abs() < 1e-6);
+        assert!((out[1] + 0.4).abs() < 1e-6);
+        assert_eq!(out[2], 0.0);
+    }
+
+    #[test]
+    fn mono_is_duplicated_to_both_channels() {
+        let out = decode_wav(&wav(1, 48_000, 16, &[16384, 8192])).unwrap();
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], out[1]);
+        assert_eq!(out[2], out[3]);
+    }
+
+    #[test]
+    fn lower_rate_is_stretched_and_higher_is_decimated() {
+        let up = decode_wav(&wav(1, 24_000, 16, &[1000; 10])).unwrap();
+        assert_eq!(up.len() / 2, 10 * 2);
+        let down = decode_wav(&wav(1, 96_000, 16, &[1000; 10])).unwrap();
+        assert_eq!(down.len() / 2, 5);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(decode_wav(b"not a wav at all, definitely not a wav file....").is_err());
+        assert!(decode_wav(&wav(2, 48_000, 8, &[0, 0])).unwrap_err().contains("16-bit"));
+        let mut b = wav(2, 48_000, 16, &[]);
+        b.truncate(44); // header only, empty data chunk
+        assert!(decode_wav(&b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn zero_sample_rate_does_not_hang() {
+        assert!(decode_wav(&wav(2, 0, 16, &[1, 2, 3, 4])).is_err());
+    }
+
+    #[test]
+    fn missing_data_chunk_is_an_error() {
+        let mut b = wav(2, 48_000, 16, &[1, 2]);
+        b[36..40].copy_from_slice(b"junk");
+        assert!(decode_wav(&b).unwrap_err().contains("no audio"));
+    }
 }
