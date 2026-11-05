@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "motion/react";
+﻿import { AnimatePresence, motion } from "motion/react";
 import { Check, Compass, Star, Download, ExternalLink, Eye, MousePointer2, RotateCcw, Search, Trash2, Undo2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { errText, type CursorLibrary, type CursorScheme } from "../lib/api";
@@ -76,6 +76,8 @@ export function Cursors() {
 
   const act = async (p: Promise<string>) => { await run(p); load(); };
   const [tab, setTab] = useState<"mine" | "discover">("mine");
+  const [failDismissed, setFailDismissed] = useState(false);
+  const [applied, setApplied] = useState<string | null>(null);
   const [job, setJob] = useState<InstallJob | null>(null);
   const seen = useRef(0);
   /* Installing runs in the add-on on its own thread; poll until it finishes. */
@@ -92,7 +94,7 @@ export function Cursors() {
     return () => clearInterval(t);
   }, [job?.busy]);
   const install = async (source: string, label: string) => {
-    try { setJob(await api.install(source, label)); } catch (e) { toast(errText(e), "bad"); }
+    try { setFailDismissed(false); setJob(await api.install(source, label)); } catch (e) { toast(errText(e), "bad"); }
   };
   const uninstall = async (s: CursorScheme) => {
     if (!(await confirm({ title: `Remove ${s.name}?`, body: "Its files are deleted from this PC. You can install it again from Discover.", ok: "Remove", danger: true }))) return;
@@ -113,12 +115,25 @@ export function Cursors() {
         right={
           <>
             <Segmented value={tab} onChange={setTab} options={[{ value: "mine", label: "My cursors" }, { value: "discover", label: <><Compass className="size-4 inline -mt-0.5 mr-1" />Discover</> }]} />
-            <Button tone="ghost" icon={<Undo2 className="size-4" />} disabled={!lib?.snapshots} onClick={() => act(api.cursorRestore())}>Undo last change</Button>
+            <Button tone="ghost" icon={<Undo2 className="size-4" />} disabled={!lib?.snapshots} onClick={() => act(api.cursorRestore())}>Restore previous cursors</Button>
             <Button icon={<RotateCcw className="size-4" />} onClick={() => act(api.cursorReset())}>Windows default</Button>
           </>
         }
       />
-      {job?.busy && <Card className="p-4 mb-4 text-sm text-ink-2">Installing {job.what}… {job.stage}</Card>}
+      {job?.busy && <Card className="p-4 mb-4 text-sm text-ink-2" role="status">Installing <b className="font-medium text-ink">{job.what}</b> — {job.stage}…</Card>}
+      {!job?.busy && job?.error && !failDismissed && (
+        <Card className="p-4 mb-4 flex items-start gap-3 text-sm" role="alert">
+          <div className="flex-1"><b className="font-medium text-ink">Could not install {job.what}.</b> <span className="text-ink-2">{job.error}</span></div>
+          <button onClick={() => setFailDismissed(true)} aria-label="Dismiss" className="size-7 rounded-pill grid place-items-center text-ink-3 hover:bg-paper-2"><X className="size-4" /></button>
+        </Card>
+      )}
+      {applied && (
+        <Card className="p-3 mb-4 flex items-center gap-3 text-sm text-ink-2" role="status">
+          <div className="flex-1"><b className="font-medium text-ink">{applied}</b> is now your pointer.</div>
+          <Button tone="soft" icon={<Undo2 className="size-4" />} onClick={() => { setApplied(null); act(api.cursorRestore()); }}>Restore previous cursors</Button>
+          <button onClick={() => setApplied(null)} aria-label="Dismiss" className="size-7 rounded-pill grid place-items-center text-ink-3 hover:bg-paper-2"><X className="size-4" /></button>
+        </Card>
+      )}
       {hint && (
         <Card className="p-4 mb-4 flex items-start gap-3 text-sm text-ink-2" role="note">
           <MousePointer2 className="size-4 mt-0.5 text-accent shrink-0" />
@@ -144,7 +159,7 @@ export function Cursors() {
       <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(260px,1fr))]">
         {schemes.map((s, i) => (
           <motion.div key={s.source + s.name} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: Math.min(i, 12) * 0.03 }}>
-            <SchemeCard s={s} fav={favs.has(s.name)} onFav={() => toggleFav(s.name)} onUse={() => act(api.cursorActivate(s.name))} onPreview={() => setPeek(s)} onRemove={s.removable && !s.active ? () => uninstall(s) : undefined} />
+            <SchemeCard s={s} fav={favs.has(s.name)} onFav={() => toggleFav(s.name)} onUse={async () => { await act(api.cursorActivate(s.name)); setApplied(s.name); }} onPreview={() => setPeek(s)} onRemove={s.removable && !s.active ? () => uninstall(s) : undefined} />
           </motion.div>
         ))}
       </div>

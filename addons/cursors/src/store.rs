@@ -1,4 +1,4 @@
-//! Finding cursor packs online, and installing them without an installer.
+﻿//! Finding cursor packs online, and installing them without an installer.
 //!
 //! A pack is a zip of `.cur`/`.ani` files plus one or more `install.inf`
 //! files, the format every Windows cursor theme ships in. Running an `.inf`
@@ -275,7 +275,7 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     }
     let out = Command::new("curl")
         .creation_flags(NO_WINDOW)
-        .args(["-L", "--fail", "--silent", "--show-error", "--ssl-revoke-best-effort", "--max-time", "600", "--max-filesize", "157286400"])
+        .args(["-L", "--fail", "--silent", "--show-error", "--ssl-revoke-best-effort", "--connect-timeout", "20", "--max-time", "600", "--max-filesize", "104857600"])
         .args(["-H", &format!("User-Agent: {UA}"), "-o"])
         .arg(to)
         .arg(url)
@@ -283,7 +283,8 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
         .map_err(|e| format!("running curl: {e}"))?;
     let big_enough = to.metadata().map(|m| m.len() > 1024).unwrap_or(false);
     if !out.status.success() || !big_enough {
-        return Err(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        let _ = std::fs::remove_file(to);
+        return Err(friendly_download_error(&String::from_utf8_lossy(&out.stderr), out.status.success()));
     }
     Ok(())
 }
@@ -311,18 +312,36 @@ fn install(data: &Path, source: &str) -> Result<Vec<String>, String> {
 
     let work = data.join("cursors").join("download");
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
+    std::fs::create_dir_all(&work).map_err(|e| format!("Could not make a temporary folder ({e})."))?;
+    let _cleanup = Cleanup(work.clone());
     let zip = work.join("pack.zip");
     stage("downloading");
     download(&url, &zip)?;
 
+    stage("checking the zip");
+    validate_zip(&zip)?;
     stage("unpacking");
     let un = work.join("x");
     std::fs::create_dir_all(&un).map_err(|e| e.to_string())?;
-    let out = Command::new("tar").creation_flags(NO_WINDOW).arg("-xf").arg(&zip).arg("-C").arg(&un).output().map_err(|e| format!("running tar: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("that file is not a readable zip: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let mut child = Command::new("tar").creation_flags(NO_WINDOW).arg("-xf").arg(&zip).arg("-C").arg(&un)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("Could not unpack the zip ({e})."))?;
+    let t0 = std::time::Instant::now();
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if t0.elapsed().as_secs() > 120 => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Unpacking took too long, so it was stopped.".into());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => return Err(format!("Could not unpack the zip ({e}).")),
+        }
+    };
+    if !ok {
+        return Err("That file is not a readable zip.".into());
     }
+    prune_unwanted(&un);
 
     stage("installing");
     let mut infs = Vec::new();
@@ -340,12 +359,119 @@ fn install(data: &Path, source: &str) -> Result<Vec<String>, String> {
             Err(e) => chill_addon_sdk::log(&format!("{}: {e}", inf.display())),
         }
     }
-    let _ = std::fs::remove_dir_all(&work);
     if names.is_empty() {
         let _ = std::fs::remove_dir_all(&dest_root);
         return Err(format!("{label} has no cursor set this app could read."));
     }
     Ok(names)
+}
+
+/* ------------------------------------------------------------ validation -- */
+
+const MAX_ENTRIES: usize = 2000;
+const MAX_FILE_BYTES: u64 = 40 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 250 * 1024 * 1024;
+/// File types a cursor pack needs (plus previews and notes). Anything else in
+/// the zip is deleted after unpacking and never copied.
+const ALLOWED_EXT: &[&str] = &["cur", "ani", "inf", "png", "jpg", "jpeg", "ico", "txt", "md"];
+
+/// Removes the temporary download folder however `install` ends.
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn friendly_download_error(stderr: &str, curl_ok: bool) -> String {
+    let e = stderr.to_lowercase();
+    if curl_ok {
+        "The download was empty or too small to be a cursor pack.".into()
+    } else if e.contains("maximum file size") || e.contains("(63)") {
+        "That pack is bigger than 100 MB, so it was not downloaded.".into()
+    } else if e.contains("timed out") || e.contains("(28)") {
+        "The download timed out. Check your connection and try again.".into()
+    } else if e.contains("404") {
+        "That download link no longer exists (404).".into()
+    } else if e.contains("403") || e.contains("429") {
+        "The server refused the download (rate-limited or blocked). Try again later.".into()
+    } else if e.contains("resolve host") || e.contains("(6)") || e.contains("(7)") {
+        "Could not reach the server. Check your internet connection.".into()
+    } else {
+        format!("The download failed: {}", stderr.trim())
+    }
+}
+
+/// Is this zip entry name safe to unpack into a folder?
+fn entry_name_ok(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') || name.contains(':') || name.contains('\0') {
+        return false;
+    }
+    !name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Check a zip's central directory before anything is extracted: entry
+/// names (zip-slip), count, and declared sizes (zip bombs).
+fn validate_zip(path: &Path) -> Result<(), String> {
+    let data = std::fs::read(path).map_err(|e| format!("Could not read the download ({e})."))?;
+    check_zip_bytes(&data)
+}
+
+fn check_zip_bytes(d: &[u8]) -> Result<(), String> {
+    let bad = || "That file is not a readable zip.".to_string();
+    let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
+    if d.len() < 22 {
+        return Err(bad());
+    }
+    let lo = d.len().saturating_sub(22 + 65535);
+    let eocd = (lo..=d.len() - 22).rev().find(|&i| d[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]).ok_or_else(bad)?;
+    let count = u16at(eocd + 10).ok_or_else(bad)?;
+    let mut off = u32at(eocd + 16).ok_or_else(bad)? as usize;
+    if count == 0xFFFF || off == 0xFFFF_FFFF {
+        return Err("This zip uses a format that is too large to install.".into());
+    }
+    if count > MAX_ENTRIES {
+        return Err(format!("This zip has {count} files; a cursor pack should have far fewer."));
+    }
+    let mut total = 0u64;
+    for _ in 0..count {
+        if d.get(off..off + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            return Err(bad());
+        }
+        let size = u32at(off + 24).ok_or_else(bad)?;
+        let (n, m, k) = (u16at(off + 28).ok_or_else(bad)?, u16at(off + 30).ok_or_else(bad)?, u16at(off + 32).ok_or_else(bad)?);
+        let name = String::from_utf8_lossy(d.get(off + 46..off + 46 + n).ok_or_else(bad)?).to_string();
+        if !entry_name_ok(&name) {
+            return Err("This zip contains unsafe file paths, so it was not installed.".into());
+        }
+        if size > MAX_FILE_BYTES {
+            return Err("This zip contains a file that is far too large for a cursor pack.".into());
+        }
+        total += size;
+        if total > MAX_TOTAL_BYTES {
+            return Err("This zip would unpack to more than 250 MB, so it was not installed.".into());
+        }
+        off += 46 + n + m + k;
+    }
+    Ok(())
+}
+
+/// Delete everything unpacked that is not a cursor-pack file type, and any
+/// link/reparse point, so only wanted files can ever be copied.
+fn prune_unwanted(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            let _ = std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p));
+        } else if ft.is_dir() {
+            prune_unwanted(&p);
+        } else if !p.extension().is_some_and(|x| ALLOWED_EXT.contains(&x.to_string_lossy().to_lowercase().as_str())) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 fn find_infs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -674,5 +800,84 @@ work = "working.ani"
         assert_eq!(f[0].repo, "a/b");
         assert_eq!(f[0].stars, 5);
         assert_eq!(f[0].updated, "2024-01-02");
+    }
+
+    fn make_zip(names: &[(&str, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (n, size) in names {
+            let off = out.len() as u32;
+            out.extend([0x50, 0x4b, 0x03, 0x04]);
+            out.extend(std::iter::repeat(0u8).take(26));
+            out.extend(n.as_bytes());
+            cd.extend([0x50, 0x4b, 0x01, 0x02]);
+            let mut h = vec![0u8; 42];
+            h[20..24].copy_from_slice(&size.to_le_bytes());
+            h[24..26].copy_from_slice(&(n.len() as u16).to_le_bytes());
+            h[38..42].copy_from_slice(&off.to_le_bytes());
+            cd.extend(h);
+            cd.extend(n.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        let cd_len = cd.len() as u32;
+        out.extend(cd);
+        out.extend([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
+        out.extend((names.len() as u16).to_le_bytes());
+        out.extend((names.len() as u16).to_le_bytes());
+        out.extend(cd_len.to_le_bytes());
+        out.extend(cd_off.to_le_bytes());
+        out.extend([0, 0]);
+        out
+    }
+
+    #[test]
+    fn zip_slip_names_are_rejected() {
+        for n in ["../evil.cur", "a/../../b.cur", "..\\evil.cur", "/abs.cur", "C:\\x.cur", "\\\\srv\\x.cur"] {
+            assert!(!entry_name_ok(n), "{n}");
+            assert!(check_zip_bytes(&make_zip(&[(n, 10)])).is_err(), "{n}");
+        }
+        assert!(entry_name_ok("Pack/sub/Pointer.cur"));
+    }
+
+    #[test]
+    fn good_zip_passes_and_garbage_fails() {
+        assert!(check_zip_bytes(&make_zip(&[("install.inf", 100), ("a/b.cur", 4000)])).is_ok());
+        assert!(check_zip_bytes(b"<html>not a zip</html> ..............").is_err());
+        assert!(check_zip_bytes(&[]).is_err());
+    }
+
+    #[test]
+    fn zip_size_and_count_caps() {
+        assert!(check_zip_bytes(&make_zip(&[("big.cur", (MAX_FILE_BYTES + 1) as u32)])).is_err());
+        let many: Vec<(String, u32)> = (0..MAX_ENTRIES + 1).map(|i| (format!("{i}.cur"), 1)).collect();
+        let refs: Vec<(&str, u32)> = many.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert!(check_zip_bytes(&make_zip(&refs)).is_err());
+        let spread: Vec<(String, u32)> = (0..10).map(|i| (format!("{i}.cur"), MAX_FILE_BYTES as u32)).collect();
+        let refs: Vec<(&str, u32)> = spread.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert!(check_zip_bytes(&make_zip(&refs)).unwrap_err().contains("250 MB"));
+    }
+
+    #[test]
+    fn download_errors_are_friendly() {
+        assert!(friendly_download_error("curl: (63) Maximum file size exceeded", false).contains("100 MB"));
+        assert!(friendly_download_error("curl: (28) Operation timed out", false).contains("timed out"));
+        assert!(friendly_download_error("curl: (22) The requested URL returned error: 404", false).contains("404"));
+        assert!(friendly_download_error("curl: (6) Could not resolve host", false).contains("internet"));
+        assert!(friendly_download_error("", true).contains("empty"));
+    }
+
+    #[test]
+    fn prune_keeps_only_cursor_files_and_cleanup_removes_dir() {
+        let d = std::env::temp_dir().join(format!("cur-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["a.cur", "sub/b.ANI", "install.inf", "p.png", "evil.exe", "sub/x.dll", "run.bat"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        prune_unwanted(&d);
+        assert!(d.join("a.cur").exists() && d.join("sub/b.ANI").exists() && d.join("install.inf").exists() && d.join("p.png").exists());
+        assert!(!d.join("evil.exe").exists() && !d.join("sub/x.dll").exists() && !d.join("run.bat").exists());
+        drop(Cleanup(d.clone()));
+        assert!(!d.exists());
     }
 }
