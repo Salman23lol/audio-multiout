@@ -211,7 +211,7 @@ fn main() {
         }
         "set" => {
             let pid: u32 = param(&params, "pid")?;
-            let volume: f32 = param::<f32>(&params, "volume")?.clamp(0.0, 4.0);
+            let volume: f32 = clamp_volume(param::<f32>(&params, "volume")?);
             let list = sessions();
             let s = list.iter().find(|s| s.pid == pid).ok_or("that app has stopped")?;
             let key = s.exe.to_lowercase();
@@ -295,5 +295,25 @@ fn icon_png(path: &str) -> Result<String, String> {
         }
         use base64::Engine;
         Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+    }
+}
+
+/// Max gain the add-on accepts (4x = +12 dB boost).
+const MAX_VOLUME: f32 = 4.0;
+
+/// Clamp a requested volume to 0..=MAX_VOLUME; NaN becomes 1.0 (unity).
+fn clamp_volume(v: f32) -> f32 {
+    if v.is_nan() { 1.0 } else { v.clamp(0.0, MAX_VOLUME) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clamps() {
+        assert_eq!(clamp_volume(-1.0), 0.0);
+        assert_eq!(clamp_volume(0.5), 0.5);
+        assert_eq!(clamp_volume(9.0), 4.0);
+        assert_eq!(clamp_volume(f32::NAN), 1.0);
     }
 }

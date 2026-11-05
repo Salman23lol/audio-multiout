@@ -16,10 +16,10 @@ function NowPlaying() {
   }, []);
   const act = (a: string) => call("control", { action: a }).then(() => call<Media>("state").then(setM)).catch((e) => toast(String(e), "bad"));
   return (
-    <div>
+    <div tabIndex={0} className="outline-none" onKeyDown={(e) => { if ((e.key === " " || e.key === "k") && !(e.target instanceof HTMLButtonElement)) { e.preventDefault(); act("toggle"); } }}>
       <PageHead title="Now Playing" sub="Whatever Spotify, your browser or any media app is playing. The island at the top of your screen shows it too." />
       {!m?.title ? (
-        <Card><Empty icon={<Monitor />} title="Nothing is playing">Start a song or a video anywhere and it will show up here.</Empty></Card>
+        <Card><Empty icon={<Monitor />} title="Nothing is playing">Start a song or a video in Spotify, your browser or any media app and it will show up here. Click this page and press Space to play/pause.</Empty></Card>
       ) : (
         <Card className="relative overflow-hidden p-8">
           {m.art && <img src={m.art} alt="" className="absolute inset-0 size-full object-cover opacity-15 blur-2xl scale-110 pointer-events-none" />}

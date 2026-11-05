@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
-import { Copy, FolderOpen, Headphones, Play, Radio, Users } from "lucide-react";
+import { Check, Copy, FolderOpen, RefreshCw, Headphones, Play, Radio, Users } from "lucide-react";
 import { call, toast } from "./bridge";
 import { mount } from "./shell";
 import { Button, Card, Empty, PageHead, Pill, Select } from "../ui/kit";
@@ -14,22 +14,24 @@ type State = {
 
 function Rooms() {
   const [s, setS] = useState<State | null>(null);
-  const [name, setName] = useState("");
+  const [name, setName] = useState(() => { try { return localStorage.getItem("rooms.lastName") ?? ""; } catch { return ""; } });
+  const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [joinKey, setJoinKey] = useState<Record<string, string>>({});
   const [device, setDevice] = useState("");
   const [sounds, setSounds] = useState<string[]>([]);
   const errShown = useRef(false);
   const refresh = () => call<State>("state").then((x) => { errShown.current = false; setS(x); if (!device && x.outputs[0]) setDevice(x.outputs.find((o) => !/cable/i.test(o)) ?? x.outputs[0]); }).catch((e) => { if (!errShown.current) { errShown.current = true; toast(`Could not load rooms: ${String(e)}`, "bad"); } });
-  const copyKey = (k: string) => { if (!navigator.clipboard) { toast("Copy failed - select the key manually", "bad"); return; } navigator.clipboard.writeText(k).then(() => toast("Key copied", "good")).catch(() => toast("Copy failed - select the key manually", "bad")); };
+  const copyKey = (k: string) => { if (!navigator.clipboard) { toast("Copy failed - select the key manually", "bad"); return; } navigator.clipboard.writeText(k).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); toast("Key copied", "good"); }).catch(() => toast("Copy failed - select the key manually", "bad")); };
   const trimmed = name.trim();
-  const openRoom = () => { if (trimmed && !busy) go(call("host", { name: trimmed }), "Room open"); };
+  const openRoom = () => { if (trimmed && !busy) { try { localStorage.setItem("rooms.lastName", trimmed); } catch { /* ignore */ } } if (trimmed && !busy) go(call("host", { name: trimmed }), "Room open"); };
   useEffect(() => {
     refresh();
     call<{ sounds: string[] }>("sounds").then((x) => setSounds(x.sounds)).catch((e) => toast(`Could not load sounds: ${String(e)}`, "bad"));
     const i = setInterval(refresh, 1500);
     return () => clearInterval(i);
   }, []);
+  const loadSounds = () => call<{ sounds: string[] }>("sounds").then((x) => setSounds(x.sounds)).catch((e) => toast(`Could not load sounds: ${String(e)}`, "bad"));
   const go = async (p: Promise<unknown>, ok?: string) => {
     setBusy(true);
     try { await p; if (ok) toast(ok, "good"); await refresh(); } catch (e) { toast(String(e), "bad"); }
@@ -39,6 +41,7 @@ function Rooms() {
   return (
     <div>
       <PageHead title="Network Rooms" sub="Share what this PC is playing with other PCs on your network, or listen to theirs." />
+      {!s.hosting && !s.joined && <Card className="p-5 mb-5 text-sm text-ink-2"><b className="text-ink">What is a room?</b> A room streams this PC's sound live to other PCs on the same network. Host one and share its key, or join a nearby room with its key. The first time you host, Windows Firewall may ask for permission - allow it on private networks, or other PCs will not see or reach the room.</Card>}
       <div className="grid gap-5 lg:grid-cols-2 items-start">
         <Card className="p-6">
           <div className="flex items-center gap-2 mb-4"><Radio className="size-5 text-accent" /><h2 className="text-xl">Host a room</h2>
@@ -50,7 +53,7 @@ function Rooms() {
               <div className="mt-4 text-sm text-ink-2">Room key — share it with whoever should join</div>
               <div className="mt-1 flex items-center gap-2">
                 <code className="flex-1 min-w-0 truncate rounded-pill bg-paper-2 px-4 h-10 grid items-center font-mono text-xs">{s.hosting.key}</code>
-                <Button size="sm" icon={<Copy className="size-4" />} aria-label="Copy room key" onClick={() => copyKey(s.hosting!.key)}>Copy</Button>
+                <Button size="sm" icon={copied ? <Check className="size-4" /> : <Copy className="size-4" />} aria-label="Copy room key" onClick={() => copyKey(s.hosting!.key)}>{copied ? "Copied" : "Copy"}</Button>
               </div>
               <Button className="mt-5" tone="danger" busy={busy} onClick={() => go(call("stop"), "Room closed")}>Close room</Button>
             </>
@@ -68,7 +71,7 @@ function Rooms() {
             {s.joined && <Pill tone="good" dot live>{s.joined.room}</Pill>}</div>
           {s.joined ? (
             <>
-              <div className="text-sm text-ink-2">{s.joined.state} · {s.joined.buffered_ms} ms buffered</div>
+              <div className="text-sm text-ink-2">{s.joined.state} - {s.joined.buffered_ms} ms buffered (more buffer = more delay but fewer dropouts)</div>
               <Button className="mt-4" tone="danger" busy={busy} onClick={() => go(call("leave"), "Left the room")}>Leave</Button>
             </>
           ) : (
@@ -97,7 +100,7 @@ function Rooms() {
             <div><h2 className="text-xl">Soundboard</h2><p className="text-sm text-ink-3">Drop .wav files in the folder; tap one to play it into your room.</p></div>
             <Button size="sm" tone="ghost" icon={<FolderOpen className="size-4" />} onClick={() => call("open_folder").then(() => setTimeout(() => call<{ sounds: string[] }>("sounds").then((x) => setSounds(x.sounds)), 4000))}>Open folder</Button>
           </div>
-          {sounds.length === 0 ? <p className="text-sm text-ink-3">No sounds yet.</p> : (
+          {sounds.length === 0 ? <div className="text-sm text-ink-3 flex flex-wrap items-center gap-3"><span>No sounds yet. Put .wav files in the sounds folder (Open folder), then refresh. Sounds play into your room, so open one first.</span><Button size="sm" icon={<RefreshCw className="size-4" />} onClick={loadSounds}>Refresh</Button></div> : (
             <div className="grid gap-2 grid-cols-[repeat(auto-fill,minmax(150px,1fr))]">
               {sounds.map((f) => (
                 <motion.button key={f} whileTap={{ scale: 0.94 }} disabled={!s.hosting}

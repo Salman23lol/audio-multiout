@@ -15,22 +15,37 @@ const iconOf = (path: string) => {
 };
 
 function AppVolume() {
-  const [apps, setApps] = useState<App[]>([]);
-  const [show, setShow] = useState<"playing" | "all">("all");
+  const [apps, setApps] = useState<App[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  const [show, setShowRaw] = useState<"playing" | "all">(() => { try { return localStorage.getItem("appvolume.show") === "playing" ? "playing" : "all"; } catch { return "all"; } });
+  const setShow = (v: "playing" | "all") => { setShowRaw(v); try { localStorage.setItem("appvolume.show", v); } catch { /* ignore */ } };
+  const anyActive = useRef(true);
   useEffect(() => {
     let alive = true;
-    const t = () => document.hidden ? undefined : call<App[]>("list").then((a) => { if (alive && a) setApps(a); }).catch(() => {});
+    let timer: number | undefined;
+    const t = async () => {
+      if (!document.hidden) {
+        try { const a = await call<App[]>("list"); if (alive && a) { setApps(a); setErr(null); anyActive.current = a.some((x) => x.active); } }
+        catch (e) { if (alive) setErr(String(e)); }
+      }
+      if (alive) timer = window.setTimeout(t, anyActive.current ? 400 : 1000);
+    };
     t();
-    const i = setInterval(t, 400);
-    return () => { alive = false; clearInterval(i); };
+    return () => { alive = false; clearTimeout(timer); };
   }, []);
-  const list = show === "playing" ? apps.filter((a) => a.active) : apps;
+  const needle = q.trim().toLowerCase();
+  const list = (apps ?? []).filter((a) => (show === "all" || a.active) && (!needle || (a.title + " " + a.exe).toLowerCase().includes(needle)));
+  const body = apps === null ? (
+    <Card><Empty icon={<AppWindow />} title={err ? "Could not load apps" : "Loading apps..."}>{err ?? "Looking for apps that make sound."}</Empty></Card>
+  ) : null;
   return (
     <div>
       <PageHead title="App Volume" sub="Every app that makes sound, side by side. Drag a fader past the line to boost it above 100%."
-        right={<Segmented value={show} onChange={setShow} options={[{ value: "all", label: "All apps" }, { value: "playing", label: "Playing now" }]} />} />
-      {list.length === 0 ? (
-        <Card><Empty icon={<AppWindow />} title={show === "playing" ? "Nothing is playing" : "No apps with sound"}>Start some music, a video or a game and it appears here.</Empty></Card>
+        right={<div className="flex items-center gap-2">{(apps?.length ?? 0) > 6 && <input aria-label="Filter apps" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter apps" className="h-10 w-40 rounded-pill bg-paper-2 px-4 text-sm outline-none focus-visible:ring-2 ring-focus" />}<Segmented value={show} onChange={setShow} options={[{ value: "all", label: "All apps" }, { value: "playing", label: "Playing now" }]} /></div>} />
+      {err && apps !== null && <div role="alert" className="mb-3 rounded-pill bg-paper-2 px-4 py-2 text-sm text-bad">Could not refresh the list: {err}</div>}
+      {body ?? (list.length === 0 ? (
+        <Card><Empty icon={<AppWindow />} title={show === "playing" ? "Nothing is playing" : "No apps with sound"}>{needle ? "No app matches your filter." : "Start some music, a video or a game and it appears here."}</Empty></Card>
       ) : (
         <Card className="p-6 overflow-x-auto">
           <div className="flex gap-4 min-h-[380px]">
@@ -39,7 +54,7 @@ function AppVolume() {
             </AnimatePresence>
           </div>
         </Card>
-      )}
+      ))}
     </div>
   );
 }
@@ -81,8 +96,10 @@ function Strip({ a }: { a: App }) {
       <div className="text-xs font-medium text-center leading-tight h-8 line-clamp-2 w-full" title={a.title}>{a.title}</div>
       <div className="flex-1 w-full flex justify-center gap-2 min-h-[200px]">
         <div ref={track} className="relative w-10 rounded-pill bg-sunk cursor-ns-resize touch-none select-none"
-          onPointerDown={(e) => { (e.target as HTMLElement).setPointerCapture(e.pointerId); fromPointer(e.clientY); }}
+          onPointerDown={(e) => { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); fromPointer(e.clientY); }}
           onPointerMove={(e) => { if (e.buttons) fromPointer(e.clientY); }}
+          onPointerUp={(e) => { try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* ignore */ } }}
+          onPointerCancel={(e) => { try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* ignore */ } }}
           onDoubleClick={() => send(1)}
           onKeyDown={(e) => {
             const k = e.key;
