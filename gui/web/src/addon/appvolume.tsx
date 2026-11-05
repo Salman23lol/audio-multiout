@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+﻿import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { AppWindow, RotateCcw, Volume1, Volume2, VolumeX, Zap } from "lucide-react";
 import { call, toast } from "./bridge";
 import { mount } from "./shell";
+import { Onboarding } from "./Onboarding";
 import { Card, Empty, PageHead, Pill, Segmented, cx } from "../ui/kit";
 import { meter } from "../lib/store";
 
@@ -41,6 +42,7 @@ function AppVolume() {
   ) : null;
   return (
     <div>
+      <Onboarding id="appvolume" title="App Volume" bullets={["See every app that is making sound, each with its own volume fader.","Turn down a noisy app or mute it without touching the others.","Drag past the line to boost a quiet app above 100%."]} />
       <PageHead title="App Volume" sub="Every app that makes sound, side by side. Drag a fader past the line to boost it above 100%."
         right={<div className="flex items-center gap-2">{(apps?.length ?? 0) > 6 && <input aria-label="Filter apps" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter apps" className="h-10 w-40 rounded-pill bg-paper-2 px-4 text-sm outline-none focus-visible:ring-2 ring-focus" />}<Segmented value={show} onChange={setShow} options={[{ value: "all", label: "All apps" }, { value: "playing", label: "Playing now" }]} /></div>} />
       {err && apps !== null && <div role="alert" className="mb-3 rounded-pill bg-paper-2 px-4 py-2 text-sm text-bad">Could not refresh the list: {err}</div>}
