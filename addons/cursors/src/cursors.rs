@@ -36,7 +36,7 @@ fn clock_time() -> String {
 
 const CURSOR_KEY: &str = r"Control Panel\Cursors";
 /// Schemes installed for the signed-in user.
-const USER_SCHEMES: &str = r"Control Panel\Cursors\Schemes";
+pub(crate) const USER_SCHEMES: &str = r"Control Panel\Cursors\Schemes";
 /// Schemes that came with Windows.
 const MACHINE_SCHEMES: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Control Panel\Cursors\Schemes";
@@ -53,7 +53,7 @@ const KEEP_SNAPSHOTS: usize = 20;
 /// Each cursor role: the registry value that holds it, what the Windows mouse
 /// settings call it, and what it is for. The order is the order a scheme
 /// string lists its paths in, and it must not be rearranged.
-const ROLES: [(&str, &str, &str); 17] = [
+pub(crate) const ROLES: [(&str, &str, &str); 17] = [
     ("Arrow", "Normal select", "The everyday pointer"),
     ("Help", "Help select", "Help is available here"),
     ("AppStarting", "Working in background", "Busy, but still responsive"),
@@ -107,6 +107,8 @@ pub struct Scheme {
     /// Whether it can be activated: it names at least a pointer, and every
     /// file it names exists.
     pub healthy: bool,
+    /// Installed by this add-on (from the Discover tab), so it can be removed again.
+    pub removable: bool,
     pub roles: Vec<Role>,
 }
 
@@ -209,7 +211,7 @@ fn file_name(path: &str) -> String {
 }
 
 /// Build a scheme from its raw registry string.
-fn to_scheme(name: &str, raw: &str, source: &str, active_name: &str) -> Scheme {
+pub(crate) fn to_scheme(name: &str, raw: &str, source: &str, active_name: &str) -> Scheme {
     let paths = split_scheme(raw);
     let mut roles = Vec::with_capacity(ROLES.len());
     let mut defined = 0;
@@ -250,6 +252,11 @@ fn to_scheme(name: &str, raw: &str, source: &str, active_name: &str) -> Scheme {
     // anybody can sensibly switch to.
     let healthy = defined > 0 && missing.is_empty() && !paths[0].trim().is_empty();
 
+    let removable = source == "user"
+        && roles[0]
+            .path
+            .to_ascii_lowercase()
+            .contains(r"\cursors\packs\");
     Scheme {
         name: name.to_string(),
         source: source.to_string(),
@@ -258,6 +265,7 @@ fn to_scheme(name: &str, raw: &str, source: &str, active_name: &str) -> Scheme {
         available,
         missing,
         healthy,
+        removable,
         roles,
     }
 }
@@ -301,7 +309,7 @@ fn read_schemes(
 
 /// The name Windows records for the configuration in use.
 #[cfg(windows)]
-fn active_scheme_name() -> String {
+pub(crate) fn active_scheme_name() -> String {
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 

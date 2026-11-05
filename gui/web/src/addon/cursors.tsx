@@ -1,8 +1,8 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Eye, MousePointer2, RotateCcw, Undo2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, Compass, Download, ExternalLink, Eye, MousePointer2, RotateCcw, Search, Trash2, Undo2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { errText, type CursorLibrary, type CursorScheme } from "../lib/api";
-import { call, toast } from "./bridge";
+import { call, confirm, toast } from "./bridge";
 
 const api = {
   cursorSchemes: () => call<CursorLibrary>("schemes"),
@@ -10,7 +10,16 @@ const api = {
   cursorReset: () => call<string>("reset"),
   cursorRestore: () => call<string>("restore"),
   cursorPreview: (path: string, size: number) => call<string>("preview", { path, size }),
+  catalog: () => call<CatalogItem[]>("catalog"),
+  search: (query: string) => call<Found[]>("search", { query }),
+  install: (source: string, label?: string) => call<InstallJob>("install", { source, label }),
+  installStatus: () => call<InstallJob>("installStatus"),
+  remove: (name: string) => call<string>("remove", { name }),
+  openLink: (url: string) => call<void>("openLink", { url }),
 };
+type CatalogItem = { id: string; name: string; author: string; blurb: string; tags: string[]; repo: string; size_mb: number; installed: boolean };
+type Found = { repo: string; name: string; description: string; stars: number; url: string; updated: string };
+type InstallJob = { busy: boolean; stage: string; what: string; error: string; done: string[]; serial: number };
 /* The host's run(): show the answer, or why it failed. */
 const useStore = () => ({
   run: async <T,>(p: Promise<T>, ok?: string) => {
@@ -18,7 +27,7 @@ const useStore = () => ({
     catch (e) { toast(errText(e), "bad"); return undefined; }
   },
 });
-import { Button, Card, Empty, PageHead, Pill, cx } from "../ui/kit";
+import { Button, Card, Empty, PageHead, Pill, Segmented, cx } from "../ui/kit";
 
 const art = new Map<string, Promise<string>>();
 const preview = (path: string, size = 64) => {
@@ -37,6 +46,29 @@ export function Cursors() {
   useEffect(() => { load(); }, []);
 
   const act = async (p: Promise<string>) => { await run(p); load(); };
+  const [tab, setTab] = useState<"mine" | "discover">("mine");
+  const [job, setJob] = useState<InstallJob | null>(null);
+  const seen = useRef(0);
+  /* Installing runs in the add-on on its own thread; poll until it finishes. */
+  useEffect(() => {
+    if (!job?.busy) return;
+    const t = setInterval(() => api.installStatus().then((j) => {
+      setJob(j);
+      if (!j.busy && j.serial !== seen.current) {
+        seen.current = j.serial;
+        if (j.error) toast(j.error, "bad");
+        else { toast(`Installed ${j.done.length} cursor set${j.done.length === 1 ? "" : "s"} — find them in My cursors`, "good"); load(); }
+      }
+    }).catch(() => {}), 700);
+    return () => clearInterval(t);
+  }, [job?.busy]);
+  const install = async (source: string, label: string) => {
+    try { setJob(await api.install(source, label)); } catch (e) { toast(errText(e), "bad"); }
+  };
+  const uninstall = async (s: CursorScheme) => {
+    if (!(await confirm({ title: `Remove ${s.name}?`, body: "Its files are deleted from this PC. You can install it again from Discover.", ok: "Remove", danger: true }))) return;
+    await act(api.remove(s.name));
+  };
 
   const schemes = [...(lib?.schemes ?? [])].sort((a, b) => Number(b.active) - Number(a.active) || Number(b.source === "user") - Number(a.source === "user") || a.name.localeCompare(b.name));
 
@@ -47,20 +79,25 @@ export function Cursors() {
         sub="Swap the whole pointer set in one click. Every change can be undone."
         right={
           <>
+            <Segmented value={tab} onChange={setTab} options={[{ value: "mine", label: "My cursors" }, { value: "discover", label: <><Compass className="size-4 inline -mt-0.5 mr-1" />Discover</> }]} />
             <Button tone="ghost" icon={<Undo2 className="size-4" />} disabled={!lib?.snapshots} onClick={() => act(api.cursorRestore())}>Undo last change</Button>
             <Button icon={<RotateCcw className="size-4" />} onClick={() => act(api.cursorReset())}>Windows default</Button>
           </>
         }
       />
+      {job?.busy && <Card className="p-4 mb-4 text-sm text-ink-2">Installing {job.what}… {job.stage}</Card>}
+      {tab === "discover" && <Discover job={job} onInstall={install} />}
+      {tab === "mine" && <>
       {err && <Card className="p-6 text-bad">{err}</Card>}
-      {lib && schemes.length === 0 && <Card><Empty icon={<MousePointer2 />} title="No cursor packs installed">Install a pack from its .inf file, then come back here.</Empty></Card>}
+      {lib && schemes.length === 0 && <Card><Empty icon={<MousePointer2 />} title="No cursor packs installed">Open Discover to find and install one in a click.</Empty></Card>}
       <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(260px,1fr))]">
         {schemes.map((s, i) => (
           <motion.div key={s.source + s.name} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: Math.min(i, 12) * 0.03 }}>
-            <SchemeCard s={s} onUse={() => act(api.cursorActivate(s.name))} onPreview={() => setPeek(s)} />
+            <SchemeCard s={s} onUse={() => act(api.cursorActivate(s.name))} onPreview={() => setPeek(s)} onRemove={s.removable && !s.active ? () => uninstall(s) : undefined} />
           </motion.div>
         ))}
       </div>
+      </>}
       <AnimatePresence>
         {peek && (
           <Preview
@@ -167,7 +204,7 @@ function Preview({ s, onClose, onUse }: { s: CursorScheme; onClose: () => void; 
   );
 }
 
-function SchemeCard({ s, onUse, onPreview }: { s: CursorScheme; onUse: () => void; onPreview: () => void }) {
+function SchemeCard({ s, onUse, onPreview, onRemove }: { s: CursorScheme; onUse: () => void; onPreview: () => void; onRemove?: () => void }) {
   const show = ["Arrow", "Hand", "IBeam", "Wait", "SizeAll"].map((k) => s.roles.find((r) => r.key === k)).filter(Boolean);
   return (
     <Card className={cx("p-5 h-full flex flex-col", s.active && "ring-2 ring-accent")}>
@@ -188,6 +225,7 @@ function SchemeCard({ s, onUse, onPreview }: { s: CursorScheme; onUse: () => voi
         {s.healthy ? (
           <div className="flex gap-2">
           <Button tone="ghost" icon={<Eye className="size-4" />} onClick={onPreview}>Preview</Button>
+          {onRemove && <Button tone="ghost" aria-label={`Remove ${s.name}`} icon={<Trash2 className="size-4" />} onClick={onRemove} />}
           <Button className="flex-1" tone={s.active ? "soft" : "primary"} disabled={s.active} icon={s.active ? <Check className="size-4" /> : undefined} onClick={onUse}>
             {s.active ? "Using this" : "Use this pack"}
           </Button>
@@ -197,6 +235,91 @@ function SchemeCard({ s, onUse, onPreview }: { s: CursorScheme; onUse: () => voi
         )}
       </div>
     </Card>
+  );
+}
+
+/* Discover: curated packs, GitHub search, or any zip link. */
+const FILTERS = ["all", "popular", "dark", "light", "colour", "apple", "modern", "flat", "classic"];
+function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (source: string, label: string) => void }) {
+  const [items, setItems] = useState<CatalogItem[]>([]);
+  const [filter, setFilter] = useState("all");
+  const [q, setQ] = useState("");
+  const [found, setFound] = useState<Found[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [link, setLink] = useState("");
+  const busy = Boolean(job?.busy);
+  useEffect(() => { api.catalog().then(setItems).catch(() => {}); }, [job?.serial]);
+  const shown = items.filter((i) => (filter === "all" || i.tags.includes(filter)) && (!q.trim() || (i.name + i.author + i.blurb).toLowerCase().includes(q.trim().toLowerCase())));
+  const search = async () => {
+    setSearching(true);
+    try { setFound(await api.search(q)); } catch (e) { toast(errText(e), "bad"); } finally { setSearching(false); }
+  };
+  const add = link.trim().startsWith("https://") && /^https:\/\/[^ ]+$/.test(link.trim());
+  return (
+    <div className="grid gap-6">
+      <Card className="p-4 flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[220px]">
+          <Search className="size-4 absolute left-3 top-1/2 -translate-y-1/2 text-ink-3" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} placeholder="Search packs, or search GitHub for more…"
+            className="w-full h-10 rounded-pill bg-paper-2 pl-9 pr-4 text-sm outline-none focus:ring-2 ring-accent" />
+        </div>
+        <Button tone="primary" busy={searching} onClick={search}>Search GitHub</Button>
+      </Card>
+      <div className="flex flex-wrap gap-2">
+        {FILTERS.map((f) => (
+          <button key={f} onClick={() => setFilter(f)} className={cx("px-3.5 h-8 rounded-pill text-sm capitalize transition-colors", filter === f ? "bg-accent text-accent-ink" : "bg-paper-2 text-ink-2 hover:bg-sunk")}>{f}</button>
+        ))}
+      </div>
+      <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(280px,1fr))]">
+        {shown.map((i) => (
+          <Card key={i.id} className="p-5 flex flex-col">
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="font-medium truncate">{i.name}</div>
+                <div className="text-xs text-ink-3">by {i.author} · {i.size_mb} MB</div>
+              </div>
+              {i.installed && <Pill tone="good">Installed</Pill>}
+            </div>
+            <p className="text-sm text-ink-2 mt-3 flex-1">{i.blurb}</p>
+            <div className="flex flex-wrap gap-1.5 mt-3">{i.tags.map((t) => <Pill key={t}>{t}</Pill>)}</div>
+            <div className="flex gap-2 mt-4">
+              <Button tone="ghost" aria-label="View on GitHub" icon={<ExternalLink className="size-4" />} onClick={() => api.openLink(`https://github.com/${i.repo}`)} />
+              <Button className="flex-1" tone={i.installed ? "soft" : "primary"} disabled={busy} icon={<Download className="size-4" />} onClick={() => onInstall(i.id, i.name)}>
+                {i.installed ? "Reinstall" : "Install"}
+              </Button>
+            </div>
+          </Card>
+        ))}
+        {shown.length === 0 && <Card className="p-6 text-ink-2 col-span-full">Nothing in the list matches. Try Search GitHub.</Card>}
+      </div>
+
+      {found && (
+        <div>
+          <h3 className="text-lg mb-3">From GitHub</h3>
+          <div className="grid gap-3">
+            {found.length === 0 && <Card className="p-5 text-ink-2">No repositories found.</Card>}
+            {found.map((f) => (
+              <Card key={f.repo} className="p-4 flex items-center gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium truncate">{f.repo} <span className="text-xs text-ink-3 font-normal">★ {f.stars} · updated {f.updated}</span></div>
+                  <div className="text-sm text-ink-2 truncate">{f.description || "No description"}</div>
+                </div>
+                <Button tone="ghost" aria-label="View on GitHub" icon={<ExternalLink className="size-4" />} onClick={() => api.openLink(f.url)} />
+                <Button disabled={busy} icon={<Download className="size-4" />} onClick={() => onInstall(`repo:${f.repo}`, f.repo)}>Install</Button>
+              </Card>
+            ))}
+          </div>
+          <p className="text-xs text-ink-3 mt-3">Only repositories whose latest release has a Windows cursor zip can be installed. Anything you install comes from its author, not Audio Chill.</p>
+        </div>
+      )}
+
+      <Card className="p-4 flex flex-wrap items-center gap-3">
+        <div className="text-sm text-ink-2">Have a link to a cursor zip?</div>
+        <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…/pack.zip"
+          className="flex-1 min-w-[220px] h-10 rounded-pill bg-paper-2 px-4 text-sm outline-none focus:ring-2 ring-accent" />
+        <Button disabled={!add || busy} onClick={() => onInstall(link.trim(), "that pack")}>Install from link</Button>
+      </Card>
+    </div>
   );
 }
 

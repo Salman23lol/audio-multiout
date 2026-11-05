@@ -47,7 +47,7 @@ export type KeysStatus = {
 export type CursorRole = { key: string; name: string; detail: string; path: string; file: string; available: boolean };
 export type CursorScheme = {
   name: string; source: "user" | "windows"; active: boolean; defined: number; available: number;
-  missing: string[]; healthy: boolean; roles: CursorRole[];
+  missing: string[]; healthy: boolean; removable?: boolean; roles: CursorRole[];
 };
 export type CursorLibrary = { active: string; schemes: CursorScheme[]; snapshots: number; snapshot_dir: string };
 

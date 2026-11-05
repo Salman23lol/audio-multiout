@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cursors;
+mod store;
 
 use chill_addon_sdk::{Env, Value, json, param, serve};
 
@@ -17,6 +18,23 @@ fn main() {
             "reset" => to(cursors::cursor_reset(&data)),
             "restore" => to(cursors::cursor_restore(&data)),
             "preview" => to(cursors::cursor_preview(param(&params, "path")?, param(&params, "size").ok())),
+            "catalog" => Ok(serde_json::to_value(store::catalog(&data)).unwrap_or(Value::Null)),
+            "search" => store::search(&param::<String>(&params, "query").unwrap_or_default()).map(|r| serde_json::to_value(r).unwrap_or(Value::Null)),
+            "install" => {
+                let source: String = param(&params, "source")?;
+                store::start_install(&data, source, param(&params, "label").ok())?;
+                Ok(store::status_json())
+            }
+            "installStatus" => Ok(store::status_json()),
+            "remove" => to(store::remove(&data, &param::<String>(&params, "name")?)),
+            "openLink" => {
+                let url: String = param(&params, "url")?;
+                if !url.starts_with("https://github.com/") {
+                    return Err("Only GitHub links can be opened from here.".into());
+                }
+                std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn().map_err(|e| e.to_string())?;
+                Ok(Value::Null)
+            }
             "summary" => {
                 let lib = cursors::cursor_schemes(&data)?;
                 Ok(json!({ "running": true, "text": if lib.active.is_empty() { "Custom mix".to_string() } else { lib.active } }))
