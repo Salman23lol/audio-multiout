@@ -1,7 +1,7 @@
-/* Inside an add-on's frame there is no Tauri: every call goes to the host
+﻿/* Inside an add-on's frame there is no Tauri: every call goes to the host
  * page, which relays it to the add-on's own process and posts the answer back. */
 let seq = 0;
-const waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: unknown) => void }>();
+const waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>();
 
 window.addEventListener("message", (e) => {
   const d = e.data;
@@ -9,20 +9,37 @@ window.addEventListener("message", (e) => {
   const w = waiting.get(d.id);
   if (!w) return;
   waiting.delete(d.id);
-  if ("error" in d) w.fail(d.error);
+  if ("error" in d) w.fail(toError(d.error));
   else w.ok(d.result);
 });
 
+/** Readable text for anything thrown: no "[object Object]", no "Error: " prefix. */
+export function errText(e: unknown): string {
+  let m: unknown = e;
+  if (e && typeof e === "object") {
+    const o = e as Record<string, unknown>;
+    m = o.message ?? o.error ?? o.msg;
+    if (m && typeof m === "object") m = (m as Record<string, unknown>).message;
+    if (m == null) { try { m = JSON.stringify(e); } catch { m = ""; } }
+  }
+  const t = String(m ?? "").replace(/^(\w*Error):\s*/, "").trim();
+  return t && t !== "{}" ? t : "Something went wrong.";
+}
+class CallError extends Error {
+  override name = "Error";
+  override toString() { return this.message; } // so existing String(e) callers read cleanly
+}
+function toError(e: unknown): Error { return e instanceof CallError ? e : new CallError(errText(e)); }
 /** Ask this add-on's own process. */
 export function call<T = unknown>(method: string, params?: unknown): Promise<T> {
   const id = ++seq;
   return new Promise<T>((ok, fail) => {
-    waiting.set(id, { ok: ok as (v: unknown) => void, fail });
+    waiting.set(id, { ok: ok as (v: unknown) => void, fail: fail as (e: Error) => void });
     window.parent.postMessage({ __chill: "call", id, method, params: params ?? null }, "*");
     // Most answers are instant; a few wait for a person (a key press, a file).
     const slow = ["record", "browseProgram", "importKeys", "installDriver"].includes(method);
     setTimeout(() => {
-      if (waiting.delete(id)) fail("The add-on did not answer.");
+      if (waiting.delete(id)) fail(toError("The add-on did not answer."));
     }, slow ? 125000 : 10000);
   });
 }
@@ -62,3 +79,4 @@ export function onEvent(fn: (name: string, data: unknown) => void): () => void {
   window.addEventListener("message", h);
   return () => window.removeEventListener("message", h);
 }
+
