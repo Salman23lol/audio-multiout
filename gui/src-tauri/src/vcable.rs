@@ -1,4 +1,4 @@
-//! Making room for a middle-man on a machine that has none.
+﻿//! Making room for a middle-man on a machine that has none.
 //!
 //! # The problem this solves
 //!
@@ -44,7 +44,7 @@ use std::os::windows::process::CommandExt;
 const NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATEMASK_ALL, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -111,6 +111,63 @@ pub struct VirtualInput {
     /// could be reached at all. When false the UI offers Windows' own page.
     can_set_default: bool,
     download_url: String,
+    /// Cable endpoints Windows knows but that are disabled, unplugged or not present.
+    inactive_cables: Vec<String>,
+    /// Classification of the above: `not_installed`, `disabled` or `ready`.
+    health: CableHealth,
+}
+
+/// What the cable looks like to Windows, ignoring any install in progress
+/// (the UI layers that on top, since only it knows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CableHealth {
+    /// No cable endpoint of any state.
+    NotInstalled,
+    /// Installed, but Windows lists no active cable: disabled or unplugged.
+    Disabled,
+    /// At least one active cable endpoint.
+    Ready,
+}
+
+/// Classify from counts of active and inactive cable endpoints. Pure.
+pub fn classify_health(active: usize, inactive: usize) -> CableHealth {
+    if active > 0 {
+        CableHealth::Ready
+    } else if inactive > 0 {
+        CableHealth::Disabled
+    } else {
+        CableHealth::NotInstalled
+    }
+}
+
+/// Names of cable endpoints that exist but are not active. Read-only.
+fn inactive_cables() -> Vec<String> {
+    ensure_com();
+    unsafe {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let Ok(list) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATEMASK_ALL)) else {
+            return Vec::new();
+        };
+        let count = list.GetCount().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(device) = list.Item(i) else { continue };
+            if device.GetState().map(|s| s == DEVICE_STATE_ACTIVE).unwrap_or(true) {
+                continue;
+            }
+            if let Some(name) = friendly_name(&device)
+                && family_of(&name).is_some()
+            {
+                out.push(name);
+            }
+        }
+        out
+    }
 }
 
 /// COM has to be live on whichever thread this landed on. Tauri runs commands
@@ -231,7 +288,11 @@ pub fn status() -> Result<VirtualInput, String> {
         .map(|e| e.name.clone());
     let cable_is_default = endpoints.iter().any(|e| e.is_default && e.family.is_some());
 
+    let inactive = inactive_cables();
+    let health = classify_health(cables.len(), inactive.len());
     Ok(VirtualInput {
+        inactive_cables: inactive,
+        health,
         can_set_default: policy_config().is_ok(),
         endpoints,
         physical,
@@ -605,6 +666,14 @@ pub fn uninstall(app: &tauri::AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_is_classified() {
+        assert_eq!(classify_health(0, 0), CableHealth::NotInstalled);
+        assert_eq!(classify_health(0, 2), CableHealth::Disabled);
+        assert_eq!(classify_health(1, 0), CableHealth::Ready);
+        assert_eq!(classify_health(1, 1), CableHealth::Ready);
+    }
 
     /// Name matching is the whole of cable detection, so it is worth pinning:
     /// a speaker must never be taken for a cable, and the endpoint names the
