@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   AudioLines, Cog, Info, LayoutDashboard, Minus, Moon, Puzzle, Square, SlidersHorizontal, Sun, X, Monitor, Search,
 } from "lucide-react";
@@ -8,18 +8,22 @@ import { api, on } from "./lib/api";
 import { setPrefs, usePrefs } from "./lib/prefs";
 import { useStore } from "./lib/store";
 import { cx, spring } from "./ui/kit";
-import { CommandPalette, type PaletteItem } from "./ui/CommandPalette";
+import type { PaletteItem } from "./ui/CommandPalette";
 import { Toasts } from "./ui/Toasts";
 import { UpdateBar } from "./ui/UpdateBar";
 import { DialogHost } from "./ui/Dialog";
 import { Home } from "./pages/Home";
 import { Audio } from "./pages/Audio";
-import { Equalizer } from "./pages/Equalizer";
-import { Store } from "./pages/Store";
+
 import { AddonFrame } from "./pages/AddonFrame";
-import { SettingsPage } from "./pages/Settings";
-import { About } from "./pages/About";
 import { Welcome } from "./pages/Welcome";
+
+// Rarely used screens load on demand to keep startup small.
+const Equalizer = lazy(() => import("./pages/Equalizer").then((m) => ({ default: m.Equalizer })));
+const Store = lazy(() => import("./pages/Store").then((m) => ({ default: m.Store })));
+const SettingsPage = lazy(() => import("./pages/Settings").then((m) => ({ default: m.SettingsPage })));
+const About = lazy(() => import("./pages/About").then((m) => ({ default: m.About })));
+const CommandPalette = lazy(() => import("./ui/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 
 export type View = "dashboard" | "audio" | "equalizer" | "addons" | "settings" | "about" | `addon:${string}`;
 
@@ -127,7 +131,7 @@ export function App() {
                 transition={{ duration: reduce ? 0.01 : 0.26, ease: [0.16, 1, 0.3, 1] }}
                 className="max-w-[1180px] mx-auto"
               >
-                {page}
+                <Suspense fallback={<div role="status" className="text-ink-3 text-sm py-10">Loading…</div>}>{page}</Suspense>
               </motion.div>
             </AnimatePresence>
           </div>
@@ -135,7 +139,7 @@ export function App() {
       </div>
       <Toasts />
       <DialogHost />
-      <CommandPalette open={palette} onClose={() => setPalette(false)} items={items} />
+      {palette && <Suspense fallback={null}><CommandPalette open={palette} onClose={() => setPalette(false)} items={items} /></Suspense>}
       {settings && !settings.onboarded && <Welcome go={setView} />}
     </div>
   );
