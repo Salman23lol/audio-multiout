@@ -101,6 +101,26 @@ mod media {
             _ => base.to_string(),
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::pretty_app;
+
+        #[test]
+        fn exe_suffix_and_browsers() {
+            assert_eq!(pretty_app("Spotify.exe"), "Spotify");
+            assert_eq!(pretty_app("MSEDGE.EXE"), "Edge");
+            assert_eq!(pretty_app("chrome.exe"), "Chrome");
+            assert_eq!(pretty_app("firefox"), "Firefox");
+            assert_eq!(pretty_app("opera.exe"), "Opera");
+        }
+
+        #[test]
+        fn store_app_ids_use_the_part_after_bang() {
+            assert_eq!(pretty_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
+            assert_eq!(pretty_app(""), "");
+        }
+    }
 }
 
 fn main() {
