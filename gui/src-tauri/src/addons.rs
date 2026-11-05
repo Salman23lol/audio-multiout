@@ -752,7 +752,8 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
             i += 3;
@@ -900,4 +901,104 @@ pub fn overlay_open_app(window: tauri::WebviewWindow) {
         let _ = w.set_focus();
     }
     let _ = tauri::Emitter::emit(app, "show-view", format!("addon:{id}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn ids_are_lowercase_digits_and_dashes_only() {
+        assert!(valid_id("keyboard-2"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("Key"));
+        assert!(!valid_id("a/b"));
+        assert!(!valid_id(".."));
+        assert!(!valid_id("a b"));
+        assert!(valid_id(&"a".repeat(32)));
+        assert!(!valid_id(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn slow_methods_get_the_long_timeout() {
+        assert_eq!(call_timeout("record"), SLOW_CALL_TIMEOUT);
+        assert_eq!(call_timeout("installDriver"), SLOW_CALL_TIMEOUT);
+        assert_eq!(call_timeout("status"), CALL_TIMEOUT);
+        assert_eq!(call_timeout(""), CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn app_id_is_prefixed() {
+        assert_eq!(app_id("x"), "chill-addon-x");
+    }
+
+    #[test]
+    fn prefs_default_to_auto_update_on() {
+        assert!(Prefs::default().auto_update);
+        let p: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(p.auto_update && p.disabled.is_empty());
+        let p: Prefs = serde_json::from_str(r#"{"auto_update":false,"disabled":["a"]}"#).unwrap();
+        assert!(!p.auto_update && p.disabled == ["a"]);
+    }
+
+    #[test]
+    fn percent_decoding_handles_plain_bad_and_truncated_input() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%2e%2E/x"), "../x");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%ff"), "\u{fffd}");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn percent_decoding_does_not_panic_inside_a_multibyte_char() {
+        // "%a" followed by a 2-byte char: slicing 3 bytes would split it.
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("x%é1"), "x%é1");
+    }
+
+    fn zip_with(name: &str, entries: &[(&str, &str)]) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("amo-addons-test-{}-{name}.zip", std::process::id()));
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        for (n, c) in entries {
+            w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(c.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn unpack_refuses_entries_that_escape_the_folder() {
+        let z = zip_with("slip", &[("../evil.txt", "x")]);
+        let into = std::env::temp_dir().join(format!("amo-addons-test-{}-slip", std::process::id()));
+        let err = unpack(&z, &into).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        assert!(!into.parent().unwrap().join("evil.txt").exists());
+        assert!(!into.exists());
+        let _ = std::fs::remove_file(&z);
+        let _ = std::fs::remove_dir_all(into.with_extension("new"));
+    }
+
+    #[test]
+    fn unpack_requires_a_manifest_and_its_program() {
+        let z = zip_with("nomanifest", &[("readme.txt", "x")]);
+        let into = std::env::temp_dir().join(format!("amo-addons-test-{}-nm", std::process::id()));
+        assert!(unpack(&z, &into).unwrap_err().contains("addon.json"));
+        let _ = std::fs::remove_file(&z);
+        let _ = std::fs::remove_dir_all(into.with_extension("new"));
+    }
+
+    #[test]
+    fn unpack_rejects_garbage() {
+        let p = std::env::temp_dir().join(format!("amo-addons-test-{}-bad.zip", std::process::id()));
+        std::fs::write(&p, b"not a zip").unwrap();
+        let into = std::env::temp_dir().join(format!("amo-addons-test-{}-bad", std::process::id()));
+        assert!(unpack(&p, &into).unwrap_err().contains("not a valid add-on"));
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(into.with_extension("new"));
+    }
 }
