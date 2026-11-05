@@ -114,3 +114,20 @@ pub fn delays(latencies: &[(String, f32)]) -> Result<Vec<(String, u32)>> {
     }
     Ok(latencies.iter().map(|(n, l)| (n.clone(), (slowest - l).round().max(0.0) as u32)).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::delays;
+    fn l(v: &[(&str, f32)]) -> Vec<(String, f32)> { v.iter().map(|(n, x)| (n.to_string(), *x)).collect() }
+
+    #[test]
+    fn aligns_to_slowest() {
+        let d = delays(&l(&[("a", 20.0), ("bt", 180.4), ("c", 100.6)])).unwrap();
+        assert_eq!(d, vec![("a".into(), 160), ("bt".into(), 0), ("c".into(), 80)]);
+    }
+    #[test]
+    fn empty_is_error_and_single_is_zero() {
+        assert!(delays(&[]).is_err());
+        assert_eq!(delays(&l(&[("a", 5.0)])).unwrap()[0].1, 0);
+    }
+}

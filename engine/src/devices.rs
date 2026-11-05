@@ -95,6 +95,13 @@ fn score(cfg: &SupportedStreamConfig, default: &SupportedStreamConfig) -> i32 {
 /// Names matter because indices are not stable: they shift the moment a
 /// headset is plugged in or unplugged.
 pub fn resolve(entries: &[Entry], sel: &str) -> Result<usize> {
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    resolve_names(&names, sel)
+}
+
+/// [`resolve`] over bare names, so the matching rules can be tested without
+/// real devices.
+pub(crate) fn resolve_names(names: &[&str], sel: &str) -> Result<usize> {
     let sel = sel.trim();
     if sel.is_empty() {
         return Err(anyhow!("empty device selector"));
@@ -102,17 +109,17 @@ pub fn resolve(entries: &[Entry], sel: &str) -> Result<usize> {
 
     if sel.chars().all(|c| c.is_ascii_digit()) {
         let i: usize = sel.parse().context("invalid device index")?;
-        if i >= entries.len() {
-            return Err(anyhow!("index {i} out of range (0..{})", entries.len()));
+        if i >= names.len() {
+            return Err(anyhow!("index {i} out of range (0..{})", names.len()));
         }
         return Ok(i);
     }
 
     let needle = sel.to_lowercase();
-    let hits: Vec<usize> = entries
+    let hits: Vec<usize> = names
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.name.to_lowercase().contains(&needle))
+        .filter(|(_, e)| e.to_lowercase().contains(&needle))
         .map(|(i, _)| i)
         .collect();
 
@@ -120,11 +127,11 @@ pub fn resolve(entries: &[Entry], sel: &str) -> Result<usize> {
         1 => Ok(hits[0]),
         0 => Err(anyhow!("no output device matches \"{sel}\" (try --list)")),
         _ => {
-            let names: Vec<&str> = hits.iter().map(|&i| entries[i].name.as_str()).collect();
+            let matched: Vec<&str> = hits.iter().map(|&i| names[i]).collect();
             Err(anyhow!(
                 "\"{sel}\" matches {} devices: {}. Be more specific, or use an index.",
                 hits.len(),
-                names.join(", ")
+                matched.join(", ")
             ))
         }
     }
@@ -136,5 +143,25 @@ impl Entry {
         self.device
             .default_output_config()
             .context("querying default output config")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_names;
+    const N: [&str; 3] = ["Speakers (Realtek)", "Headphones (WH-1000XM4)", "Headset (Realtek)"];
+
+    #[test]
+    fn index_and_bounds() {
+        assert_eq!(resolve_names(&N, " 1 ").unwrap(), 1);
+        assert!(resolve_names(&N, "3").is_err());
+        assert!(resolve_names(&N, "  ").is_err());
+    }
+    #[test]
+    fn name_match_is_case_insensitive_and_unique() {
+        assert_eq!(resolve_names(&N, "wh-1000").unwrap(), 1);
+        assert!(resolve_names(&N, "nothing").is_err());
+        let e = resolve_names(&N, "realtek").unwrap_err().to_string();
+        assert!(e.contains("matches 2 devices") && e.contains("Speakers") && e.contains("Headset"));
     }
 }
