@@ -25,7 +25,7 @@ export function Button({ tone = "soft", size = "md", busy, icon, children, class
       whileTap={{ scale: 0.96 }}
       transition={spring}
       className={cx(
-        "inline-flex items-center justify-center rounded-pill font-medium whitespace-nowrap select-none",
+        "inline-flex items-center justify-center rounded-pill font-medium whitespace-nowrap select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-paper",
         "transition-[background-color,color,filter,opacity] duration-150 disabled:opacity-45 disabled:pointer-events-none",
         tones[tone], sizes[size], className,
       )}
@@ -56,7 +56,7 @@ export function Switch({ on, onChange, label, disabled }: { on: boolean; onChang
       disabled={disabled}
       onClick={() => onChange(!on)}
       className={cx(
-        "relative h-7 w-12 shrink-0 rounded-pill transition-colors duration-200 disabled:opacity-45",
+        "relative h-7 w-12 shrink-0 rounded-pill transition-colors duration-200 disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-paper",
         on ? "bg-accent" : "bg-sunk",
       )}
     >
@@ -91,7 +91,7 @@ export function Slider({
         }}
       />
       <span
-        className="absolute size-5 rounded-pill bg-card shadow-lift border-2 transition-transform duration-150 group-hover:scale-110 group-active:scale-95"
+        className="absolute size-5 rounded-pill bg-card shadow-lift border-2 transition-transform duration-150 group-hover:scale-110 group-active:scale-95 group-focus-within:ring-2 group-focus-within:ring-focus group-focus-within:ring-offset-2 group-focus-within:ring-offset-paper"
         style={{
           borderColor: fill,
           ...(vertical ? { left: "50%", bottom: `calc(${pct}% - 10px)`, transform: "translateX(-50%)" } : { top: "50%", left: `calc(${pct}% - 10px)`, transform: "translateY(-50%)" }),
@@ -99,6 +99,9 @@ export function Slider({
       />
       <input
         type="range"
+        aria-label={label}
+        aria-valuetext={format ? format(value) : undefined}
+        aria-orientation={vertical ? "vertical" : undefined}
         min={min} max={max} step={step} value={value}
         onChange={(e) => onChange(Number(e.target.value))}
         className={cx("absolute inset-0 opacity-0 cursor-pointer", vertical && "[writing-mode:vertical-lr] [direction:rtl]")}
@@ -125,13 +128,14 @@ export function Segmented<T extends string>({ value, options, onChange, size = "
 }) {
   const id = useId();
   return (
-    <div className="inline-flex rounded-pill bg-paper-2 p-1">
+    <div role="group" className="inline-flex rounded-pill bg-paper-2 p-1">
       {options.map((o) => (
         <button
           key={o.value}
           onClick={() => onChange(o.value)}
+          aria-pressed={value === o.value}
           className={cx(
-            "relative rounded-pill font-medium transition-colors whitespace-nowrap",
+            "relative rounded-pill font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-paper",
             size === "sm" ? "h-7 px-3 text-xs" : "h-8 px-4 text-sm",
             value === o.value ? "text-ink" : "text-ink-3 hover:text-ink-2",
           )}
@@ -154,7 +158,7 @@ export function Select({ value, onChange, options, className, label }: {
       aria-label={label}
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className={cx("h-10 rounded-pill bg-paper-2 px-4 pr-8 text-sm border-0 cursor-pointer hover:bg-sunk transition-colors", className)}
+      className={cx("h-10 rounded-pill bg-paper-2 px-4 pr-8 text-sm border-0 cursor-pointer hover:bg-sunk transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-paper", className)}
     >
       {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
     </select>
