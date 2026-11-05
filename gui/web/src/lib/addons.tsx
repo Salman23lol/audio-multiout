@@ -39,7 +39,7 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     setLoading(true);
     try { setAddons(await api.addonsRefresh()); setStoreError(null); }
-    catch (e) { setStoreError(errText(e)); api.addonsList().then(setAddons).catch(() => {}); }
+    catch (e) { setStoreError(errText(e)); api.addonsList().then(setAddons).catch((e2) => setStoreError(errText(e2))); }
     setLoading(false);
   }, []);
 
@@ -55,6 +55,7 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   const act = useCallback(async (id: string, p: () => Promise<AddonView[]>, ok: string) => {
+    setProgress((x) => { const { [id]: _, ...rest } = x; return rest; });
     setBusy((b) => [...b, id]);
     try { setAddons(await p()); toast(ok, "good"); }
     catch (e) { toast(errText(e), "bad"); }
@@ -64,7 +65,7 @@ export function AddonsProvider({ children }: { children: ReactNode }) {
   const value = useMemo<Ctx>(() => ({
     addons, loading, storeError, busy, progress, refresh,
     install: (id) => act(id, () => api.addonsInstall(id), addons.find((a) => a.id === id)?.installed ? "Updated" : "Installed"),
-    updateAll: async () => { for (const a of addons.filter((x) => x.update)) await act(a.id, () => api.addonsInstall(a.id), `${a.name} updated`); },
+    updateAll: async () => { for (const a of addons.filter((x) => x.update && !busy.includes(x.id))) await act(a.id, () => api.addonsInstall(a.id), `${a.name} updated`); },
     remove: (id) => act(id, () => api.addonsRemove(id), "Removed"),
     setEnabled: (id, on) => act(id, () => api.addonsSetEnabled(id, on), on ? "Switched on" : "Switched off"),
   }), [addons, loading, storeError, busy, progress, refresh, act]);

@@ -34,7 +34,7 @@ export function UpdateBar() {
             <span className="relative grid place-items-center size-8 rounded-pill bg-accent text-accent-ink">
               {p!.stage === "ready" ? <RotateCw className="size-4" /> : p!.stage === "verifying" ? <ShieldCheck className="size-4" /> : p!.stage === "installing" ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
             </span>
-            <div className="relative flex-1 min-w-0 text-sm">
+            <div className="relative flex-1 min-w-0 text-sm" role="status" aria-live="polite">
               {p!.stage === "downloading" && <>Downloading version {p!.version} · <span className="font-mono tnum">{mb(p!.received)} / {mb(p!.total)} MB</span> — keep using the app</>}
               {p!.stage === "verifying" && <>Checking the download is genuine…</>}
               {p!.stage === "ready" && <><b className="font-medium">Version {p!.version} is ready.</b> Restart to finish — it takes a few seconds and your audio comes right back.</>}

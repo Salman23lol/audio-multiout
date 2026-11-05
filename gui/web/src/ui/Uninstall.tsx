@@ -23,7 +23,7 @@ export function Uninstall() {
       <AnimatePresence>
         {open && (
           <motion.div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 backdrop-blur-sm p-6" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => !busy && setOpen(false)}>
-            <motion.div initial={{ scale: 0.94 }} animate={{ scale: 1 }} exit={{ scale: 0.96 }} transition={spring} onClick={(e) => e.stopPropagation()}
+            <motion.div initial={{ scale: 0.94 }} animate={{ scale: 1 }} exit={{ scale: 0.96 }} transition={spring} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Uninstall Audio Chill" onKeyDown={(e) => { if (e.key === "Escape" && !busy) setOpen(false); }}
               className="w-full max-w-[440px] rounded-[26px] bg-card shadow-lift p-7">
               <h2 className="text-2xl">Uninstall Audio Chill?</h2>
               <p className="text-sm text-ink-2 mt-2">The app closes and is removed in the background. Nothing else on your PC is touched.</p>
@@ -32,7 +32,7 @@ export function Uninstall() {
                 <Switch label="Keep settings" on={keep} onChange={setKeep} />
               </label>
               <div className="flex justify-end gap-2 mt-6">
-                <Button tone="ghost" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
+                <Button tone="ghost" autoFocus disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
                 <Button tone="danger" disabled={busy} icon={busy ? <Loader2 className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
                   onClick={async () => {
                     setBusy(true);

@@ -1,10 +1,11 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowUpCircle, Check, ChevronRight, Download, ExternalLink, HardDrive, Package, Puzzle, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, errText } from "../lib/api";
 import { iconFor, useAddons } from "../lib/addons";
 import type { AddonView } from "../lib/api";
 import { ask } from "../ui/Dialog";
+import { useStore } from "../lib/store";
 import { Button, Card, Empty, PageHead, Pill, Segmented, Switch, cx, spring } from "../ui/kit";
 
 /* Short feature lists for the details panel; the catalog carries the one-line description. */
@@ -21,6 +22,7 @@ type Filter = "all" | "installed" | "available";
 
 export function Store({ open }: { open: (id: string) => void }) {
   const { addons, loading, storeError, refresh, updateAll, busy } = useAddons();
+  const { toast } = useStore();
   const [auto, setAuto] = useState<boolean | null>(null);
   useEffect(() => { api.addonsAutoUpdate().then(setAuto).catch(() => {}); }, []);
   const [filter, setFilter] = useState<Filter>("all");
@@ -42,17 +44,22 @@ export function Store({ open }: { open: (id: string) => void }) {
           { value: "installed", label: <>Installed <span className="text-ink-3">{installed}</span></> },
           { value: "available", label: <>Get more <span className="text-ink-3">{addons.length - installed}</span></> },
         ]} />
-        {updates > 0 && <Button size="sm" tone="primary" busy={busy.length > 0} icon={<ArrowUpCircle className="size-4" />} onClick={updateAll}>Update {updates === 1 ? "1 add-on" : `all ${updates}`}</Button>}
+        {updates > 0 && <Button size="sm" tone="primary" busy={busy.length > 0} disabled={busy.length > 0} icon={<ArrowUpCircle className="size-4" />} onClick={updateAll}>Update {updates === 1 ? "1 add-on" : `all ${updates}`}</Button>}
         <span className="flex-1" />
         {auto !== null && (
           <label className="flex items-center gap-2 text-sm text-ink-2" title="Check the store every few hours and install add-on updates by themselves">
             Update add-ons automatically
-            <Switch label="Update add-ons automatically" on={auto} onChange={async (v) => setAuto(await api.addonsAutoUpdate(v))} />
+            <Switch label="Update add-ons automatically" on={auto} onChange={async (v) => { try { setAuto(await api.addonsAutoUpdate(v)); } catch (e) { toast(errText(e), "bad"); } }} />
           </label>
         )}
       </div>
-      {storeError && <Card className="p-4 mb-5 text-sm text-bad bg-bad-soft border-transparent">Couldn't reach the add-on store: {storeError}</Card>}
-      {list.length === 0 && !loading && <Card><Empty icon={<Puzzle />} title={filter === "installed" ? "Nothing installed yet" : "Nothing here"}>Pick an add-on from “Get more”.</Empty></Card>}
+      {storeError && (
+        <Card role="alert" className="p-4 mb-5 text-sm text-bad bg-bad-soft border-transparent flex flex-wrap items-center gap-3">
+          <span className="flex-1 min-w-[200px]">Couldn't reach the add-on store — check your internet connection. Installed add-ons keep working. ({storeError})</span>
+          <Button size="sm" busy={loading} icon={<RefreshCw className="size-4" />} onClick={refresh}>Try again</Button>
+        </Card>
+      )}
+      {list.length === 0 && !loading && <Card><Empty icon={<Puzzle />} title={addons.length === 0 ? (storeError ? "The store is unavailable" : "The store is empty") : filter === "installed" ? "Nothing installed yet" : "Nothing here"}>{addons.length === 0 ? (storeError ? "Connect to the internet, then choose “Check store”." : "No add-ons are published right now. Check back later.") : filter === "installed" ? "Pick an add-on from “Get more”." : "Everything available is already installed."}</Empty></Card>}
       <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(300px,1fr))]">
         {list.map((a, i) => <AddonCard key={a.id} a={a} i={i} open={() => open(a.id)} details={() => setDetail(a.id)} />)}
       </div>
@@ -70,7 +77,7 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
   const on = Boolean(a.installed) && a.enabled;
   return (
     <motion.div initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }} whileHover={{ y: -3 }}>
-      <div onClick={details} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && details()}
+      <div onClick={details} role="button" tabIndex={0} aria-label={`${a.name} — details`} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); details(); } }}
         className={cx("group relative h-full rounded-card border p-5 flex flex-col cursor-pointer transition-[box-shadow,border-color,background-color]",
           on ? "bg-card border-accent/35 shadow-card hover:shadow-lift" : "bg-card/70 border-rule/60 hover:border-rule hover:shadow-card")}>
         {on && <span className="absolute inset-x-6 top-0 h-[3px] rounded-b-pill bg-accent" />}
@@ -96,17 +103,17 @@ function AddonCard({ a, i, open, details }: { a: AddonView; i: number; open: () 
         <p className="text-sm text-ink-2 mt-4 line-clamp-2 flex-1">{a.description}</p>
         {working && p ? (
           <div className="mt-4">
-            <div className="h-1.5 rounded-pill bg-sunk overflow-hidden">
+            <div className="h-1.5 rounded-pill bg-sunk overflow-hidden" role="progressbar" aria-label={`${a.name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={p.stage === "installing" || !p.total ? undefined : Math.round((p.received / p.total) * 100)}>
               <motion.div className="h-full bg-accent rounded-pill" animate={{ width: p.stage === "installing" ? "100%" : p.total ? `${(p.received / p.total) * 100}%` : "8%" }} />
             </div>
-            <div className="text-xs text-ink-3 mt-1">{p.stage === "installing" ? "Installing…" : `Downloading… ${p.total ? Math.round((p.received / p.total) * 100) : 0}%`}</div>
+            <div className="text-xs text-ink-3 mt-1" aria-live="polite">{p.stage === "installing" ? "Installing…" : `Downloading… ${p.total ? Math.round((p.received / p.total) * 100) : 0}%`}</div>
           </div>
         ) : (
           <div className="flex items-center gap-2 mt-4" onClick={(e) => e.stopPropagation()}>
             {!a.installed ? (
-              <Button size="sm" tone="primary" busy={working} disabled={!a.latest} icon={<Download className="size-4" />} onClick={() => install(a.id)}>Get</Button>
+              <Button size="sm" tone="primary" busy={working} disabled={working || !a.latest} aria-label={`Get ${a.name}`} icon={<Download className="size-4" />} onClick={() => install(a.id)}>Get</Button>
             ) : a.update ? (
-              <Button size="sm" tone="primary" busy={working} icon={<ArrowUpCircle className="size-4" />} onClick={() => install(a.id)}>Update to v{a.latest}</Button>
+              <Button size="sm" tone="primary" busy={working} disabled={working} aria-label={`Update ${a.name}`} icon={<ArrowUpCircle className="size-4" />} onClick={() => install(a.id)}>Update to v{a.latest}</Button>
             ) : (
               <Button size="sm" disabled={!on} onClick={open}>Open</Button>
             )}
@@ -128,7 +135,7 @@ function Details({ a, close, open }: { a: AddonView; close: () => void; open: ()
   return (
     <motion.div className="fixed inset-0 z-40 flex justify-end bg-ink/35 backdrop-blur-[2px]" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={close}>
       <motion.aside initial={{ x: 60, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 60, opacity: 0 }} transition={spring}
-        onClick={(e) => e.stopPropagation()} role="dialog" aria-label={a.name}
+        onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={a.name}
         className="h-full w-full max-w-[440px] bg-card shadow-lift overflow-y-auto">
         <div className="relative p-7 pb-6 bg-paper-2">
           <button onClick={close} aria-label="Close" className="absolute top-4 right-4 size-9 rounded-pill grid place-items-center hover:bg-card"><X className="size-5" /></button>
@@ -167,7 +174,7 @@ function Details({ a, close, open }: { a: AddonView; close: () => void; open: ()
                 <Button tone="primary" disabled={!on} icon={<ExternalLink className="size-4" />} onClick={open}>Open</Button>
                 {a.update && <Button busy={working} icon={<ArrowUpCircle className="size-4" />} onClick={() => install(a.id)}>Update</Button>}
                 <Button tone="danger" busy={working} icon={<Trash2 className="size-4" />} onClick={async () => {
-                  if (await ask({ title: `Remove ${a.name}?`, body: "It stops and its files are deleted. Your settings for it are kept, so getting it again picks up where you left off.", ok: "Remove", danger: true })) { await remove(a.id); close(); }
+                  if (await ask({ title: `Remove ${a.name}?`, body: `${a.name} stops and its files are deleted from this PC. Your settings for it are kept, so getting it again picks up where you left off.`, ok: "Remove", danger: true })) { await remove(a.id); close(); }
                 }}>Remove</Button>
               </>
             )}
