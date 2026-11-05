@@ -135,19 +135,7 @@ pub fn serve(env: &Env, mut handle: impl FnMut(&str, Value) -> Result<Value, Str
         }
     });
     for req in req_rx {
-        let line = req.to_string();
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(req) => {
-                let id = req.get("id").cloned().unwrap_or(Value::Null);
-                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                let params = req.get("params").cloned().unwrap_or(Value::Null);
-                match handle(method, params) {
-                    Ok(result) => json!({ "id": id, "result": result }),
-                    Err(error) => json!({ "id": id, "error": error }),
-                }
-            }
-            Err(e) => json!({ "id": null, "error": format!("unreadable request: {e}") }),
-        };
+        let reply = reply_to(&req, &mut handle);
         let _g = OUT.lock().unwrap();
         let mut out = std::io::stdout().lock();
         if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
@@ -157,8 +145,68 @@ pub fn serve(env: &Env, mut handle: impl FnMut(&str, Value) -> Result<Value, Str
     log("host went away, exiting");
 }
 
+/// Build the reply line for one request.
+fn reply_to(req: &Value, handle: &mut impl FnMut(&str, Value) -> Result<Value, String>) -> Value {
+    let line = req.to_string();
+    match serde_json::from_str::<Value>(&line) {
+        Ok(req) => {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            match handle(method, params) {
+                Ok(result) => json!({ "id": id, "result": result }),
+                Err(error) => json!({ "id": id, "error": error }),
+            }
+        }
+        Err(e) => json!({ "id": null, "error": format!("unreadable request: {e}") }),
+    }
+}
+
 /// Pull one typed parameter out of a request.
 pub fn param<T: serde::de::DeserializeOwned>(params: &Value, name: &str) -> Result<T, String> {
     let v = params.get(name).cloned().unwrap_or(Value::Null);
     serde_json::from_value(v).map_err(|e| format!("parameter \"{name}\": {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ok_reply_echoes_id_and_result() {
+        let mut h = |m: &str, p: Value| Ok(json!({ "m": m, "p": p }));
+        let r = reply_to(&json!({ "id": 7, "method": "status", "params": { "a": 1 } }), &mut h);
+        assert_eq!(r, json!({ "id": 7, "result": { "m": "status", "p": { "a": 1 } } }));
+    }
+
+    #[test]
+    fn error_reply_carries_message() {
+        let mut h = |_: &str, _: Value| Err::<Value, _>("nope".to_string());
+        assert_eq!(reply_to(&json!({ "id": "x", "method": "m" }), &mut h), json!({ "id": "x", "error": "nope" }));
+    }
+
+    #[test]
+    fn missing_fields_default() {
+        let mut seen = None;
+        let mut h = |m: &str, p: Value| { seen = Some((m.to_string(), p)); Ok(Value::Null) };
+        let r = reply_to(&json!({}), &mut h);
+        assert_eq!(r, json!({ "id": null, "result": null }));
+        assert_eq!(seen, Some((String::new(), Value::Null)));
+    }
+
+    #[test]
+    fn param_reads_typed_values() {
+        let p = json!({ "pid": 12, "name": "x", "f": 1.5 });
+        assert_eq!(param::<u32>(&p, "pid"), Ok(12));
+        assert_eq!(param::<String>(&p, "name"), Ok("x".into()));
+        assert_eq!(param::<f32>(&p, "f"), Ok(1.5));
+    }
+
+    #[test]
+    fn param_errors_name_the_parameter() {
+        let p = json!({ "pid": "text" });
+        assert!(param::<u32>(&p, "pid").unwrap_err().contains("parameter \"pid\""));
+        assert!(param::<u32>(&p, "absent").unwrap_err().contains("\"absent\""));
+        assert_eq!(param::<Option<u32>>(&p, "absent"), Ok(None));
+    }
 }
