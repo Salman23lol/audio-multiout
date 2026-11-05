@@ -1,9 +1,10 @@
+import { useRef, useState } from "react";
 import { motion } from "motion/react";
 import { Pause, Play, SkipBack, SkipForward, Music2 } from "lucide-react";
 
 export type Media = {
   playing: boolean; title: string | null; artist: string; album: string; app: string;
-  art: string | null; position: number; duration: number;
+  art: string | null; position: number; duration: number; can_seek?: boolean;
 };
 
 export const fmt = (s: number) => (s > 0 ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "");
@@ -44,6 +45,43 @@ export function Controls({ playing, act, size = 18 }: { playing: boolean; act: (
         {playing ? <Pause style={{ width: size, height: size }} fill="currentColor" /> : <Play style={{ width: size, height: size }} fill="currentColor" className="translate-x-px" />}
       </button>
       <button className={b} style={box} aria-label="Next" onClick={() => act("next")}><SkipForward style={{ width: size, height: size }} fill="currentColor" /></button>
+    </div>
+  );
+}
+
+export const clampSeek = (s: number, duration: number) => Math.max(0, Math.min(duration, Number.isFinite(s) ? s : 0));
+
+/** Progress bar: a slider (arrows ±5s, click/drag) when the player can seek, otherwise read-only. */
+export function Progress({ m, seek }: { m: Media; seek: (secs: number) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState<number | null>(null);
+  const shown = drag ?? Math.min(m.position, m.duration);
+  const at = (e: { clientX: number }) => {
+    const r = ref.current!.getBoundingClientRect();
+    return clampSeek(((e.clientX - r.left) / r.width) * m.duration, m.duration);
+  };
+  const bar = (
+    <div className="h-full bg-accent rounded-pill" style={{ width: `${Math.min(100, (shown / m.duration) * 100)}%`, transition: drag === null ? "width 1s linear" : "none" }} />
+  );
+  if (!m.can_seek) {
+    return (
+      <div className="h-1.5 rounded-pill bg-sunk overflow-hidden" role="progressbar" aria-label="Playback position" aria-valuemin={0} aria-valuemax={Math.round(m.duration)} aria-valuenow={Math.round(shown)} aria-valuetext={`${fmt(m.position)} of ${fmt(m.duration)}`}>{bar}</div>
+    );
+  }
+  return (
+    <div className="py-1.5 -my-1.5 cursor-pointer touch-none">
+      <div
+        ref={ref} tabIndex={0} role="slider" aria-label="Playback position" aria-valuemin={0} aria-valuemax={Math.round(m.duration)} aria-valuenow={Math.round(shown)} aria-valuetext={`${fmt(shown)} of ${fmt(m.duration)}`}
+        className="h-1.5 rounded-pill bg-sunk overflow-hidden focus-visible:ring-2 ring-accent outline-none"
+        onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); setDrag(at(e)); }}
+        onPointerMove={(e) => { if (drag !== null) setDrag(at(e)); }}
+        onPointerUp={(e) => { const v = at(e); setDrag(null); seek(v); }}
+        onPointerCancel={() => setDrag(null)}
+        onKeyDown={(e) => {
+          const d = e.key === "ArrowRight" || e.key === "ArrowUp" ? 5 : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -5 : 0;
+          if (d) { e.preventDefault(); e.stopPropagation(); seek(clampSeek(m.position + d, m.duration)); }
+        }}
+      >{bar}</div>
     </div>
   );
 }

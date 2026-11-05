@@ -6,6 +6,15 @@
 
 use chill_addon_sdk::{Env, Value, json, serve};
 
+/// Seconds into the track -> 100ns ticks, clamped to the timeline [start, end]
+/// (an unknown end, 0, only clamps at the start). NaN/negative become the start.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn seconds_to_ticks(secs: f64, start: i64, end: i64) -> i64 {
+    let t = if secs.is_finite() { (secs * 10_000_000.0).round().clamp(i64::MIN as f64, i64::MAX as f64) as i64 } else { 0 };
+    let t = t.max(start);
+    if end > start { t.min(end) } else { t }
+}
+
 #[cfg(windows)]
 mod media {
     use base64::Engine;
@@ -73,12 +82,23 @@ mod media {
                 "art": self.art,
                 "position": ticks(tl.as_ref().and_then(|t| t.Position().ok())),
                 "duration": ticks(tl.as_ref().and_then(|t| t.EndTime().ok())),
+                "can_seek": s.GetPlaybackInfo().and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false),
             })
         }
 
-        pub fn act(&self, what: &str) -> Result<(), String> {
+        pub fn act(&self, what: &str, position: Option<f64>) -> Result<(), String> {
             let s = self.session().ok_or("nothing is playing")?;
             let op = match what {
+                "seek" => {
+                    let can = s.GetPlaybackInfo().and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
+                    if !can { return Err("this player does not support seeking".into()); }
+                    let secs = position.ok_or("seek needs a position")?;
+                    let dur = s.GetTimelineProperties().ok().and_then(|t| t.EndTime().ok()).map(|t| t.Duration).unwrap_or(0);
+                    let start = s.GetTimelineProperties().ok().and_then(|t| t.StartTime().ok()).map(|t| t.Duration).unwrap_or(0);
+                    let ticks = super::seconds_to_ticks(secs, start, dur);
+                    let ok = wait(s.TryChangePlaybackPositionAsync(ticks).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    return if ok { Ok(()) } else { Err("the player refused to seek".into()) };
+                }
                 "toggle" => s.TryTogglePlayPauseAsync(),
                 "next" => s.TrySkipNextAsync(),
                 "previous" => s.TrySkipPreviousAsync(),
@@ -137,7 +157,8 @@ fn main() {
                 "state" => Ok(m.state()),
                 "control" => {
                     let what = params.get("action").and_then(Value::as_str).unwrap_or("");
-                    m.act(what)?;
+                    let pos = params.get("position").and_then(Value::as_f64);
+                    m.act(what, pos)?;
                     Ok(Value::Null)
                 }
                 "summary" => {
@@ -151,4 +172,18 @@ fn main() {
     }
     #[cfg(not(windows))]
     serve(&env, |_, _| Err("Windows only".into()));
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::seconds_to_ticks;
+
+    #[test]
+    fn converts_and_clamps() {
+        assert_eq!(seconds_to_ticks(1.5, 0, 100_000_000), 15_000_000);
+        assert_eq!(seconds_to_ticks(-3.0, 0, 100_000_000), 0);
+        assert_eq!(seconds_to_ticks(99.0, 0, 100_000_000), 100_000_000);
+        assert_eq!(seconds_to_ticks(f64::NAN, 5, 100), 5);
+        assert_eq!(seconds_to_ticks(7.0, 0, 0), 70_000_000);
+    }
 }
