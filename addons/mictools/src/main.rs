@@ -1,12 +1,12 @@
-//! Mic Tools: microphone → voice chain → virtual cable.
+//! Mic Tools: microphone â†’ voice chain â†’ virtual cable.
 //!
 //! Windows does not let a program add a microphone, so the processed voice is
 //! played into a virtual cable's *input*; other apps pick that cable's
 //! *output* ("CABLE Output") as their microphone.
 //!
 //! The chain, in order, at 48 kHz mono in 10 ms frames:
-//! low cut → noise removal (RNNoise, with a strength mix) → tone (warmth,
-//! presence) → compressor → boost → gate → limiter. Optionally the result is
+//! low cut â†’ noise removal (RNNoise, with a strength mix) â†’ tone (warmth,
+//! presence) â†’ compressor â†’ boost â†’ gate â†’ limiter. Optionally the result is
 //! also played on a second output so you can hear yourself.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -176,7 +176,7 @@ fn start(c: &Config, live: Arc<Live>) -> Result<Running, String> {
         let rel = 1.0 - (-1.0 / (0.12 * RATE as f32)).exp();
         while !l.stop.load(Ordering::Relaxed) {
             let v = l.ver.load(Ordering::Relaxed);
-            if v != ver { ver = v; cfg = l.cfg.lock().unwrap().clone(); ch = chain(&cfg); }
+            if v != ver { ver = v; cfg = l.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone(); ch = chain(&cfg); }
             if input.occupied_len() < FRAME { std::thread::sleep(std::time::Duration::from_millis(3)); continue; }
             input.pop_slice(&mut fin);
             let peak_in = fin.iter().fold(0f32, |m, s| m.max(s.abs()));
@@ -230,7 +230,7 @@ fn start(c: &Config, live: Arc<Live>) -> Result<Running, String> {
             l.squash.store(squash_s.to_bits(), Ordering::Relaxed);
             l.gate_open.store(open_g > 0.5, Ordering::Relaxed);
             {
-                let mut r = l.rec.lock().unwrap();
+                let mut r = l.rec.lock().unwrap_or_else(|e| e.into_inner());
                 if r.want > 0 {
                     r.buf.extend_from_slice(&f);
                     if r.buf.len() >= r.want { let b = std::mem::take(&mut r.buf); r.done = Some(b); r.want = 0; }
@@ -280,17 +280,17 @@ fn main() {
         cfg.output = output_devices().ok().and_then(|l| l.into_iter().map(|e| e.name).find(|n| n.to_lowercase().contains("cable input")));
     }
     let live = Arc::new(Live::default());
-    *live.cfg.lock().unwrap() = cfg.clone();
+    *live.cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
     let running: Mutex<Option<Running>> = Mutex::new(None);
     let error: Mutex<Option<String>> = Mutex::new(None);
     let restart = |c: &Config| {
-        *running.lock().unwrap() = None;
-        *error.lock().unwrap() = None;
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         live.stop.store(false, Ordering::SeqCst);
         if c.enabled {
             match start(c, live.clone()) {
-                Ok(r) => *running.lock().unwrap() = Some(r),
-                Err(e) => { log(&format!("start failed: {e}")); *error.lock().unwrap() = Some(e); }
+                Ok(r) => *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(r),
+                Err(e) => { log(&format!("start failed: {e}")); *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e); }
             }
         }
     };
@@ -302,17 +302,17 @@ fn main() {
             let reopen = next.enabled != cfg.enabled || next.mic != cfg.mic || next.output != cfg.output
                 || next.monitor != cfg.monitor || next.monitor_output != cfg.monitor_output;
             cfg = next;
-            let _ = std::fs::write(&p, serde_json::to_string_pretty(&cfg).unwrap());
-            *live.cfg.lock().unwrap() = cfg.clone();
+            let _ = std::fs::write(&p, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+            *live.cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
             live.ver.fetch_add(1, Ordering::Relaxed);
             if reopen { restart(&cfg); }
             Ok(Value::Null)
         }
         "status" => {
             let lv = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
-            let on = running.lock().unwrap().is_some();
+            let on = running.lock().unwrap_or_else(|e| e.into_inner()).is_some();
             Ok(json!({
-                "running": on, "error": *error.lock().unwrap(),
+                "running": on, "error": *error.lock().unwrap_or_else(|e| e.into_inner()),
                 "in": if on { lv(&live.level_in) } else { 0.0 }, "out": if on { lv(&live.level_out) } else { 0.0 },
                 "removed_db": if on { lv(&live.removed) } else { 0.0 }, "squash_db": if on { lv(&live.squash) } else { 0.0 },
                 "gate_open": on && live.gate_open.load(Ordering::Relaxed),
@@ -324,18 +324,18 @@ fn main() {
             Ok(json!({ "mics": mics, "outputs": outs }))
         }
         "test_record" => {
-            if running.lock().unwrap().is_none() { return Err("switch Mic Tools on first".into()) }
+            if running.lock().unwrap_or_else(|e| e.into_inner()).is_none() { return Err("switch Mic Tools on first".into()) }
             let secs: f32 = param(&params, "seconds").unwrap_or(5.0);
-            let mut r = live.rec.lock().unwrap();
+            let mut r = live.rec.lock().unwrap_or_else(|e| e.into_inner());
             r.buf.clear(); r.done = None; r.want = (secs.clamp(1.0, 15.0) * RATE as f32) as usize;
             Ok(Value::Null)
         }
         "test_status" => {
-            let r = live.rec.lock().unwrap();
+            let r = live.rec.lock().unwrap_or_else(|e| e.into_inner());
             Ok(json!({ "recording": r.want > 0, "progress": if r.want > 0 { r.buf.len() as f32 / r.want as f32 } else { 0.0 }, "ready": r.done.is_some() }))
         }
         "test_play" => {
-            let s = live.rec.lock().unwrap().done.clone().ok_or("record something first")?;
+            let s = live.rec.lock().unwrap_or_else(|e| e.into_inner()).done.clone().ok_or("record something first")?;
             play_back(s).map(|_| Value::Null)
         }
         "health" => health::report().map(|r| serde_json::to_value(r).unwrap()),
@@ -344,7 +344,7 @@ fn main() {
         "allow_privacy" => health::allow_privacy().map(|_| Value::Null),
         "set_default" => health::set_default(&param::<String>(&params, "id")?, param(&params, "comm_only").unwrap_or(false)).map(|_| Value::Null),
         "open" => health::open(&param::<String>(&params, "what")?).map(|_| Value::Null),
-        "summary" => Ok(json!({ "running": running.lock().unwrap().is_some(), "text": if running.lock().unwrap().is_some() { "Cleaning your mic" } else { "Off" } })),
+        "summary" => Ok(json!({ "running": running.lock().unwrap_or_else(|e| e.into_inner()).is_some(), "text": if running.lock().unwrap_or_else(|e| e.into_inner()).is_some() { "Cleaning your mic" } else { "Off" } })),
         other => Err(format!("unknown method {other}")),
     });
 }

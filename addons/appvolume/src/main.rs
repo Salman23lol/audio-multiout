@@ -1,6 +1,6 @@
 //! App Volume: a slider for every program that is making sound.
 //!
-//! 0–100% is Windows' own per-session volume (ISimpleAudioVolume), so it is
+//! 0â€“100% is Windows' own per-session volume (ISimpleAudioVolume), so it is
 //! exact and costs nothing. Above 100% Windows has no setting, so a boost is
 //! done by turning the app's own session down to silence, capturing that one
 //! program's audio with process loopback (Windows 10 2004+), and playing it
@@ -50,7 +50,7 @@ fn process_path(pid: u32) -> Option<String> {
     }
 }
 
-/// "FileDescription" from the exe's version info — "Spotify", "Google Chrome".
+/// "FileDescription" from the exe's version info â€” "Spotify", "Google Chrome".
 fn friendly(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     use windows::core::{HSTRING, PCWSTR};
@@ -178,7 +178,8 @@ fn start_boost(pid: u32, gain: f32) -> Result<Boost, String> {
             let gain = f32::from_bits(gg.load(Ordering::Relaxed));
             frame.clear();
             while q.len() >= 4 {
-                let b = [q.pop_front().unwrap(), q.pop_front().unwrap(), q.pop_front().unwrap(), q.pop_front().unwrap()];
+                let (Some(b0), Some(b1), Some(b2), Some(b3)) = (q.pop_front(), q.pop_front(), q.pop_front(), q.pop_front()) else { break };
+                let b = [b0, b1, b2, b3];
                 // Soft clip so a big boost saturates gently instead of cracking.
                 let x = f32::from_le_bytes(b) * gain;
                 frame.push(x / (1.0 + x.abs() * 0.25).max(1.0));

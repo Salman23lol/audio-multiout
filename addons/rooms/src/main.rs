@@ -1,8 +1,8 @@
 //! Network Rooms: share this PC's sound with others on the network, join a
 //! room someone else is hosting, and a soundboard that plays into the room.
 //!
-//! Hosting captures what the default output is playing (loopback) — the same
-//! audio Audio Chill mirrors — mixes the soundboard in, and sends it through
+//! Hosting captures what the default output is playing (loopback) â€” the same
+//! audio Audio Chill mirrors â€” mixes the soundboard in, and sends it through
 //! a multiout-net Room. Joining plays a room on a chosen output.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -232,9 +232,9 @@ fn main() {
         "play" => {
             let file: String = param(&params, "file")?;
             if file.contains(['/', '\\']) { return Err("bad file name".into()) }
-            if hosting.is_none() { return Err("host a room first — the soundboard plays into your room".into()) }
+            if hosting.is_none() { return Err("host a room first â€” the soundboard plays into your room".into()) }
             let clip = load_wav(&sounds.join(&file))?;
-            clips.lock().unwrap().push((clip, 0));
+            clips.lock().unwrap_or_else(|e| e.into_inner()).push((clip, 0));
             Ok(Value::Null)
         }
         "open_folder" => {
