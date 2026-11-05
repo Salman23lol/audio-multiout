@@ -26,3 +26,8 @@
 | 22 | multiout-net cargo check errors (parent investigating) | H/? | parent | not touched |
 | 23 | Mojibake in mictools.tsx strings (check encoding) | L/S | - | not verified |
 
+
+## Second round (all done unless noted)
+Home dashboard + health cards; cable status/repair card (classify_health + tests); cancellable add-on downloads with per-add-on progress and failure reason; command palette (Ctrl+K, Alt+1..9); Welcome focus trap + reduced motion; Settings sections/reset/diagnostics; profile rename/duplicate; lazy-loaded pages (main 107->67 kB); contrast fix; Mic Tools adaptive poll; Cursor favourites/filters/safe install; Now Playing seek; add-on onboarding cards; Rust tests across host, sdk, rooms, nowplaying, mictools, cursors, appvolume, engine; fixes: percent_decode panic, rooms 0-Hz WAV hang, update size cap.
+Remaining: no live-app testing; Discover tab and Welcome steps 2-3 not screenshotted; Equalizer preset rename; appvolume/mictools audio loops untested.
+
