@@ -1,12 +1,42 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ChevronDown, Info, Volume2, VolumeX } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
-import { api, type Device, type Level } from "../lib/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, errText, on, type Device, type Level } from "../lib/api";
 import { prettyName, sourceOf, startRouting } from "../lib/audio";
 import { meter, useStore } from "../lib/store";
 import { DeviceIcon } from "../ui/DeviceIcon";
 import { SyncHelper } from "../ui/SyncHelper";
 import { Button, Card, Fade, Meter, PageHead, Pill, Select, Slider, Switch, cx } from "../ui/kit";
+
+function CableSetup() {
+  const { devices, refresh, toast } = useStore();
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => on<string>("cable-stage", setBusy), []);
+  if (devices.some((d) => d.is_cable)) return null;
+  const labels: Record<string, string> = { downloading: "Downloading the driver…", extracting: "Unpacking…", installing: "Installing — approve the Windows prompt…", waiting: "Waiting for Windows to show the new device…", done: "Done" };
+  const install = async () => {
+    setBusy("downloading");
+    try {
+      const name = await api.installCable();
+      toast(`Virtual cable ready: ${name}`, "good");
+    } catch (e) {
+      toast(errText(e), "bad");
+    } finally {
+      setBusy(null);
+      await refresh();
+    }
+  };
+  return (
+    <Card className="p-5 mb-5 flex flex-wrap items-center gap-4">
+      <div className="min-w-0 flex-1">
+        <div className="font-display text-lg">Set up your virtual cable</div>
+        <div className="text-sm text-ink-3 mt-1">Audio Chill needs a free virtual audio cable (VB-CABLE) to capture sound on a PC with a single output. {busy ? labels[busy] ?? busy : "Installing it takes about a minute and asks for administrator permission."}</div>
+      </div>
+      <Button tone="ghost" disabled={busy !== null} onClick={() => api.openCableDownload()}>Get it manually</Button>
+      <Button tone="primary" disabled={busy !== null} onClick={install}>{busy ? "Installing…" : "Install virtual cable"}</Button>
+    </Card>
+  );
+}
 
 export function Audio() {
   const { devices, status, settings, run } = useStore();
@@ -54,6 +84,8 @@ export function Audio() {
           </Button>
         }
       />
+
+      <CableSetup />
 
       {/* source → outputs, drawn as a flow */}
       <div className="grid gap-5 lg:grid-cols-[minmax(0,340px)_minmax(0,1fr)] items-start">

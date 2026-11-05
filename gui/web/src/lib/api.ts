@@ -128,6 +128,11 @@ export const api = {
   addonsSetEnabled: (id: string, on: boolean) => call<AddonView[]>("addons_set_enabled", { id, on }),
   addonCall: <T = unknown>(id: string, method: string, params?: unknown) => call<T>("addon_call", { id, method, params: params ?? null }),
 
+  installCable: () => call<string>("install_cable"),
+  uninstallCable: () => call<void>("uninstall_cable"),
+  openCableDownload: () => call<void>("open_cable_download"),
+  setDefaultOutput: (name: string) => call<string>("set_default_output", { name }),
+  openOutputSettings: () => call<void>("open_output_settings"),
   roomsState: () => call<RoomsState>("rooms_state"),
   openMainWindow: (view: string | null) => call<void>("open_main_window", { view }),
   setMiniPosition: (x: number, y: number) => call<void>("set_mini_position", { x, y }),
