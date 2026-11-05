@@ -247,10 +247,13 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
   const [found, setFound] = useState<Found[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [link, setLink] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [catErr, setCatErr] = useState<string | null>(null);
   const busy = Boolean(job?.busy);
-  useEffect(() => { api.catalog().then(setItems).catch(() => {}); }, [job?.serial]);
+  useEffect(() => { api.catalog().then((l) => { setItems(l); setCatErr(null); }).catch((e) => setCatErr(errText(e))).finally(() => setLoading(false)); }, [job?.serial]);
   const shown = items.filter((i) => (filter === "all" || i.tags.includes(filter)) && (!q.trim() || (i.name + i.author + i.blurb).toLowerCase().includes(q.trim().toLowerCase())));
   const search = async () => {
+    if (!q.trim() || searching) return;
     setSearching(true);
     try { setFound(await api.search(q)); } catch (e) { toast(errText(e), "bad"); } finally { setSearching(false); }
   };
@@ -260,14 +263,14 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
       <Card className="p-4 flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-[220px]">
           <Search className="size-4 absolute left-3 top-1/2 -translate-y-1/2 text-ink-3" />
-          <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} placeholder="Search packs, or search GitHub for more…"
+          <input aria-label="Search cursor packs" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && search()} placeholder="Search packs, or search GitHub for more…"
             className="w-full h-10 rounded-pill bg-paper-2 pl-9 pr-4 text-sm outline-none focus:ring-2 ring-accent" />
         </div>
-        <Button tone="primary" busy={searching} onClick={search}>Search GitHub</Button>
+        <Button tone="primary" busy={searching} disabled={!q.trim()} onClick={search}>Search GitHub</Button>
       </Card>
       <div className="flex flex-wrap gap-2">
         {FILTERS.map((f) => (
-          <button key={f} onClick={() => setFilter(f)} className={cx("px-3.5 h-8 rounded-pill text-sm capitalize transition-colors", filter === f ? "bg-accent text-accent-ink" : "bg-paper-2 text-ink-2 hover:bg-sunk")}>{f}</button>
+          <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)} className={cx("px-3.5 h-8 rounded-pill text-sm capitalize transition-colors", filter === f ? "bg-accent text-accent-ink" : "bg-paper-2 text-ink-2 hover:bg-sunk")}>{f}</button>
         ))}
       </div>
       <div className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(280px,1fr))]">
@@ -290,7 +293,9 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
             </div>
           </Card>
         ))}
-        {shown.length === 0 && <Card className="p-6 text-ink-2 col-span-full">Nothing in the list matches. Try Search GitHub.</Card>}
+        {loading && <Card className="p-6 text-ink-2 col-span-full" role="status">Loading packs...</Card>}
+        {!loading && catErr && <Card className="p-6 text-bad col-span-full" role="alert">Could not load the pack list: {catErr}</Card>}
+        {!loading && !catErr && shown.length === 0 && <Card className="p-6 text-ink-2 col-span-full">Nothing in the list matches. Try Search GitHub.</Card>}
       </div>
 
       {found && (
@@ -315,7 +320,7 @@ function Discover({ job, onInstall }: { job: InstallJob | null; onInstall: (sour
 
       <Card className="p-4 flex flex-wrap items-center gap-3">
         <div className="text-sm text-ink-2">Have a link to a cursor zip?</div>
-        <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…/pack.zip"
+        <input aria-label="Cursor zip link" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…/pack.zip"
           className="flex-1 min-w-[220px] h-10 rounded-pill bg-paper-2 px-4 text-sm outline-none focus:ring-2 ring-accent" />
         <Button disabled={!add || busy} onClick={() => onInstall(link.trim(), "that pack")}>Install from link</Button>
       </Card>

@@ -23,10 +23,11 @@ function Island() {
   const [open, setOpen] = useState(false);
   useEffect(() => {
     readLook();
-    const t = () => call<Media>("state").then(setM).catch(() => {});
+    const t = () => { if (document.hidden) return; call<Media>("state").then(setM).catch(() => {}); };
     t();
     const i = setInterval(t, 1000);
-    return () => clearInterval(i);
+    document.addEventListener("visibilitychange", t);
+    return () => { clearInterval(i); document.removeEventListener("visibilitychange", t); };
   }, []);
   const act = (a: string) => call("control", { action: a }).then(() => call<Media>("state").then(setM)).catch(() => {});
   const has = Boolean(m?.title);
