@@ -348,3 +348,85 @@ fn main() {
         other => Err(format!("unknown method {other}")),
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_when_empty() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(!c.enabled && c.denoise && c.limiter && !c.monitor);
+        assert_eq!(c.hp_hz, 80.0);
+        assert_eq!(c.gate_db, -100.0);
+        assert_eq!(c.monitor_db, -6.0);
+        assert_eq!(c.denoise_mix, 1.0);
+    }
+
+    #[test]
+    fn config_partial_and_round_trip() {
+        let c: Config = serde_json::from_str(r#"{"enabled":true,"mic":"m1","gain_db":3.5,"unknown":1}"#).unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.mic.as_deref(), Some("m1"));
+        assert_eq!(c.gain_db, 3.5);
+        assert_eq!(c.hp_hz, 80.0);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.mic, c.mic);
+        assert_eq!(back.gain_db, 3.5);
+    }
+
+    #[test]
+    fn db_lin_math() {
+        assert!((lin(0.0) - 1.0).abs() < 1e-6);
+        assert!((lin(20.0) - 10.0).abs() < 1e-4);
+        assert!((lin(-6.0206) - 0.5).abs() < 1e-3);
+        assert_eq!(db(0.0), -120.0);
+        assert!((db(1.0)).abs() < 1e-6);
+        assert!((db(lin(-12.0)) + 12.0).abs() < 1e-3);
+    }
+
+    fn gain_at(mut f: Biquad, hz: f32) -> f32 {
+        let n = 48_000;
+        let mut peak = 0f32;
+        for i in 0..n {
+            let x = (2.0 * std::f32::consts::PI * hz * i as f32 / RATE as f32).sin();
+            let y = f.run(x);
+            if i > n / 2 { peak = peak.max(y.abs()); }
+        }
+        peak
+    }
+
+    #[test]
+    fn pass_filter_is_identity() {
+        let mut f = Biquad::pass();
+        assert_eq!(f.run(0.3), 0.3);
+    }
+
+    #[test]
+    fn highpass_cuts_lows_keeps_highs() {
+        assert!(gain_at(Biquad::highpass(200.0), 20.0) < 0.05);
+        assert!((gain_at(Biquad::highpass(200.0), 5000.0) - 1.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn shelf_and_peak_apply_requested_gain() {
+        let g = gain_at(Biquad::lowshelf(180.0, 6.0), 40.0);
+        assert!((db(g) - 6.0).abs() < 0.5, "{}", db(g));
+        let g = gain_at(Biquad::peak(4000.0, 0.9, -6.0), 4000.0);
+        assert!((db(g) + 6.0).abs() < 0.3, "{}", db(g));
+        let g = gain_at(Biquad::peak(4000.0, 0.9, 6.0), 100.0);
+        assert!(db(g).abs() < 0.5);
+    }
+
+    #[test]
+    fn chain_skips_inactive_stages() {
+        let c = chain(&Config { hp_hz: 0.0, warmth_db: 0.0, presence_db: 0.02, ..Config::default() });
+        for f in [c.hp, c.warm, c.pres] {
+            assert_eq!((f.b0, f.b1, f.b2, f.a1, f.a2), (1.0, 0.0, 0.0, 0.0, 0.0));
+        }
+        let c = chain(&Config { hp_hz: 100.0, warmth_db: 3.0, presence_db: -3.0, ..Config::default() });
+        assert_ne!(c.hp.b1, 0.0);
+        assert_ne!(c.warm.a1, 0.0);
+        assert_ne!(c.pres.a1, 0.0);
+    }
+}
