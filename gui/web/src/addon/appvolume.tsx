@@ -19,7 +19,7 @@ function AppVolume() {
   const [show, setShow] = useState<"playing" | "all">("all");
   useEffect(() => {
     let alive = true;
-    const t = () => call<App[]>("list").then((a) => alive && setApps(a)).catch(() => {});
+    const t = () => document.hidden ? undefined : call<App[]>("list").then((a) => { if (alive && a) setApps(a); }).catch(() => {});
     t();
     const i = setInterval(t, 400);
     return () => { alive = false; clearInterval(i); };
@@ -84,8 +84,14 @@ function Strip({ a }: { a: App }) {
           onPointerDown={(e) => { (e.target as HTMLElement).setPointerCapture(e.pointerId); fromPointer(e.clientY); }}
           onPointerMove={(e) => { if (e.buttons) fromPointer(e.clientY); }}
           onDoubleClick={() => send(1)}
-          onKeyDown={(e) => { if (e.key === "ArrowUp") send(Math.min(MAX, v + 0.05)); if (e.key === "ArrowDown") send(Math.max(0, v - 0.05)); }}
-          role="slider" tabIndex={0} aria-label={`${a.title} volume`} aria-valuemin={0} aria-valuemax={200} aria-valuenow={Math.round(v * 100)}>
+          onKeyDown={(e) => {
+            const k = e.key;
+            const n = k === "ArrowUp" || k === "ArrowRight" ? v + 0.05 : k === "ArrowDown" || k === "ArrowLeft" ? v - 0.05 : k === "PageUp" ? v + 0.25 : k === "PageDown" ? v - 0.25 : k === "Home" ? 0 : k === "End" ? MAX : k === "Enter" ? 1 : null;
+            if (n === null) return;
+            e.preventDefault();
+            send(Math.round(Math.max(0, Math.min(MAX, n)) * 100) / 100);
+          }}
+          role="slider" tabIndex={0} aria-label={`${a.title} volume`} aria-valuemin={0} aria-valuemax={200} aria-valuenow={Math.round(v * 100)} aria-valuetext={`${Math.round(v * 100)}%${a.muted ? ", muted" : ""}`} aria-orientation="vertical">
           <motion.div className={cx("absolute inset-x-0 bottom-0 rounded-pill", boost ? "bg-accent-2" : "bg-accent")}
             animate={{ height: `${(v / MAX) * 100}%` }} transition={{ type: "spring", stiffness: 500, damping: 40 }} />
           <div className="absolute inset-x-[-6px] h-[2px] bg-ink-3/60 rounded" style={{ bottom: "50%" }} title="100%" />
@@ -99,11 +105,11 @@ function Strip({ a }: { a: App }) {
       <div className={cx("font-mono text-sm tnum", boost && "text-accent-2 font-semibold")}>{Math.round(v * 100)}%</div>
       {boost && <Pill tone="accent"><Zap className="size-3" />Boost</Pill>}
       <div className="flex gap-1">
-        <button aria-label={a.muted ? "Unmute" : "Mute"} onClick={() => call("mute", { pid: a.pid, muted: !a.muted }).catch((e) => toast(String(e), "bad"))}
+        <button aria-label={`${a.muted ? "Unmute" : "Mute"} ${a.title}`} aria-pressed={a.muted} onClick={() => call("mute", { pid: a.pid, muted: !a.muted }).catch((e) => toast(String(e), "bad"))}
           className={cx("size-9 rounded-pill grid place-items-center", a.muted ? "bg-bad text-accent-ink" : "bg-card text-ink-2 hover:text-ink")}>
           {a.muted ? <VolumeX className="size-4" /> : v < 0.5 ? <Volume1 className="size-4" /> : <Volume2 className="size-4" />}
         </button>
-        <button aria-label="Reset to 100%" title="Back to 100%" onClick={() => send(1)} className="size-9 rounded-pill grid place-items-center bg-card text-ink-3 hover:text-ink">
+        <button aria-label={`Reset ${a.title} to 100%`} title="Back to 100%" onClick={() => send(1)} className="size-9 rounded-pill grid place-items-center bg-card text-ink-3 hover:text-ink">
           <RotateCcw className="size-4" />
         </button>
       </div>

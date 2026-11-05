@@ -38,12 +38,12 @@ function MicTools() {
   const [tab, setTab] = useState<Tab>("voice");
   const t = useRef<number | undefined>(undefined);
   useEffect(() => {
-    call<Cfg>("config").then(setCfg);
-    call<{ mics: string[]; outputs: string[] }>("devices").then(setDev);
-    const i = setInterval(() => call<St>("status").then(setSt).catch(() => {}), 80);
+    call<Cfg>("config").then(setCfg).catch((e) => toast(String(e), "bad"));
+    call<{ mics: string[]; outputs: string[] }>("devices").then(setDev).catch((e) => toast(String(e), "bad"));
+    const i = setInterval(() => { if (!document.hidden) call<St>("status").then(setSt).catch(() => {}); }, 80);
     return () => clearInterval(i);
   }, []);
-  if (!cfg) return null;
+  if (!cfg) return <div className="p-6 text-sm text-ink-3" role="status">Loading Mic Tools...</div>;
   const save = (next: Cfg, now = false) => {
     setCfg(next);
     clearTimeout(t.current);
@@ -295,8 +295,8 @@ function HealthPanel() {
   const [h, setH] = useState<Health | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const load = () => call<Health>("health").then(setH).catch(() => {});
-  useEffect(() => { load(); const i = setInterval(load, 3000); return () => clearInterval(i); }, []);
-  if (!h) return null;
+  useEffect(() => { load(); const i = setInterval(() => { if (!document.hidden) load(); }, 3000); return () => clearInterval(i); }, []);
+  if (!h) return <div className="p-6 text-sm text-ink-3" role="status">Checking microphones...</div>;
   const run = async (key: string, p: Promise<unknown>, ok?: string) => {
     setBusy(key);
     try { await p; if (ok) toast(ok, "good"); } catch (e) { toast(String(e), "bad"); }
@@ -324,6 +324,9 @@ function HealthPanel() {
         <Layer ok={h.privacy.desktop_apps} label="Desktop apps allowed" fix={() => run("p", call("allow_privacy"), "Desktop apps allowed")} />
         <Layer ok={h.privacy.machine} label="Not blocked by policy" />
       </div>
+      {active.length === 0 && (
+        <div className="rounded-[18px] bg-paper-2 p-4 text-sm text-ink-2">No microphone found. Plug one in or enable it in the Sound panel; this list updates by itself.</div>
+      )}
       <div className="grid gap-3">
         {active.map((m) => {
           const issues = problems(h, m);
