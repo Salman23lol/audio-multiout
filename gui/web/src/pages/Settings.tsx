@@ -57,10 +57,10 @@ export function SettingsPage() {
 
         <Card className="p-6">
           <h2 className="text-xl mb-2">Shortcuts</h2>
-          <ShortcutRow what="toggle" title="Show or hide the window" value={settings.toggle_hotkey} />
-          <ShortcutRow what="volume-up" title="Every output louder" value={settings.page_hotkeys["volume-up"] ?? ""} />
-          <ShortcutRow what="volume-down" title="Every output quieter" value={settings.page_hotkeys["volume-down"] ?? ""} />
-          <ShortcutRow what="mute" title="Mute everything" value={settings.page_hotkeys["mute"] ?? ""} />
+          <ShortcutRow what="toggle" title="Show or hide the window" sub="Works from anywhere in Windows." value={settings.toggle_hotkey} />
+          <ShortcutRow what="volume-up" title="Every output louder" sub="Raises all outputs together." value={settings.page_hotkeys["volume-up"] ?? ""} />
+          <ShortcutRow what="volume-down" title="Every output quieter" sub="Lowers all outputs together." value={settings.page_hotkeys["volume-down"] ?? ""} />
+          <ShortcutRow what="mute" title="Mute everything" sub="Press again to unmute." value={settings.page_hotkeys["mute"] ?? ""} />
         </Card>
 
         <Card className="p-6">
@@ -83,7 +83,7 @@ function FontCard({ id, name, family, current }: { id: Font; name: string; famil
   const on = current === id;
   return (
     <button onClick={() => setPrefs({ font: id })}
-      className={cx("text-left rounded-[18px] p-4 border-2 transition-colors", on ? "border-accent bg-accent-soft" : "border-transparent bg-paper-2 hover:border-rule")}
+      className={cx("text-left rounded-[18px] p-4 border-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus", on ? "border-accent bg-accent-soft" : "border-transparent bg-paper-2 hover:border-rule")}
       aria-pressed={on}>
       <div className="text-[32px] leading-none" style={{ fontFamily: family }}>Aa</div>
       <div className="text-sm mt-2" style={{ fontFamily: family }}>{name}</div>
@@ -108,13 +108,13 @@ function BufferSlider({ value }: { value: number }) {
   };
   return (
     <div className="flex items-center gap-4">
-      <Slider label="Buffer" value={v} min={20} max={300} step={10} onChange={change} />
+      <Slider label="Audio buffer size" value={v} min={20} max={300} step={10} onChange={change} />
       <span className="font-mono text-sm tnum w-16 text-right">{v} ms</span>
     </div>
   );
 }
 
-function ShortcutRow({ what, title, value }: { what: string; title: string; value: string }) {
+function ShortcutRow({ what, title, value, sub }: { what: string; title: string; value: string; sub?: string }) {
   const { setSettings, toast } = useStore();
   const [rec, setRec] = useState(false);
   useEffect(() => {
@@ -132,13 +132,13 @@ function ShortcutRow({ what, title, value }: { what: string; title: string; valu
     return () => window.removeEventListener("keydown", onKey);
   }, [rec]);
   return (
-    <Row title={title}>
-      <button onClick={() => setRec(true)}
-        className={cx("h-9 min-w-28 px-3 rounded-pill font-mono text-[13px] transition-colors", rec ? "bg-accent text-accent-ink animate-pulse" : "bg-paper-2 hover:bg-sunk")}>
+    <Row title={title} sub={sub}>
+      <button onClick={() => setRec(true)} aria-label={`${title} shortcut: ${value || "none"}. Activate to record a new one`}
+        className={cx("h-9 min-w-28 px-3 rounded-pill font-mono text-[13px] transition-colors", "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus", rec ? "bg-accent text-accent-ink animate-pulse" : "bg-paper-2 hover:bg-sunk")}>
         {rec ? "Press keys…" : value || "None"}
       </button>
       {value && !rec && (
-        <button className="text-xs text-ink-3 hover:text-bad" onClick={async () => { try { setSettings(await api.setShortcut(what, "")); } catch (e) { toast(errText(e), "bad"); } }}>Clear</button>
+        <button aria-label={`Clear shortcut for ${title}`} className="text-xs text-ink-3 hover:text-bad rounded-pill px-1 focus-visible:ring-2 ring-focus" onClick={async () => { try { setSettings(await api.setShortcut(what, "")); } catch (e) { toast(errText(e), "bad"); } }}>Clear</button>
       )}
     </Row>
   );

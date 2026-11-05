@@ -15,7 +15,8 @@ export function About() {
   const prog = useUpdateProgress();
 
   useEffect(() => {
-    const t = () => api.appStats().then(setStats).catch(() => {});
+    let warned = false;
+    const t = () => api.appStats().then(setStats).catch((e) => { if (!warned) { warned = true; toast(errText(e), "bad"); } });
     t();
     const i = setInterval(t, 2000);
     return () => clearInterval(i);

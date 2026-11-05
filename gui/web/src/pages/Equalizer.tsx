@@ -1,7 +1,7 @@
 import { motion } from "motion/react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type Eq } from "../lib/api";
+import { api, errText, type Eq } from "../lib/api";
 import { BANDS, EFFECTS, LIBRARY, MAX_DB, bandLabel, chainOf, flat, same } from "../lib/eq";
 import { prettyName } from "../lib/audio";
 import { useStore } from "../lib/store";
@@ -34,12 +34,12 @@ export function Equalizer() {
             : { ...settings, eq: next });
         }
         setEq(null);
-        api.eqResponse(160, device).then(setCurve).catch(() => {});
-      } catch (e) { toast(String(e), "bad"); }
+        api.eqResponse(160, device).then(setCurve).catch((e) => toast(errText(e), "bad"));
+      } catch (e) { toast(errText(e), "bad"); }
     }, 90);
   };
 
-  useEffect(() => { api.eqResponse(160, device).then(setCurve).catch(() => {}); }, [device, settings?.eq.enabled]);
+  useEffect(() => { api.eqResponse(160, device).then(setCurve).catch((e) => toast(errText(e), "bad")); }, [device, settings?.eq.enabled]);
 
   const activePreset = Object.entries(LIBRARY).find(([, e]) => same(chainOf(e), cur))?.[0]
     ?? Object.entries(settings?.eq_presets ?? {}).find(([, e]) => same(e, cur))?.[0];
@@ -78,7 +78,7 @@ export function Equalizer() {
                 <span className="font-mono text-[11px] tnum text-ink-2">{cur.gains_db[i] > 0 ? "+" : ""}{cur.gains_db[i].toFixed(0)}</span>
                 <Slider
                   vertical
-                  label={`${bandLabel(hz)} Hz`}
+                  label={`${bandLabel(hz)} Hz band gain, decibels`}
                   value={cur.gains_db[i]}
                   min={-MAX_DB} max={MAX_DB} step={0.5}
                   accent={i < 4 ? "accent" : "accent-2"}
@@ -92,11 +92,11 @@ export function Equalizer() {
           <div className="flex flex-wrap items-center gap-6 mt-5 pt-4 border-t border-rule">
             <div className="flex items-center gap-3 min-w-[260px] flex-1">
               <span className="text-sm text-ink-2 w-16">Preamp</span>
-              <Slider label="Preamp" value={cur.preamp_db} min={-12} max={12} step={0.5} onChange={(v) => push({ ...cur, preamp_db: v })} />
+              <Slider label="Preamp gain, decibels" value={cur.preamp_db} min={-12} max={12} step={0.5} onChange={(v) => push({ ...cur, preamp_db: v })} />
               <span className="font-mono text-xs tnum w-14 text-right">{cur.preamp_db.toFixed(1)} dB</span>
             </div>
             <label className="flex items-center gap-3 text-sm text-ink-2">
-              Automatic headroom
+              Automatic headroom <span className="text-xs text-ink-3">(avoids clipping)</span>
               <Switch label="Automatic headroom" on={cur.auto_headroom} onChange={(v) => push({ ...cur, auto_headroom: v })} />
             </label>
             <Button tone="ghost" size="sm" icon={<RotateCcw className="size-4" />} onClick={() => push({ ...flat(), enabled: cur.enabled })}>Reset</Button>
@@ -162,9 +162,9 @@ function PresetChip({ name, why, active, onClick, onDelete, mine }: { name: stri
   return (
     <motion.div whileHover={{ y: -2 }} whileTap={{ scale: 0.97 }} className="relative group">
       <button
-        onClick={onClick}
+        onClick={onClick} aria-pressed={active}
         className={cx(
-          "w-full text-left rounded-[16px] p-3 transition-colors border",
+          "w-full text-left rounded-[16px] p-3 transition-colors border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
           active ? "bg-accent text-accent-ink border-transparent" : "bg-paper-2 border-transparent hover:border-rule",
         )}
       >
@@ -173,7 +173,7 @@ function PresetChip({ name, why, active, onClick, onDelete, mine }: { name: stri
       </button>
       {onDelete && (
         <button onClick={onDelete} aria-label={`Delete ${name}`}
-          className="absolute top-2 right-2 size-7 rounded-pill grid place-items-center bg-card text-ink-3 hover:text-bad opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity">
+          className="absolute top-2 right-2 size-7 rounded-pill grid place-items-center bg-card text-ink-3 hover:text-bad focus-visible:ring-2 ring-focus opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity">
           <Trash2 className="size-3.5" />
         </button>
       )}
@@ -191,7 +191,7 @@ function Curve({ points }: { points: [number, number][] }) {
     return xy.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   }, [points]);
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-[120px] overflow-visible" aria-hidden>
+    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-[120px] overflow-visible" role="img" aria-label="Frequency response of the current equaliser">
       <defs>
         <linearGradient id="eqfill" x1="0" x2="1">
           <stop offset="0" stopColor="var(--accent)" stopOpacity="0.35" />
