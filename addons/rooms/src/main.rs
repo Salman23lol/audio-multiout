@@ -282,7 +282,7 @@ fn friendly_join_error(e: &str) -> String {
     let l = e.to_lowercase();
     if is_refused(e) { "That room isn't open right now. Ask the host to open it in Audio Chill, then try again.".into() }
     else if l.contains("10060") || l.contains("timed out") || l.contains("timeout") || l.contains("10065") || l.contains("unreachable") {
-        "Couldn't reach that PC. Make sure both of you finished internet setup and the host shared access with you.".into()
+        "Couldn't reach that PC. The host must share their PC with you from their internet-access account page (Share…), and you must accept that link. Also check the host opened the room and allowed friends to connect.".into()
     }
     else if l.contains("wrong room key") || (l.contains("key") && l.contains("match")) { "That key doesn't match the room.".into() }
     else { e.to_string() }

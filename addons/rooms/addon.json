@@ -1,7 +1,7 @@
 {
   "id": "rooms",
   "name": "Network Rooms",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "exe": "rooms.exe",
   "ui": "ui/index.html",
   "icon": "rooms",

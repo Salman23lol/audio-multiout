@@ -22,7 +22,7 @@ type State = {
   outputs: string[];
 };
 type Stage = "idle" | "downloading" | "installing" | "starting" | "waiting_login" | "ready" | "error";
-type Conn = { stage: Stage; error: string | null; installed: boolean; running: boolean; needs_login: boolean; ip: string | null; working: boolean; has_login_page: boolean };
+type Conn = { stage: Stage; error: string | null; installed: boolean; running: boolean; needs_login: boolean; needs_firewall?: boolean; ip: string | null; working: boolean; has_login_page: boolean };
 
 const ADMIN_URL = "https://login.tailscale.com/admin/machines";
 const field = "h-11 w-full min-w-0 rounded-pill bg-paper-2 px-4 outline-none focus-visible:ring-2 ring-focus placeholder:text-ink-3";
@@ -98,7 +98,9 @@ function ConnectorSetup({ conn, compact }: { conn: ConnApi; compact?: boolean })
     <div className="rounded-[16px] border border-rule/70 bg-paper-2/50 p-4 grid gap-3">
       {!active && c.stage !== "error" && (
         <div className="text-sm text-ink-2">
-          {c.installed
+          {c.needs_firewall
+            ? "Almost ready: Windows Firewall still blocks friends from reaching your rooms. Allow it once (Windows will ask for permission)."
+            : c.installed
             ? "Internet access is installed but not signed in. Sign in once and you are ready."
             : compact ? "Internet rooms need a one-time setup on this PC." : "Internet rooms need a free, one-time setup on this PC: it downloads a small connector, asks Windows for permission, and opens a sign-in page."}
         </div>
@@ -116,7 +118,7 @@ function ConnectorSetup({ conn, compact }: { conn: ConnApi; compact?: boolean })
       <div className="flex flex-wrap gap-2">
         {!active && (
           <Button size="sm" tone="primary" icon={<Globe className="size-4" />} onClick={conn.setup}>
-            {c.stage === "error" ? "Try again" : c.installed ? "Sign in to finish setup" : "Set up internet rooms"}
+            {c.stage === "error" ? "Try again" : c.needs_firewall ? "Allow friends to connect" : c.installed ? "Sign in to finish setup" : "Set up internet rooms"}
           </Button>
         )}
         {c.stage === "waiting_login" && (
@@ -141,7 +143,7 @@ function FriendsHelp() {
             <ol className="list-decimal ml-5 mt-2 space-y-1 text-ink-2">
               <li>Your friend installs Audio Chill and the Network Rooms add-on.</li>
               <li>They open Rooms → Internet → Set up internet rooms, and sign in.</li>
-              <li>Share this PC with your friend from your internet-access account page.</li>
+              <li><b className="text-ink">Important:</b> on the host PC, share it with each friend: open the account page, find this PC, choose <b className="text-ink">Share…</b> and send the link. Your friend opens the link and accepts. Without this step their PC cannot reach yours.</li>
               <li>Send them the room's invite; they paste it into “Join with invite”.</li>
             </ol>
             <Button className="mt-3" size="sm" icon={<ExternalLink className="size-4" />} onClick={() => call("open_url", { url: ADMIN_URL }).catch(err)}>Open account page</Button>

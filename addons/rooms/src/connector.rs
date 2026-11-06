@@ -113,13 +113,17 @@ impl Connector {
             let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (i.stage, i.error.clone(), i.auth_url.clone(), i.working)
         };
-        let running = b.as_ref().is_some_and(Backend::running);
-        let ip = b.as_ref().and_then(|b| b.ip).filter(|_| running);
+        let connected = b.as_ref().is_some_and(Backend::running);
+        // Friends can only get in when Windows Firewall lets rooms.exe accept
+        // connections, so "ready" also needs the allow rule.
+        let firewall = !connected || firewall_rule_exists();
+        let running = connected && firewall;
+        let ip = b.as_ref().and_then(|b| b.ip).filter(|_| connected);
         let needs_login = installed && !running && b.as_ref().map(Backend::needs_login).unwrap_or(false);
         let stage = if running { Stage::Ready } else { match stage { Some(s) if working || s == Stage::Error => s, _ => Stage::Idle } };
         (json!({
             "stage": stage.name(), "error": if stage == Stage::Error { error } else { None },
-            "installed": installed, "running": running, "needs_login": needs_login,
+            "installed": installed, "running": running, "needs_login": needs_login, "needs_firewall": connected && !firewall,
             "ip": ip.map(|i| i.to_string()), "working": working,
             "has_login_page": auth.or_else(|| b.and_then(|b| b.auth_url)).is_some(),
         }), ip)
