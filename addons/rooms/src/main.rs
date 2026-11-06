@@ -1,43 +1,276 @@
-//! Network Rooms: share this PC's sound with others on the network, join a
-//! room someone else is hosting, and a soundboard that plays into the room.
+//! Network Rooms: share this PC's sound with others on the network (or over
+//! the internet through Tailscale), join a room someone else is hosting, and a
+//! soundboard that plays into every open room.
 //!
-//! Hosting captures what the default output is playing (loopback) â€” the same
-//! audio Audio Chill mirrors â€” mixes the soundboard in, and sends it through
-//! a multiout-net Room. Joining plays a room on a chosen output.
+//! Hosting captures what the default output is playing (loopback) once, mixes
+//! the soundboard in, and fans the result out to up to five multiout-net
+//! Rooms, each with its own name, key, type and controls.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use chill_addon_sdk::{Env, Value, json, param, serve};
 use multiout_engine::Playback;
 use multiout_net::{Discovery, Listener, Room, RoomConfig, RoomKey, protocol};
 use ringbuf::traits::{Producer, Split};
-use ringbuf::{HeapCons, HeapRb};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 const RATE: u32 = 48_000;
 const CH: u16 = 2;
+/// Hard cap on rooms hosted at once.
+const MAX_ROOMS: usize = 5;
+/// The port a room's control channel uses when nothing else is said.
+const DEFAULT_CONTROL_PORT: u16 = multiout_net::lan::DEFAULT_CONTROL_PORT;
+/// No console window for helper processes.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Soundboard clips waiting to be mixed into the room, as 48 kHz stereo.
+/// Soundboard clips waiting to be mixed into the rooms, as 48 kHz stereo.
 type Clips = Arc<Mutex<Vec<(Vec<f32>, usize)>>>;
 
-struct Hosting {
-    room: Option<Room>,
-    key: String,
+fn hidden(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+// ---------- Tailscale ----------
+
+/// Tailscale hands out addresses from the CGNAT range 100.64.0.0/10.
+fn is_tailscale_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xC0) == 64
+}
+
+/// First Tailscale-range IPv4 in some text (output of `tailscale ip -4` or
+/// `ipconfig`), preferring the block for the adapter named "Tailscale".
+fn find_tailscale_ip(text: &str) -> Option<Ipv4Addr> {
+    let scan = |t: &str| t.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter_map(|w| w.parse::<Ipv4Addr>().ok()).find(|ip| is_tailscale_ip(*ip));
+    // ipconfig: adapter headers start at column 0, details are indented.
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(' ') && !line.trim().is_empty() { blocks.push((line.to_string(), String::new())); }
+        else if let Some(b) = blocks.last_mut() { b.1.push_str(line); b.1.push('\n'); }
+    }
+    blocks.iter().find(|(h, _)| h.to_lowercase().contains("tailscale")).and_then(|(_, b)| scan(b)).or_else(|| scan(text))
+}
+
+fn tailscale_exe() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"].iter()
+        .filter_map(|v| std::env::var_os(v)).map(|p| PathBuf::from(p).join("Tailscale")).collect();
+    if let Some(path) = std::env::var_os("PATH") { dirs.extend(std::env::split_paths(&path)); }
+    dirs.into_iter().map(|d| d.join("tailscale.exe")).find(|p| p.is_file())
+}
+
+fn tailscale_ip() -> Option<Ipv4Addr> {
+    if let Some(exe) = tailscale_exe() {
+        if let Ok(o) = hidden(exe).args(["ip", "-4"]).output() {
+            if let Some(ip) = find_tailscale_ip(&String::from_utf8_lossy(&o.stdout)) { return Some(ip) }
+        }
+    }
+    let o = hidden("ipconfig").output().ok()?;
+    find_tailscale_ip(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// "KEY@host:port" (or "KEY@host", default control port) -> (address, key text).
+fn parse_invite(text: &str) -> Result<(String, String), String> {
+    let t = text.trim().trim_matches(|c: char| "\"'`<>".contains(c)).trim();
+    let (key, host) = t.split_once('@').ok_or("an invite looks like KEY@100.x.y.z:port - this one has no \"@\"")?;
+    let (key, host) = (key.trim(), host.trim());
+    if key.is_empty() { return Err("the invite has no room key in front of the \"@\"".into()) }
+    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('@') { return Err(format!("\"{host}\" is not an address")) }
+    RoomKey::parse(key)?;
+    let addr = match host.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !h.contains(':') => {
+            p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| format!("\"{p}\" is not a port"))?;
+            host.to_string()
+        }
+        Some(_) if host.starts_with('[') && host.contains("]:") => host.to_string(),
+        Some((h, _)) if h.is_empty() => return Err("the invite has no host before the port".into()),
+        _ => format!("{host}:{DEFAULT_CONTROL_PORT}"),
+    };
+    Ok((addr, key.to_string()))
+}
+
+// ---------- capture fan-out ----------
+
+/// One room's share of the capture.
+struct Sink {
+    id: u64,
+    prod: HeapProd<f32>,
+    muted: Arc<AtomicBool>,
+}
+
+/// Hand one block of captured audio to every room: muted rooms get silence of
+/// the same length so their stream keeps time.
+fn fan_out(block: &[f32], sinks: &mut [Sink], silence: &mut Vec<f32>) {
+    if silence.len() < block.len() { silence.resize(block.len(), 0.0); }
+    for s in sinks.iter_mut() {
+        let src = if s.muted.load(Ordering::Relaxed) { &silence[..block.len()] } else { block };
+        let _ = s.prod.push_slice(src);
+    }
+}
+
+/// Mix pending clips into `out`, dropping the ones that have finished.
+fn mix_clips(out: &mut [f32], clips: &mut Vec<(Vec<f32>, usize)>) {
+    for (clip, at) in clips.iter_mut() {
+        for (o, s) in out.iter_mut().zip(clip[*at..].iter()) { *o = (*o + s).clamp(-1.0, 1.0); }
+        *at = (*at + out.len()).min(clip.len());
+    }
+    clips.retain(|(clip, at)| *at < clip.len());
+}
+
+/// The single loopback capture every room shares.
+struct Capture {
+    sinks: Arc<Mutex<Vec<Sink>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl Drop for Hosting {
+impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() { let _ = t.join(); }
-        if let Some(r) = self.room.take() { r.close(); }
     }
 }
+
+impl Capture {
+    fn start(clips: Clips) -> Result<Self, String> {
+        let sinks: Arc<Mutex<Vec<Sink>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s2, sinks2) = (stop.clone(), sinks.clone());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let thread = std::thread::Builder::new().name("room-capture".into()).spawn(move || {
+            // The host is already capturing the output; ask it for a share of
+            // that audio rather than fighting it for the device.
+            let info = match chill_addon_sdk::ask_host("share_audio") {
+                Ok(v) => v,
+                Err(e) => { let _ = tx.send(Err(e)); return }
+            };
+            let port = info.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let mut sock = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => s,
+                Err(e) => { let _ = tx.send(Err(format!("connecting to Audio Chill: {e}"))); return }
+            };
+            use std::io::Read;
+            let mut hdr = [0u8; 6];
+            if sock.read_exact(&mut hdr).is_err() { let _ = tx.send(Err("Audio Chill closed the share".into())); return }
+            let src_rate = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let src_ch = u16::from_le_bytes([hdr[4], hdr[5]]).max(1) as usize;
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = tx.send(Ok(()));
+            let step = src_rate as f64 / RATE as f64;
+            let mut pos = 0f64;
+            let mut inb: Vec<f32> = Vec::new();
+            let mut out: Vec<f32> = Vec::new();
+            let mut silence: Vec<f32> = Vec::new();
+            let mut raw = vec![0u8; 16384];
+            let mut carry: Vec<u8> = Vec::new();
+            while !s2.load(Ordering::Relaxed) {
+                match sock.read(&mut raw) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        carry.extend_from_slice(&raw[..n]);
+                        let whole = carry.len() / 4 * 4;
+                        for c in carry[..whole].chunks_exact(4) { inb.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
+                        carry.drain(..whole);
+                    }
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+                let frames = inb.len() / src_ch;
+                out.clear();
+                while (pos as usize) < frames {
+                    let i = pos as usize * src_ch;
+                    let l = inb[i];
+                    let r = if src_ch > 1 { inb[i + 1] } else { l };
+                    out.push(l); out.push(r);
+                    pos += step;
+                }
+                let used = (pos as usize).min(frames);
+                inb.drain(..used * src_ch);
+                pos -= used as f64;
+                if let Ok(mut c) = clips.lock() { mix_clips(&mut out, &mut c); }
+                if let Ok(mut s) = sinks2.lock() { fan_out(&out, &mut s, &mut silence); }
+            }
+        }).map_err(|e| e.to_string())?;
+        match rx.recv() {
+            Ok(Ok(())) => Ok(Capture { sinks, stop, thread: Some(thread) }),
+            Ok(Err(e)) => { let _ = thread.join(); Err(e) }
+            Err(_) => Err("the capture thread stopped".into()),
+        }
+    }
+
+    /// A new ring buffer fed by this capture, for room `id`.
+    fn attach(&self, id: u64, muted: Arc<AtomicBool>) -> HeapCons<f32> {
+        let (prod, cons) = HeapRb::<f32>::new(RATE as usize * CH as usize).split();
+        let mut s = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+        s.retain(|x| x.id != id);
+        s.push(Sink { id, prod, muted });
+        cons
+    }
+
+    fn detach(&self, id: u64) {
+        self.sinks.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.id != id);
+    }
+}
+
+// ---------- hosted rooms ----------
+
+struct Hosted {
+    id: u64,
+    name: String,
+    key_text: String,
+    key: RoomKey,
+    /// Shared over Tailscale (an invite with this PC's Tailscale address).
+    internet: bool,
+    muted: Arc<AtomicBool>,
+    room: Room,
+}
+
+fn check_cap(open: usize) -> Result<(), String> {
+    if open >= MAX_ROOMS { Err(format!("you can host up to {MAX_ROOMS} rooms at once - close one first")) } else { Ok(()) }
+}
+
+fn room_name(name: &str, n: usize) -> String {
+    let t = name.trim();
+    if !t.is_empty() { t.chars().take(60).collect() } else if n == 0 { "Audio Chill room".into() } else { format!("Audio Chill room {}", n + 1) }
+}
+
+fn open_room(cap: &Capture, id: u64, name: &str, key: &RoomKey, port: u16, muted: Arc<AtomicBool>) -> Result<Room, String> {
+    let cfg = RoomConfig {
+        room: name.to_string(), key: key.clone(), control_port: port, sample_rate: RATE, channels: CH,
+        frames_per_packet: protocol::FRAMES_PER_PACKET, advertise: true,
+    };
+    Room::open(cfg, cap.attach(id, muted)).map_err(|e| { cap.detach(id); format!("{e:#}") })
+}
+
+fn room_json(h: &Hosted, ts_ip: Option<Ipv4Addr>) -> Value {
+    let s = h.room.status();
+    let invite = match (h.internet, ts_ip) {
+        (true, Some(ip)) => Some(format!("{}@{}:{}", h.key_text, ip, s.control_port)),
+        _ => None,
+    };
+    json!({
+        "id": h.id, "room": h.name, "key": h.key_text, "port": s.control_port,
+        "type": if h.internet { "internet" } else { "lan" },
+        "invite": invite,
+        "muted": h.muted.load(Ordering::Relaxed),
+        "listeners": s.receivers.iter().map(|x| json!({ "id": x.id, "name": x.name, "address": x.address, "secs": x.connected_secs })).collect::<Vec<_>>(),
+    })
+}
+
+// ---------- joining ----------
 
 struct Joined {
     listener: Option<Listener>,
@@ -51,92 +284,9 @@ impl Drop for Joined {
     }
 }
 
-/// Capture the default output (loopback), mix clips in, feed the room.
-fn host(name: &str, key: Option<&str>, clips: Clips) -> Result<Hosting, String> {
-    let (key_text, key) = match key.filter(|k| !k.trim().is_empty()) {
-        Some(k) => (k.trim().to_uppercase(), RoomKey::parse(k)?),
-        None => RoomKey::generate_code()?,
-    };
-    let (mut prod, cons) = HeapRb::<f32>::new(RATE as usize * CH as usize).split();
-    let stop = Arc::new(AtomicBool::new(false));
-    let s2 = stop.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let thread = std::thread::Builder::new().name("room-capture".into()).spawn(move || {
-        // The host is already capturing the output; ask it for a share of
-        // that audio rather than fighting it for the device.
-        let info = match chill_addon_sdk::ask_host("share_audio") {
-            Ok(v) => v,
-            Err(e) => { let _ = tx.send(Err(e)); return }
-        };
-        let port = info.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
-        let mut sock = match std::net::TcpStream::connect(("127.0.0.1", port)) {
-            Ok(s) => s,
-            Err(e) => { let _ = tx.send(Err(format!("connecting to Audio Chill: {e}"))); return }
-        };
-        use std::io::Read;
-        let mut hdr = [0u8; 6];
-        if sock.read_exact(&mut hdr).is_err() { let _ = tx.send(Err("Audio Chill closed the share".into())); return }
-        let src_rate = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let src_ch = u16::from_le_bytes([hdr[4], hdr[5]]).max(1) as usize;
-        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(50)));
-        let _ = tx.send(Ok(()));
-        let clips2 = clips.clone();
-        let step = src_rate as f64 / RATE as f64;
-        let mut pos = 0f64;
-        let mut inb: Vec<f32> = Vec::new();
-        let mut out: Vec<f32> = Vec::new();
-        let mut raw = vec![0u8; 16384];
-        let mut carry: Vec<u8> = Vec::new();
-        while !s2.load(Ordering::Relaxed) {
-            match sock.read(&mut raw) {
-                Ok(0) => break,
-                Ok(n) => {
-                    carry.extend_from_slice(&raw[..n]);
-                    let whole = carry.len() / 4 * 4;
-                    for c in carry[..whole].chunks_exact(4) { inb.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
-                    carry.drain(..whole);
-                }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                Err(_) => break,
-            }
-            let frames = inb.len() / src_ch;
-            out.clear();
-            while (pos as usize) < frames {
-                let i = pos as usize * src_ch;
-                let l = inb[i];
-                let r = if src_ch > 1 { inb[i + 1] } else { l };
-                out.push(l); out.push(r);
-                pos += step;
-            }
-            let used = (pos as usize).min(frames);
-            inb.drain(..used * src_ch);
-            pos -= used as f64;
-            if let Ok(mut c) = clips2.lock() {
-                for (clip, at) in c.iter_mut() {
-                    for (o, s) in out.iter_mut().zip(clip[*at..].iter()) { *o = (*o + s).clamp(-1.0, 1.0); }
-                    *at = (*at + out.len()).min(clip.len());
-                }
-                c.retain(|(clip, at)| *at < clip.len());
-            }
-            let _ = prod.push_slice(&out);
-        }
-    }).map_err(|e| e.to_string())?;
-    match rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => { let _ = thread.join(); return Err(e) }
-        Err(_) => return Err("the capture thread stopped".into()),
-    }
-    let room = Room::open(RoomConfig {
-        room: if name.trim().is_empty() { "Audio Chill room".into() } else { name.trim().to_string() },
-        key: key.clone(), control_port: 0, sample_rate: RATE, channels: CH,
-        frames_per_packet: protocol::FRAMES_PER_PACKET, advertise: true,
-    }, cons).map_err(|e| format!("{e:#}"))?;
-    Ok(Hosting { room: Some(room), key: key_text, stop, thread: Some(thread) })
-}
-
 fn join(address: &str, key: &str, name: &str, device: &str) -> Result<Joined, String> {
     let key = RoomKey::parse(key)?;
-    let (probe_prod, _c): (ringbuf::HeapProd<f32>, HeapCons<f32>) = HeapRb::<f32>::new(1024).split();
+    let (probe_prod, _c): (HeapProd<f32>, HeapCons<f32>) = HeapRb::<f32>::new(1024).split();
     let (probe, joined) = multiout_net::receiver::join(address, &key, name, probe_prod).map_err(|e| format!("{e:#}"))?;
     probe.leave();
     let (playback, prod) = Playback::open(device, joined.sample_rate, joined.channels, 120).map_err(|e| format!("{e:#}"))?;
@@ -189,43 +339,131 @@ fn main() {
     let sounds = env.data_dir.join("soundboard");
     let _ = std::fs::create_dir_all(&sounds);
     let clips: Clips = Arc::default();
-    let mut hosting: Option<Hosting> = None;
+    let mut capture: Option<Capture> = None;
+    let mut rooms: Vec<Hosted> = Vec::new();
+    let mut next_id: u64 = 1;
     let mut joined: Option<Joined> = None;
+    // Tailscale address, refreshed on demand and every ~15 s while polled.
+    let mut ts_ip: Option<Ipv4Addr> = tailscale_ip();
+    let mut ts_checked = std::time::Instant::now();
     let discovery = Discovery::start().ok();
-    serve(&env, |method, params| match method {
+    let me = || std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Audio Chill".into());
+    serve(&env, |method, params| {
+        let id: u64 = param(&params, "id").unwrap_or(0);
+        match method {
         "state" => {
-            let host = hosting.as_ref().and_then(|h| h.room.as_ref().map(|r| (r.status(), h.key.clone())));
+            if rooms.iter().any(|h| h.internet) && ts_checked.elapsed() > Duration::from_secs(15) {
+                ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
+            }
             let found = discovery.as_ref().map(|d| d.rooms()).unwrap_or_default();
-            let own = host.as_ref().map(|(s, _)| s.control_port);
+            let own: Vec<u16> = rooms.iter().map(|h| h.room.control_port()).collect();
             Ok(json!({
-                "hosting": host.map(|(s, key)| json!({ "room": s.room, "key": key, "port": s.control_port,
-                    "listeners": s.receivers.iter().map(|r| r.name.clone()).collect::<Vec<_>>() })),
+                "rooms": rooms.iter().map(|h| room_json(h, ts_ip)).collect::<Vec<_>>(),
+                "max_rooms": MAX_ROOMS,
                 "joined": joined.as_ref().map(|j| {
                     let st = j.listener.as_ref().map(|l| l.status());
                     json!({ "room": j.room, "state": st.as_ref().map(|s| format!("{:?}", s.state)).unwrap_or_default(), "buffered_ms": st.map(|s| s.buffered_ms).unwrap_or(0) })
                 }),
-                "found": found.iter().filter(|f| Some(f.address.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0)) != own)
+                "found": found.iter().filter(|f| !own.contains(&f.address.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0)))
                     .map(|f| json!({ "room": f.room, "address": f.address, "listeners": f.receivers })).collect::<Vec<_>>(),
                 "outputs": multiout_engine::output_devices().map(|l| l.into_iter().map(|e| e.name).collect::<Vec<_>>()).unwrap_or_default(),
             }))
         }
-        "host" => {
-            joined = None;
-            hosting = None;
-            let name: String = param(&params, "name").unwrap_or_default();
-            let key: Option<String> = param(&params, "key").ok();
-            hosting = Some(host(&name, key.as_deref(), clips.clone())?);
+        "tailscale" => {
+            ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
+            Ok(json!({ "installed": tailscale_exe().is_some(), "running": ts_ip.is_some(), "ip": ts_ip.map(|i| i.to_string()) }))
+        }
+        "download_tailscale" => {
+            hidden("rundll32").args(["url.dll,FileProtocolHandler", "https://tailscale.com/download/windows"]).spawn().map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
-        "stop" => { hosting = None; Ok(Value::Null) }
-        "join" => {
-            hosting = None;
+        "host" => {
+            check_cap(rooms.len())?;
+            let name: String = param(&params, "name").unwrap_or_default();
+            let key: Option<String> = param(&params, "key").ok();
+            let internet = param::<String>(&params, "type").map(|t| t == "internet").unwrap_or(false);
+            if internet {
+                ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
+                if ts_ip.is_none() { return Err("Tailscale is not running on this PC - install it and sign in first".into()) }
+            }
             joined = None;
-            let address: String = param(&params, "address")?;
-            let key: String = param(&params, "key")?;
+            let (key_text, key) = match key.filter(|k| !k.trim().is_empty()) {
+                Some(k) => (k.trim().to_uppercase(), RoomKey::parse(&k)?),
+                None => RoomKey::generate_code()?,
+            };
+            if capture.is_none() { capture = Some(Capture::start(clips.clone())?); }
+            let cap = capture.as_ref().ok_or("no capture")?;
+            let name = room_name(&name, rooms.len());
+            let muted = Arc::new(AtomicBool::new(false));
+            let rid = next_id; next_id += 1;
+            let room = match open_room(cap, rid, &name, &key, 0, muted.clone()) {
+                Ok(r) => r,
+                Err(e) => { if rooms.is_empty() { capture = None; } return Err(e) }
+            };
+            rooms.push(Hosted { id: rid, name, key_text, key, internet, muted, room });
+            Ok(json!({ "id": rid }))
+        }
+        "stop" | "close" => {
+            // "stop" without an id is the old single-room call: close everything.
+            if method == "stop" && id == 0 { rooms.clear(); } else { rooms.retain(|h| h.id != id); }
+            if let Some(c) = &capture { if id != 0 { c.detach(id); } }
+            if rooms.is_empty() { capture = None; }
+            Ok(Value::Null)
+        }
+        "close_all" => { rooms.clear(); capture = None; Ok(Value::Null) }
+        "mute" => {
+            let on: bool = param(&params, "muted")?;
+            let h = rooms.iter().find(|h| h.id == id).ok_or("no such room")?;
+            h.muted.store(on, Ordering::Relaxed);
+            Ok(Value::Null)
+        }
+        "kick" => {
+            let lid: u64 = param(&params, "listener")?;
+            let h = rooms.iter().find(|h| h.id == id).ok_or("no such room")?;
+            if h.room.remove(lid) { Ok(Value::Null) } else { Err("that listener has already left".into()) }
+        }
+        "set_type" => {
+            let internet = param::<String>(&params, "type")? == "internet";
+            if internet {
+                ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
+                if ts_ip.is_none() { return Err("Tailscale is not running on this PC - install it and sign in first".into()) }
+            }
+            // Rooms listen on every interface, so this only changes what is shared.
+            rooms.iter_mut().find(|h| h.id == id).ok_or("no such room")?.internet = internet;
+            Ok(Value::Null)
+        }
+        "rename" => {
+            let name: String = param(&params, "name")?;
+            if name.trim().is_empty() { return Err("give the room a name".into()) }
+            let i = rooms.iter().position(|h| h.id == id).ok_or("no such room")?;
+            let cap = capture.as_ref().ok_or("no rooms are open")?;
+            // The name travels in adverts and join replies, so the room is
+            // reopened under it with the same key, on the same port when it is
+            // free; listeners reconnect on their own.
+            let Hosted { id: rid, key_text, key, muted, room, internet, name: old_name } = rooms.remove(i);
+            let port = room.control_port();
+            drop(room);
+            let new_name = room_name(&name, i);
+            let room = match open_room(cap, rid, &new_name, &key, port, muted.clone()) {
+                Ok(r) => r,
+                Err(e) => match open_room(cap, rid, &old_name, &key, port, muted.clone()) {
+                    Ok(r) => { rooms.insert(i, Hosted { id: rid, name: old_name, key_text, key, internet, muted, room: r }); return Err(e) }
+                    Err(_) => { if rooms.is_empty() { capture = None; } return Err(e) }
+                },
+            };
+            rooms.insert(i, Hosted { id: rid, name: new_name, key_text, key, internet, muted, room });
+            Ok(Value::Null)
+        }
+        "join" | "join_invite" => {
+            let (address, key) = if method == "join" {
+                (param::<String>(&params, "address")?, param::<String>(&params, "key")?)
+            } else {
+                parse_invite(&param::<String>(&params, "invite")?)?
+            };
             let device: String = param(&params, "device")?;
-            let me = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Audio Chill".into());
-            joined = Some(join(&address, &key, &me, &device)?);
+            rooms.clear(); capture = None;
+            joined = None;
+            joined = Some(join(&address, &key, &me(), &device)?);
             Ok(Value::Null)
         }
         "leave" => { joined = None; Ok(Value::Null) }
@@ -240,17 +478,22 @@ fn main() {
         "play" => {
             let file: String = param(&params, "file")?;
             if file.contains(['/', '\\']) { return Err("bad file name".into()) }
-            if hosting.is_none() { return Err("host a room first â€” the soundboard plays into your room".into()) }
+            if rooms.is_empty() { return Err("host a room first - the soundboard plays into your rooms".into()) }
             let clip = load_wav(&sounds.join(&file))?;
             clips.lock().unwrap_or_else(|e| e.into_inner()).push((clip, 0));
             Ok(Value::Null)
         }
         "open_folder" => {
-            let _ = std::process::Command::new("explorer").arg(&sounds).spawn();
+            let _ = hidden("explorer").arg(&sounds).spawn();
             Ok(Value::Null)
         }
-        "summary" => Ok(json!({ "running": true, "text": if hosting.is_some() { "Hosting" } else if joined.is_some() { "Listening" } else { "Idle" } })),
+        "summary" => Ok(json!({ "running": true, "text": match rooms.len() {
+            0 => if joined.is_some() { "Listening".to_string() } else { "Idle".to_string() },
+            1 => "Hosting".to_string(),
+            n => format!("Hosting {n} rooms"),
+        } })),
         other => Err(format!("unknown method {other}")),
+        }
     });
 }
 
@@ -321,5 +564,80 @@ mod tests {
         let mut b = wav(2, 48_000, 16, &[1, 2]);
         b[36..40].copy_from_slice(b"junk");
         assert!(decode_wav(&b).unwrap_err().contains("no audio"));
+    }
+
+    #[test]
+    fn cap_is_five() {
+        for n in 0..MAX_ROOMS { assert!(check_cap(n).is_ok()); }
+        assert!(check_cap(5).unwrap_err().contains('5'));
+        assert!(check_cap(9).is_err());
+    }
+
+    #[test]
+    fn fan_out_feeds_every_room_and_mutes_with_silence() {
+        use ringbuf::traits::Consumer;
+        let mk = |id, m: bool| { let (p, c) = HeapRb::<f32>::new(64).split(); (Sink { id, prod: p, muted: Arc::new(AtomicBool::new(m)) }, c) };
+        let (a, mut ca) = mk(1, false);
+        let (b, mut cb) = mk(2, true);
+        let (c, mut cc) = mk(3, false);
+        let mut sinks = vec![a, b, c];
+        let mut sil = Vec::new();
+        fan_out(&[0.5, -0.5, 0.25, 0.1], &mut sinks, &mut sil);
+        let take = |c: &mut HeapCons<f32>| { let mut v = [9.0f32; 8]; let n = c.pop_slice(&mut v); v[..n].to_vec() };
+        assert_eq!(take(&mut ca), vec![0.5, -0.5, 0.25, 0.1]);
+        assert_eq!(take(&mut cb), vec![0.0; 4]);
+        assert_eq!(take(&mut cc), vec![0.5, -0.5, 0.25, 0.1]);
+        sinks[1].muted.store(false, Ordering::Relaxed);
+        fan_out(&[1.0, 1.0], &mut sinks, &mut sil);
+        assert_eq!(take(&mut cb), vec![1.0, 1.0]);
+        assert_eq!(sinks.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn clips_mix_and_expire() {
+        let mut clips = vec![(vec![0.5; 4], 0usize)];
+        let mut out = vec![0.25; 2];
+        mix_clips(&mut out, &mut clips);
+        assert_eq!(out, vec![0.75, 0.75]);
+        assert_eq!(clips.len(), 1);
+        let mut out = vec![0.9; 4];
+        mix_clips(&mut out, &mut clips);
+        assert_eq!(out, vec![1.0, 1.0, 0.9, 0.9]);
+        assert!(clips.is_empty());
+    }
+
+    #[test]
+    fn tailscale_range() {
+        assert!(is_tailscale_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_tailscale_ip("100.127.255.254".parse().unwrap()));
+        assert!(!is_tailscale_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_tailscale_ip("100.63.0.1".parse().unwrap()));
+        assert!(!is_tailscale_ip("192.168.1.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn finds_tailscale_ip_in_tool_output() {
+        assert_eq!(find_tailscale_ip("100.101.102.103\r\n"), Some("100.101.102.103".parse().unwrap()));
+        let ipconfig = "Ethernet adapter Other:\r\n\r\n   IPv4 Address. . . : 100.70.0.9\r\n\r\nUnknown adapter Tailscale:\r\n\r\n   IPv4 Address. . . . . . . . . . . : 100.88.1.2\r\n   Subnet Mask . . . : 255.255.255.255\r\n";
+        assert_eq!(find_tailscale_ip(ipconfig), Some("100.88.1.2".parse().unwrap()));
+        assert_eq!(find_tailscale_ip("Wi-Fi:\n   IPv4 Address: 192.168.0.4\n"), None);
+    }
+
+    #[test]
+    fn invites_parse() {
+        assert_eq!(parse_invite("ABC123@100.64.1.2:45779").unwrap(), ("100.64.1.2:45779".into(), "ABC123".into()));
+        assert_eq!(parse_invite(" \"abc123@100.64.1.2\" ").unwrap(), ("100.64.1.2:45778".into(), "abc123".into()));
+        assert!(parse_invite("ABC123").is_err());
+        assert!(parse_invite("@100.64.1.2").is_err());
+        assert!(parse_invite("ABC123@").is_err());
+        assert!(parse_invite("ABC123@host:0").is_err());
+        assert!(parse_invite("ABC123@host:x").is_err());
+    }
+
+    #[test]
+    fn default_room_names() {
+        assert_eq!(room_name("  Den ", 0), "Den");
+        assert_eq!(room_name("", 0), "Audio Chill room");
+        assert_eq!(room_name("", 2), "Audio Chill room 3");
     }
 }
