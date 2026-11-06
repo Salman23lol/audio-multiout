@@ -1,7 +1,7 @@
 {
   "id": "appvolume",
   "name": "App Volume",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "exe": "appvolume.exe",
   "ui": "ui/index.html",
   "icon": "appvolume",

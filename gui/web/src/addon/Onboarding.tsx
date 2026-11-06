@@ -26,7 +26,7 @@ export function Onboarding({ id, title, bullets }: { id: string; title: string; 
       <b className="text-ink">What is this?</b>
       <ul className="list-disc pl-5 mt-1 space-y-0.5">{bullets.map((b) => <li key={b}>{b}</li>)}</ul>
       <button type="button" onClick={() => set(false)}
-        className="mt-3 h-8 px-4 rounded-pill bg-accent text-accent-ink text-sm outline-none focus-visible:ring-2 ring-focus">Got it</button>
+        className="mt-3 h-8 px-4 rounded-pill bg-accent text-[oklch(18%_0.04_255)] font-medium text-sm outline-none focus-visible:ring-2 ring-focus">Got it</button>
     </section>
   );
 }

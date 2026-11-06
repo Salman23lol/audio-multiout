@@ -1,7 +1,7 @@
 {
   "id": "cursors",
   "name": "Cursor Manager",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "exe": "cursors.exe",
   "ui": "ui/index.html",
   "icon": "cursors",
