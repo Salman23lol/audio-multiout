@@ -8,6 +8,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod connector;
+
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,7 +99,7 @@ fn parse_invite(text: &str) -> Result<(String, String), String> {
         }
         Some(_) if host.starts_with('[') && host.contains("]:") => host.to_string(),
         Some((h, _)) if h.is_empty() => return Err("the invite has no host before the port".into()),
-        _ => format!("{host}:{DEFAULT_CONTROL_PORT}"),
+        _ => format!("{host}:"),
     };
     Ok((addr, key.to_string()))
 }
@@ -238,6 +240,54 @@ struct Hosted {
     room: Room,
 }
 
+/// What survives a restart of the add-on, so invites keep working.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct Saved {
+    name: String,
+    key: String,
+    #[serde(default)]
+    internet: bool,
+    #[serde(default)]
+    muted: bool,
+    #[serde(default)]
+    port: u16,
+}
+
+fn saved_path(data: &std::path::Path) -> PathBuf { data.join("rooms-hosted.json") }
+
+fn load_saved(path: &std::path::Path) -> Vec<Saved> {
+    let mut v: Vec<Saved> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v.retain(|s| RoomKey::parse(&s.key).is_ok());
+    v.truncate(MAX_ROOMS);
+    v
+}
+
+fn write_saved(path: &std::path::Path, rooms: &[Saved]) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(rooms).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn snapshot(rooms: &[Hosted]) -> Vec<Saved> {
+    rooms.iter().map(|h| Saved { name: h.name.clone(), key: h.key_text.clone(), internet: h.internet, muted: h.muted.load(Ordering::Relaxed), port: h.room.control_port() }).collect()
+}
+
+/// Ports a room may take, in order (bind_control in multiout-net tries 20).
+fn candidate_ports() -> impl Iterator<Item = u16> { DEFAULT_CONTROL_PORT..DEFAULT_CONTROL_PORT + 20 }
+
+fn is_refused(e: &str) -> bool { let l = e.to_lowercase(); l.contains("10061") || l.contains("refused") }
+
+/// Turn a join error into something a person can act on.
+fn friendly_join_error(e: &str) -> String {
+    let l = e.to_lowercase();
+    if is_refused(e) { "That room isn't open right now. Ask the host to open it in Audio Chill, then try again.".into() }
+    else if l.contains("10060") || l.contains("timed out") || l.contains("timeout") || l.contains("10065") || l.contains("unreachable") {
+        "Couldn't reach that PC. Make sure both of you finished internet setup and the host shared access with you.".into()
+    }
+    else if l.contains("wrong room key") || (l.contains("key") && l.contains("match")) { "That key doesn't match the room.".into() }
+    else { e.to_string() }
+}
+
 fn check_cap(open: usize) -> Result<(), String> {
     if open >= MAX_ROOMS { Err(format!("you can host up to {MAX_ROOMS} rooms at once - close one first")) } else { Ok(()) }
 }
@@ -261,10 +311,11 @@ fn room_json(h: &Hosted, ts_ip: Option<Ipv4Addr>) -> Value {
         (true, Some(ip)) => Some(format!("{}@{}:{}", h.key_text, ip, s.control_port)),
         _ => None,
     };
+    let reach = if h.internet { ts_ip.map(|ip| format!("{ip}:{}", s.control_port)) } else { None };
     json!({
         "id": h.id, "room": h.name, "key": h.key_text, "port": s.control_port,
         "type": if h.internet { "internet" } else { "lan" },
-        "invite": invite,
+        "invite": invite, "reachable": reach,
         "muted": h.muted.load(Ordering::Relaxed),
         "listeners": s.receivers.iter().map(|x| json!({ "id": x.id, "name": x.name, "address": x.address, "secs": x.connected_secs })).collect::<Vec<_>>(),
     })
@@ -285,6 +336,23 @@ impl Drop for Joined {
 }
 
 fn join(address: &str, key: &str, name: &str, device: &str) -> Result<Joined, String> {
+    join_inner(address, key, name, device).map_err(|e| friendly_join_error(&e))
+}
+
+/// A bare "KEY@host" invite: try every port a room may have taken.
+fn join_any_port(host: &str, key: &str, name: &str, device: &str) -> Result<Joined, String> {
+    let mut first_err: Option<String> = None;
+    for p in candidate_ports() {
+        match join_inner(&format!("{host}:{p}"), key, name, device) {
+            Ok(j) => return Ok(j),
+            Err(e) if is_refused(&e) => { first_err.get_or_insert(e); }
+            Err(e) => return Err(friendly_join_error(&e)),
+        }
+    }
+    Err(friendly_join_error(&first_err.unwrap_or_default()))
+}
+
+fn join_inner(address: &str, key: &str, name: &str, device: &str) -> Result<Joined, String> {
     let key = RoomKey::parse(key)?;
     let (probe_prod, _c): (HeapProd<f32>, HeapCons<f32>) = HeapRb::<f32>::new(1024).split();
     let (probe, joined) = multiout_net::receiver::join(address, &key, name, probe_prod).map_err(|e| format!("{e:#}"))?;
@@ -347,10 +415,36 @@ fn main() {
     let mut ts_ip: Option<Ipv4Addr> = tailscale_ip();
     let mut ts_checked = std::time::Instant::now();
     let discovery = Discovery::start().ok();
+    let conn = connector::Connector::default();
+    let saved_file = saved_path(&env.data_dir);
+    let mut pending: Vec<Saved> = load_saved(&saved_file);
+    // Rooms that could not be reopened after a restart, shown as closed.
+    let mut closed: Vec<(u64, Saved, String)> = Vec::new();
     let me = || std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Audio Chill".into());
     serve(&env, |method, params| {
         let id: u64 = param(&params, "id").unwrap_or(0);
-        match method {
+        // Reopen saved rooms on the first request: the capture asks the host
+        // for audio, which is only answered once serve() reads stdin.
+        if !pending.is_empty() {
+            for sv in std::mem::take(&mut pending) {
+                let rid = next_id; next_id += 1;
+                let r = (|| -> Result<Hosted, String> {
+                    let key = RoomKey::parse(&sv.key)?;
+                    if capture.is_none() { capture = Some(Capture::start(clips.clone())?); }
+                    let cap = capture.as_ref().ok_or("no capture")?;
+                    let muted = Arc::new(AtomicBool::new(sv.muted));
+                    let room = open_room(cap, rid, &sv.name, &key, sv.port, muted.clone())?;
+                    Ok(Hosted { id: rid, name: sv.name.clone(), key_text: sv.key.to_uppercase(), key, internet: sv.internet, muted, room })
+                })();
+                match r {
+                    Ok(h) => { chill_addon_sdk::log(&format!("reopened room {} on port {}", h.name, h.room.control_port())); rooms.push(h); }
+                    Err(e) => { chill_addon_sdk::log(&format!("could not reopen room {}: {e}", sv.name)); closed.push((rid, sv, e)); }
+                }
+            }
+            if rooms.is_empty() { capture = None; }
+        }
+        let before = snapshot(&rooms);
+        let out = (|| -> Result<Value, String> { match method {
         "state" => {
             if rooms.iter().any(|h| h.internet) && ts_checked.elapsed() > Duration::from_secs(15) {
                 ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
@@ -377,6 +471,24 @@ fn main() {
             hidden("rundll32").args(["url.dll,FileProtocolHandler", "https://tailscale.com/download/windows"]).spawn().map_err(|e| e.to_string())?;
             Ok(Value::Null)
         }
+        "connector_status" => {
+            let (v, ip) = conn.status();
+            ts_ip = ip.or_else(|| if v["running"].as_bool() == Some(true) { tailscale_ip() } else { None });
+            ts_checked = std::time::Instant::now();
+            Ok(v)
+        }
+        "connector_setup" => { conn.setup(env.data_dir.join("connector"))?; Ok(Value::Null) }
+        "connector_open_login" => {
+            let url = conn.auth_url().or_else(|| connector::backend().and_then(|b| b.auth_url)).ok_or("no sign-in page is waiting - click Set up internet rooms")?;
+            connector::open_url(&url);
+            Ok(Value::Null)
+        }
+        "open_url" => {
+            let url: String = param(&params, "url")?;
+            if !url.starts_with("https://login.tailscale.com/") { return Err("that link is not allowed".into()) }
+            connector::open_url(&url);
+            Ok(Value::Null)
+        }
         "host" => {
             check_cap(rooms.len())?;
             let name: String = param(&params, "name").unwrap_or_default();
@@ -384,7 +496,7 @@ fn main() {
             let internet = param::<String>(&params, "type").map(|t| t == "internet").unwrap_or(false);
             if internet {
                 ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
-                if ts_ip.is_none() { return Err("Tailscale is not running on this PC - install it and sign in first".into()) }
+                if ts_ip.is_none() { return Err("internet access is not set up on this PC yet - use Set up internet rooms first".into()) }
             }
             joined = None;
             let (key_text, key) = match key.filter(|k| !k.trim().is_empty()) {
@@ -426,7 +538,7 @@ fn main() {
             let internet = param::<String>(&params, "type")? == "internet";
             if internet {
                 ts_ip = tailscale_ip(); ts_checked = std::time::Instant::now();
-                if ts_ip.is_none() { return Err("Tailscale is not running on this PC - install it and sign in first".into()) }
+                if ts_ip.is_none() { return Err("internet access is not set up on this PC yet - use Set up internet rooms first".into()) }
             }
             // Rooms listen on every interface, so this only changes what is shared.
             rooms.iter_mut().find(|h| h.id == id).ok_or("no such room")?.internet = internet;
@@ -463,7 +575,10 @@ fn main() {
             let device: String = param(&params, "device")?;
             rooms.clear(); capture = None;
             joined = None;
-            joined = Some(join(&address, &key, &me(), &device)?);
+            joined = Some(match address.strip_suffix(':') {
+                Some(host) => join_any_port(host, &key, &me(), &device)?,
+                None => join(&address, &key, &me(), &device)?,
+            });
             Ok(Value::Null)
         }
         "leave" => { joined = None; Ok(Value::Null) }
@@ -492,8 +607,38 @@ fn main() {
             1 => "Hosting".to_string(),
             n => format!("Hosting {n} rooms"),
         } })),
-        other => Err(format!("unknown method {other}")),
+        "reopen" => {
+            check_cap(rooms.len())?;
+            let i = closed.iter().position(|c| c.0 == id).ok_or("no such room")?;
+            let sv = closed[i].1.clone();
+            let key = RoomKey::parse(&sv.key)?;
+            joined = None;
+            if capture.is_none() { capture = Some(Capture::start(clips.clone())?); }
+            let cap = capture.as_ref().ok_or("no capture")?;
+            let muted = Arc::new(AtomicBool::new(sv.muted));
+            let rid = next_id; next_id += 1;
+            let room = match open_room(cap, rid, &sv.name, &key, sv.port, muted.clone()) {
+                Ok(r) => r,
+                Err(e) => { if rooms.is_empty() { capture = None; } closed[i].2 = e.clone(); return Err(e) }
+            };
+            closed.remove(i);
+            rooms.push(Hosted { id: rid, name: sv.name, key_text: sv.key.to_uppercase(), key, internet: sv.internet, muted, room });
+            Ok(Value::Null)
         }
+        "dismiss" => { closed.retain(|c| c.0 != id); Ok(Value::Null) }
+        other => Err(format!("unknown method {other}")),
+        } })();
+        let after = snapshot(&rooms);
+        if after != before {
+            if let Err(e) = write_saved(&saved_file, &after) { chill_addon_sdk::log(&format!("saving rooms: {e}")); }
+        }
+        let mut out = out;
+        if method == "state" {
+            if let Ok(v) = out.as_mut() {
+                v["closed"] = json!(closed.iter().map(|(cid, sv, e)| json!({ "id": cid, "room": sv.name, "key": sv.key, "type": if sv.internet { "internet" } else { "lan" }, "error": e })).collect::<Vec<_>>());
+            }
+        }
+        out
     });
 }
 
@@ -626,12 +771,46 @@ mod tests {
     #[test]
     fn invites_parse() {
         assert_eq!(parse_invite("ABC123@100.64.1.2:45779").unwrap(), ("100.64.1.2:45779".into(), "ABC123".into()));
-        assert_eq!(parse_invite(" \"abc123@100.64.1.2\" ").unwrap(), ("100.64.1.2:45778".into(), "abc123".into()));
+        assert_eq!(parse_invite(" \"abc123@100.64.1.2\" ").unwrap(), ("100.64.1.2:".into(), "abc123".into()));
         assert!(parse_invite("ABC123").is_err());
         assert!(parse_invite("@100.64.1.2").is_err());
         assert!(parse_invite("ABC123@").is_err());
         assert!(parse_invite("ABC123@host:0").is_err());
         assert!(parse_invite("ABC123@host:x").is_err());
+    }
+
+    #[test]
+    fn saved_rooms_round_trip_and_filter() {
+        let dir = std::env::temp_dir().join(format!("rooms-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = saved_path(&dir);
+        assert!(load_saved(&p).is_empty());
+        let rooms = vec![
+            Saved { name: "Den".into(), key: "ABC123".into(), internet: true, muted: false, port: 45779 },
+            Saved { name: "Kitchen".into(), key: "XYZ789".into(), internet: false, muted: true, port: 45778 },
+        ];
+        write_saved(&p, &rooms).unwrap();
+        assert_eq!(load_saved(&p), rooms);
+        write_saved(&p, &rooms[1..]).unwrap();
+        assert_eq!(load_saved(&p), rooms[1..].to_vec());
+        std::fs::write(&p, r#"[{"name":"Old","key":"ABC123"},{"name":"Bad","key":""}]"#).unwrap();
+        let l = load_saved(&p);
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].port, l[0].internet), (0, false));
+        std::fs::write(&p, "garbage").unwrap();
+        assert!(load_saved(&p).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_errors_are_friendly() {
+        assert!(friendly_join_error("no room answered at 1.2.3.4:45778: No connection could be made because the target machine actively refused it. (os error 10061)").contains("isn't open"));
+        assert!(friendly_join_error("no room answered: connection timed out (os error 10060)").contains("Couldn't reach"));
+        assert!(friendly_join_error("wrong room key, or that is not a room").contains("doesn't match"));
+        assert_eq!(friendly_join_error("odd"), "odd");
+        assert_eq!(candidate_ports().count(), 20);
+        assert_eq!(candidate_ports().next(), Some(45778));
+        assert_eq!(candidate_ports().last(), Some(45797));
     }
 
     #[test]

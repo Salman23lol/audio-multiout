@@ -1,9 +1,9 @@
 {
   "id": "rooms",
   "name": "Network Rooms",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "exe": "rooms.exe",
   "ui": "ui/index.html",
   "icon": "rooms",
-  "description": "Share what your PC is playing with other PCs on your network or over Tailscale — and a soundboard to drop sounds into the room."
+  "description": "Share what your PC is playing with other PCs on your network or over the internet (one-click setup) - and a soundboard to drop sounds into the room."
 }
