@@ -53,6 +53,9 @@ pub struct RoomKey([u8; 32]);
 /// loud or copied by hand cannot become a different key.
 const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Length of a short room code.
+pub const SHORT_LEN: usize = 6;
+
 impl RoomKey {
     /// A fresh key from the operating system's randomness.
     pub fn generate() -> Result<Self, String> {
@@ -62,6 +65,27 @@ impl RoomKey {
         // or shared between machines.
         getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
         Ok(Self(bytes))
+    }
+
+    /// A short room code (6 characters) and the key it stands for.
+    ///
+    /// Easy to read out and type. The key is derived from the code, so anyone
+    /// with the code can join; it is meant for rooms on a home network.
+    pub fn generate_code() -> Result<(String, Self), String> {
+        let mut raw = [0u8; SHORT_LEN];
+        getrandom::fill(&mut raw).map_err(|e| format!("no randomness available: {e}"))?;
+        let code: String = raw.iter().map(|b| ALPHABET[(*b as usize) % 32] as char).collect();
+        let key = Self::from_code(&code);
+        Ok((code, key))
+    }
+
+    /// The key a short code stands for.
+    fn from_code(code: &str) -> Self {
+        use blake2::{Blake2s256, Digest};
+        let mut h = Blake2s256::new();
+        h.update(b"audio-chill room code v1:");
+        h.update(code.as_bytes());
+        Self(h.finalize().into())
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -105,6 +129,22 @@ impl RoomKey {
     /// typing a capital O where a zero belongs should not be told their key is
     /// wrong.
     pub fn parse(text: &str) -> Result<Self, String> {
+        // A short code: normalise it the same way, then derive the key.
+        let clean: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .map(|c| match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                other => other,
+            })
+            .collect();
+        if clean.len() == SHORT_LEN {
+            if let Some(bad) = clean.chars().find(|c| !ALPHABET.contains(&(*c as u8))) {
+                return Err(format!("\"{bad}\" is not part of a room key"));
+            }
+            return Ok(Self::from_code(&clean));
+        }
         let mut bits = 0u32;
         let mut have = 0u32;
         let mut bytes = Vec::with_capacity(32);
@@ -133,8 +173,8 @@ impl RoomKey {
 
         if bytes.len() != 32 {
             return Err(format!(
-                "a room key is 52 characters; that one worked out to {} bytes",
-                bytes.len()
+                "a room key is {SHORT_LEN} characters (or a long 52-character key); that one has {} characters",
+                clean.len()
             ));
         }
         let mut key = [0u8; 32];

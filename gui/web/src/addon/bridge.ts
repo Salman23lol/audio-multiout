@@ -1,4 +1,4 @@
-﻿/* Inside an add-on's frame there is no Tauri: every call goes to the host
+/* Inside an add-on's frame there is no Tauri: every call goes to the host
  * page, which relays it to the add-on's own process and posts the answer back. */
 let seq = 0;
 const waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>();
@@ -80,3 +80,19 @@ export function onEvent(fn: (name: string, data: unknown) => void): () => void {
   return () => window.removeEventListener("message", h);
 }
 
+
+/** Copy text through the host window: a framed page is not allowed to write the clipboard itself. */
+let copies = 0;
+const copying = new Map<number, (ok: boolean) => void>();
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (d && d.__chill === "copied" && copying.has(d.id)) { copying.get(d.id)!(Boolean(d.ok)); copying.delete(d.id); }
+});
+export function copyText(text: string): Promise<boolean> {
+  const id = ++copies;
+  return new Promise((ok) => {
+    copying.set(id, ok);
+    window.parent.postMessage({ __chill: "copy", id, text }, "*");
+    setTimeout(() => { if (copying.delete(id)) ok(false); }, 3000);
+  });
+}

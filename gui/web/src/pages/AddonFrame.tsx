@@ -38,6 +38,19 @@ export function AddonFrame({ id, back }: { id: string; back: () => void }) {
       if (!d || typeof d !== "object") return;
       if (d.__chill === "hello") return look();
       if (d.__chill === "toast") return toast(String(d.text), d.tone);
+      if (d.__chill === "copy") {
+        const done = (ok: boolean) => ref.current?.contentWindow?.postMessage({ __chill: "copied", id: d.id, ok }, "*");
+        const text = String(d.text ?? "");
+        const fallback = () => {
+          const ta = document.createElement("textarea");
+          ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+          document.body.appendChild(ta); ta.select();
+          let ok = false; try { ok = document.execCommand("copy"); } catch { ok = false; }
+          ta.remove(); done(ok);
+        };
+        if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => done(true), fallback); else fallback();
+        return;
+      }
       if (d.__chill === "ask") {
         const ok = await ask({ title: String(d.title), body: d.body, ok: d.ok, danger: d.danger });
         return ref.current?.contentWindow?.postMessage({ __chill: "answer", id: d.id, ok }, "*");
@@ -56,5 +69,5 @@ export function AddonFrame({ id, back }: { id: string; back: () => void }) {
   // WebView2 serves the addon:// scheme as http://addon.localhost/<id>/.
   const src = `http://addon.localhost/${id}/`;
   if (failed) return <Card><Empty icon={<Puzzle />} title={`${a.name} didn't load`}><Button tone="primary" onClick={() => setNonce((n) => n + 1)}>Reload</Button></Empty></Card>;
-  return <iframe key={nonce} ref={ref} title={a.name} src={src} onLoad={() => { loadedOnce.current = true; look(); }} onError={() => setFailed(true)} className="block w-full min-h-[calc(100vh-110px)] border-0 -mx-8 -my-7" style={{ width: "calc(100% + 64px)" }} />;
+  return <iframe key={nonce} ref={ref} title={a.name} allow="clipboard-write; clipboard-read" src={src} onLoad={() => { loadedOnce.current = true; look(); }} onError={() => setFailed(true)} className="block w-full min-h-[calc(100vh-110px)] border-0 -mx-8 -my-7" style={{ width: "calc(100% + 64px)" }} />;
 }

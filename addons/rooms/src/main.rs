@@ -53,7 +53,10 @@ impl Drop for Joined {
 
 /// Capture the default output (loopback), mix clips in, feed the room.
 fn host(name: &str, key: Option<&str>, clips: Clips) -> Result<Hosting, String> {
-    let key = match key.filter(|k| !k.trim().is_empty()) { Some(k) => RoomKey::parse(k)?, None => RoomKey::generate()? };
+    let (key_text, key) = match key.filter(|k| !k.trim().is_empty()) {
+        Some(k) => (k.trim().to_uppercase(), RoomKey::parse(k)?),
+        None => RoomKey::generate_code()?,
+    };
     let (mut prod, cons) = HeapRb::<f32>::new(RATE as usize * CH as usize).split();
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
@@ -128,7 +131,7 @@ fn host(name: &str, key: Option<&str>, clips: Clips) -> Result<Hosting, String> 
         key: key.clone(), control_port: 0, sample_rate: RATE, channels: CH,
         frames_per_packet: protocol::FRAMES_PER_PACKET, advertise: true,
     }, cons).map_err(|e| format!("{e:#}"))?;
-    Ok(Hosting { room: Some(room), key: key.to_text(), stop, thread: Some(thread) })
+    Ok(Hosting { room: Some(room), key: key_text, stop, thread: Some(thread) })
 }
 
 fn join(address: &str, key: &str, name: &str, device: &str) -> Result<Joined, String> {

@@ -88,7 +88,8 @@ fn letters_people_confuse_are_read_as_the_digits_they_look_like() {
 
 #[test]
 fn something_that_is_not_a_key_is_refused_with_a_reason() {
-    for bad in ["", "hello", "short", &"Z".repeat(51), &"Z".repeat(60)] {
+    // Exactly 6 characters is a short room code; other lengths except 52 are refused.
+    for bad in ["", "hello", "short", "ZZZZZZZ", &"Z".repeat(51), &"Z".repeat(60)] {
         let err = RoomKey::parse(bad).expect_err("{bad} should not parse");
         assert!(!err.is_empty());
     }
@@ -301,4 +302,15 @@ fn control_messages_are_ordered_by_their_count() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn short_codes_round_trip_and_forgive_typing() {
+    let (code, key) = crate::RoomKey::generate_code().unwrap();
+    assert_eq!(code.len(), crate::crypto::SHORT_LEN);
+    assert_eq!(crate::RoomKey::parse(&code).unwrap(), key);
+    assert_eq!(crate::RoomKey::parse(&code.to_lowercase()).unwrap(), key);
+    let spaced = format!("{}-{}", &code[..3], &code[3..]);
+    assert_eq!(crate::RoomKey::parse(&spaced).unwrap(), key);
+    assert!(crate::RoomKey::parse("AB!CDE").unwrap_err().contains("not part of"));
 }

@@ -1,7 +1,7 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { Check, Copy, FolderOpen, RefreshCw, Headphones, Play, Radio, Users } from "lucide-react";
-import { call, toast } from "./bridge";
+import { call, copyText, toast } from "./bridge";
 import { mount } from "./shell";
 import { Onboarding } from "./Onboarding";
 import { Button, Card, Empty, PageHead, Pill, Select } from "../ui/kit";
@@ -23,7 +23,7 @@ function Rooms() {
   const [sounds, setSounds] = useState<string[]>([]);
   const errShown = useRef(false);
   const refresh = () => call<State>("state").then((x) => { errShown.current = false; setS(x); if (!device && x.outputs[0]) setDevice(x.outputs.find((o) => !/cable/i.test(o)) ?? x.outputs[0]); }).catch((e) => { if (!errShown.current) { errShown.current = true; toast(`Could not load rooms: ${String(e)}`, "bad"); } });
-  const copyKey = (k: string) => { if (!navigator.clipboard) { toast("Copy failed - select the key manually", "bad"); return; } navigator.clipboard.writeText(k).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); toast("Key copied", "good"); }).catch(() => toast("Copy failed - select the key manually", "bad")); };
+  const copyKey = (k: string) => copyText(k).then((ok) => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 2000); toast("Room key copied", "good"); } else toast("Copy failed - select the key and press Ctrl+C", "bad"); });
   const trimmed = name.trim();
   const openRoom = () => { if (trimmed && !busy) { try { localStorage.setItem("rooms.lastName", trimmed); } catch { /* ignore */ } } if (trimmed && !busy) go(call("host", { name: trimmed }), "Room open"); };
   useEffect(() => {
@@ -52,9 +52,9 @@ function Rooms() {
             <>
               <div className="font-display text-2xl">{s.hosting.room}</div>
               <div className="text-sm text-ink-3 mt-1 flex items-center gap-1.5"><Users className="size-4" />{s.hosting.listeners.length ? s.hosting.listeners.join(", ") : "Nobody listening yet"}</div>
-              <div className="mt-4 text-sm text-ink-2">Room key â€” share it with whoever should join</div>
+              <div className="mt-4 text-sm text-ink-2">Room key — share it with whoever should join</div>
               <div className="mt-1 flex items-center gap-2">
-                <code className="flex-1 min-w-0 truncate rounded-pill bg-paper-2 px-4 h-10 grid items-center font-mono text-xs">{s.hosting.key}</code>
+                <code className="flex-1 min-w-0 truncate rounded-pill bg-paper-2 px-4 h-10 grid items-center font-mono text-xl tracking-[0.35em] select-all">{s.hosting.key}</code>
                 <Button size="sm" icon={copied ? <Check className="size-4" /> : <Copy className="size-4" />} aria-label="Copy room key" onClick={() => copyKey(s.hosting!.key)}>{copied ? "Copied" : "Copy"}</Button>
               </div>
               <Button className="mt-5" tone="danger" busy={busy} onClick={() => go(call("stop"), "Room closed")}>Close room</Button>
@@ -86,7 +86,7 @@ function Rooms() {
                   <motion.div key={f.address} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="rounded-[16px] bg-paper-2 p-3">
                     <div className="flex items-center gap-2"><span className="font-medium flex-1 truncate">{f.room}</span><span className="text-xs text-ink-3">{f.listeners} listening</span></div>
                     <div className="flex gap-2 mt-2">
-                      <input aria-label={`Room key for ${f.room}`} onKeyDown={(e) => { const k = joinKey[f.address]; if (e.key === "Enter" && k && !busy) go(call("join", { address: f.address, key: k, device }), `Joined ${f.room}`); }} value={joinKey[f.address] ?? ""} onChange={(e) => setJoinKey((k) => ({ ...k, [f.address]: e.target.value }))} placeholder="Room key"
+                      <input aria-label={`Room key for ${f.room}`} onKeyDown={(e) => { const k = joinKey[f.address]; if (e.key === "Enter" && k && !busy) go(call("join", { address: f.address, key: k, device }), `Joined ${f.room}`); }} value={joinKey[f.address] ?? ""} onChange={(e) => setJoinKey((k) => ({ ...k, [f.address]: e.target.value }))} placeholder="6-letter key" maxLength={60}
                         className="h-9 flex-1 min-w-0 rounded-pill bg-card px-3 text-sm outline-none focus-visible:ring-2 ring-focus" />
                       <Button size="sm" tone="primary" busy={busy} disabled={!joinKey[f.address]} onClick={() => go(call("join", { address: f.address, key: joinKey[f.address], device }), `Joined ${f.room}`)}>Join</Button>
                     </div>

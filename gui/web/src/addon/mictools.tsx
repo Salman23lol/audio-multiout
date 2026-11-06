@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity, AlertTriangle, ArrowRight, AudioWaveform, Cable, CheckCircle2, CircleDot, Ear, ExternalLink, Headphones,
@@ -24,7 +24,7 @@ type Health = { privacy: { system: boolean; desktop_apps: boolean; machine: bool
 /** One-tap voices. Anything not listed keeps its current value. */
 const PRESETS: Record<string, { why: string; set: Partial<Cfg> }> = {
   Natural: { why: "Light clean-up, sounds like you.", set: { denoise: true, denoise_mix: 0.7, hp_hz: 80, warmth_db: 0, presence_db: 1, comp: 2, gate_db: -100 } },
-  Broadcast: { why: "Full, close and even â€” radio voice.", set: { denoise: true, denoise_mix: 1, hp_hz: 90, warmth_db: 3, presence_db: 3, comp: 6, gate_db: -55 } },
+  Broadcast: { why: "Full, close and even — radio voice.", set: { denoise: true, denoise_mix: 1, hp_hz: 90, warmth_db: 3, presence_db: 3, comp: 6, gate_db: -55 } },
   Gaming: { why: "Cuts keyboards and fans, stays clear in loud games.", set: { denoise: true, denoise_mix: 1, hp_hz: 120, warmth_db: 0, presence_db: 4, comp: 5, gate_db: -50 } },
   Calls: { why: "Clear speech for meetings, quiet in between.", set: { denoise: true, denoise_mix: 1, hp_hz: 140, warmth_db: -1, presence_db: 3, comp: 4, gate_db: -48 } },
   Raw: { why: "Nothing added.", set: { denoise: false, denoise_mix: 1, hp_hz: 0, warmth_db: 0, presence_db: 0, comp: 0, gate_db: -100 } },
@@ -106,7 +106,7 @@ function Hero({ cfg, toggle }: { cfg: Cfg; toggle: (v: boolean) => void }) {
         <div className="flex-1 min-w-[240px]">
           <div className="flex items-center gap-2"><h1 className="text-[32px] leading-tight">Mic Tools</h1>
             <Pill tone={on ? "good" : "neutral"} dot live={on}>{on ? "Cleaning your voice" : "Off"}</Pill></div>
-          <p className="text-ink-2 mt-1">{on ? <>Your voice goes through the chain below and out as <b className="font-medium text-ink">{(cfg.output ?? "").replace(/input/i, "Output")}</b> â€” pick that as the mic in Discord, Zoom or games.</> : "Switch on to clean up your microphone before anyone hears it."}</p>
+          <p className="text-ink-2 mt-1">{on ? <>Your voice goes through the chain below and out as <b className="font-medium text-ink">{(cfg.output ?? "").replace(/input/i, "Output")}</b> — pick that as the mic in Discord, Zoom or games.</> : "Switch on to clean up your microphone before anyone hears it."}</p>
         </div>
         <Switch label="Mic Tools on" on={cfg.enabled} onChange={toggle} />
       </div>
@@ -118,9 +118,9 @@ function Hero({ cfg, toggle }: { cfg: Cfg; toggle: (v: boolean) => void }) {
         <div className="rounded-[18px] bg-paper-2 p-3 text-center">
           <div className="text-xs text-ink-3 flex items-center justify-center gap-1.5"><Sparkles className="size-3.5" />Voice chain</div>
           <div className="flex justify-center gap-4 mt-1.5 text-sm">
-            <Stat label="Noise cut" value={on && cfg.denoise ? `${(st?.removed_db ?? 0).toFixed(0)} dB` : "â€”"} />
-            <Stat label="Levelling" value={on && cfg.comp > 0 ? `${(st?.squash_db ?? 0).toFixed(0)} dB` : "â€”"} />
-            <Stat label="Gate" value={cfg.gate_db <= -99 ? "Off" : on ? (st?.gate_open ? "Open" : "Closed") : "â€”"} tone={on && cfg.gate_db > -99 ? (st?.gate_open ? "good" : "bad") : undefined} />
+            <Stat label="Noise cut" value={on && cfg.denoise ? `${(st?.removed_db ?? 0).toFixed(0)} dB` : "—"} />
+            <Stat label="Levelling" value={on && cfg.comp > 0 ? `${(st?.squash_db ?? 0).toFixed(0)} dB` : "—"} />
+            <Stat label="Gate" value={cfg.gate_db <= -99 ? "Off" : on ? (st?.gate_open ? "Open" : "Closed") : "—"} tone={on && cfg.gate_db > -99 ? (st?.gate_open ? "good" : "bad") : undefined} />
           </div>
         </div>
         <ArrowRight className="size-5 text-ink-3" />
@@ -162,7 +162,7 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: "go
 
 function SquashMeter() {
   const st = useStatus();
-  return st?.running ? <span className="text-xs font-mono text-ink-3">âˆ’{st.squash_db.toFixed(1)} dB</span> : null;
+  return st?.running ? <span className="text-xs font-mono text-ink-3">−{st.squash_db.toFixed(1)} dB</span> : null;
 }
 function GateMeter() {
   const st = useStatus();
@@ -193,12 +193,12 @@ function Voice({ cfg, save }: { cfg: Cfg; save: (c: Cfg, now?: boolean) => void 
         <Card className="p-6">
           <Module icon={<Sparkles className="size-5" />} title="Noise removal" sub="AI that keeps your voice and drops keyboards, fans and rooms." on={cfg.denoise} toggle={(v) => set({ denoise: v })}>
             <Knob label="Strength" value={cfg.denoise_mix * 100} min={0} max={100} unit="%" onChange={(v) => set({ denoise_mix: v / 100 })} />
-            <Knob label="Low cut â€” removes rumble and desk thumps" value={cfg.hp_hz} min={0} max={300} step={10} unit=" Hz" off={cfg.hp_hz < 20} onChange={(v) => set({ hp_hz: v })} />
+            <Knob label="Low cut — removes rumble and desk thumps" value={cfg.hp_hz} min={0} max={300} step={10} unit=" Hz" off={cfg.hp_hz < 20} onChange={(v) => set({ hp_hz: v })} />
           </Module>
           <div className="h-px bg-rule my-5" />
           <Module icon={<AudioWaveform className="size-5" />} title="Tone" sub="Shape how your voice sounds.">
             <Knob label="Warmth" value={cfg.warmth_db} min={-6} max={6} step={0.5} unit=" dB" center onChange={(v) => set({ warmth_db: v })} />
-            <Knob label="Presence â€” clarity in busy chats" value={cfg.presence_db} min={-6} max={8} step={0.5} unit=" dB" center onChange={(v) => set({ presence_db: v })} />
+            <Knob label="Presence — clarity in busy chats" value={cfg.presence_db} min={-6} max={8} step={0.5} unit=" dB" center onChange={(v) => set({ presence_db: v })} />
           </Module>
         </Card>
         <Card className="p-6">
@@ -208,7 +208,7 @@ function Voice({ cfg, save }: { cfg: Cfg; save: (c: Cfg, now?: boolean) => void 
             <Knob label="Boost" value={cfg.gain_db} min={-12} max={24} step={1} unit=" dB" center onChange={(v) => set({ gain_db: v })} />
           </Module>
           <div className="h-px bg-rule my-5" />
-          <Module icon={<CircleDot className="size-5" />} title="Gate" sub="Silence between words â€” no breathing or background." on={cfg.gate_db > -99} toggle={(v) => set({ gate_db: v ? -50 : -100 })}
+          <Module icon={<CircleDot className="size-5" />} title="Gate" sub="Silence between words — no breathing or background." on={cfg.gate_db > -99} toggle={(v) => set({ gate_db: v ? -50 : -100 })}
             meter={cfg.gate_db > -99 ? <GateMeter /> : null}>
             <Knob label="Opens above" value={cfg.gate_db <= -99 ? -70 : cfg.gate_db} min={-80} max={-20} step={1} unit=" dB" off={cfg.gate_db <= -99} onChange={(v) => set({ gate_db: v })} />
           </Module>
@@ -257,12 +257,12 @@ function TestCard() {
       <span className="size-12 rounded-[16px] bg-violet-soft text-accent-2 grid place-items-center"><Ear className="size-6" /></span>
       <div className="flex-1 min-w-[220px]">
         <h2 className="text-xl">Hear yourself</h2>
-        <p className="text-sm text-ink-3">Record 5 seconds through the chain, then play it back â€” exactly what others will hear.</p>
+        <p className="text-sm text-ink-3">Record 5 seconds through the chain, then play it back — exactly what others will hear.</p>
         {s?.recording && <div className="h-1.5 rounded-pill bg-sunk overflow-hidden mt-3 max-w-[360px]"><motion.div className="h-full bg-bad rounded-pill" animate={{ width: `${s.progress * 100}%` }} /></div>}
       </div>
       <Button tone="danger" disabled={!on || s?.recording} icon={<CircleDot className="size-4" />}
         onClick={() => call("test_record", { seconds: 5 }).then(() => setS({ recording: true, progress: 0, ready: false })).catch((e) => toast(String(e), "bad"))}>
-        {s?.recording ? "Recordingâ€¦" : "Record"}</Button>
+        {s?.recording ? "Recording…" : "Record"}</Button>
       <Button tone="primary" disabled={!s?.ready} icon={<Play className="size-4" />} onClick={() => call("test_play").catch((e) => toast(String(e), "bad"))}>Play back</Button>
     </Card>
   );
@@ -282,12 +282,12 @@ function Setup({ cfg, dev, save }: { cfg: Cfg; dev: { mics: string[]; outputs: s
           options={[{ value: "", label: "Windows default" }, ...dev.mics.filter((m) => !/cable output/i.test(m)).map((m) => ({ value: m, label: m }))]} />
         <div className="text-sm text-ink-2 mt-4 mb-1">Send the clean voice to</div>
         <Select className="w-full" label="Output" value={cfg.output ?? ""} onChange={(v) => save({ ...cfg, output: v || null }, true)}
-          options={[{ value: "", label: "Choose a virtual cableâ€¦" }, ...cables.map((m) => ({ value: m, label: m })), ...speakers.map((m) => ({ value: m, label: `${m} (speakers â€” for testing)` }))]} />
+          options={[{ value: "", label: "Choose a virtual cable…" }, ...cables.map((m) => ({ value: m, label: m })), ...speakers.map((m) => ({ value: m, label: `${m} (speakers — for testing)` }))]} />
         {cables.length === 0 && <div className="mt-3 text-sm text-warn">No virtual cable found. Install one from Audio Chill's Audio page, then come back.</div>}
         <div className="mt-5 rounded-[16px] bg-accent-soft p-4 text-sm">
           <div className="font-medium mb-1">In your apps, choose this microphone:</div>
           <div className="font-mono text-xs">{(cfg.output ?? "your cable").replace(/input/i, "Output")}</div>
-          <div className="text-ink-3 text-xs mt-2">Discord: Settings â†’ Voice & Video â†’ Input device. Zoom: Settings â†’ Audio â†’ Microphone.</div>
+          <div className="text-ink-3 text-xs mt-2">Discord: Settings → Voice & Video → Input device. Zoom: Settings → Audio → Microphone.</div>
         </div>
       </Card>
       <Card className="p-6">
@@ -348,7 +348,7 @@ function HealthPanel() {
         <Button size="sm" tone="ghost" icon={<ExternalLink className="size-4" />} onClick={() => call("open", { what: "panel" })}>Sound panel</Button>
         <Button size="sm" tone="ghost" icon={<ExternalLink className="size-4" />} onClick={() => call("open", { what: "privacy" })}>Privacy</Button>
       </div>
-      <p className="text-sm text-ink-3 mb-4">Everything in Windows that can silence a microphone â€” including the driver mutes the Sound panel never shows.</p>
+      <p className="text-sm text-ink-3 mb-4">Everything in Windows that can silence a microphone — including the driver mutes the Sound panel never shows.</p>
       <div className="flex flex-wrap gap-2 mb-5">
         <Layer ok={h.privacy.system} label="Microphone access" fix={() => run("p", call("allow_privacy"), "Microphone access allowed")} />
         <Layer ok={h.privacy.desktop_apps} label="Desktop apps allowed" fix={() => run("p", call("allow_privacy"), "Desktop apps allowed")} />
@@ -371,7 +371,7 @@ function HealthPanel() {
                     {m.is_default && <Pill tone="accent">Default</Pill>}
                     {m.is_comm_default && <Pill>Calls default</Pill>}
                   </div>
-                  <div className={cx("text-xs", issues.length ? "text-bad" : "text-good")}>{issues.length ? issues.join(" Â· ") : "Ready â€” nothing is silencing it"}</div>
+                  <div className={cx("text-xs", issues.length ? "text-bad" : "text-good")}>{issues.length ? issues.join(" · ") : "Ready — nothing is silencing it"}</div>
                 </div>
                 {issues.length > 0 && <Button size="sm" tone="primary" icon={<Wrench className="size-4" />} busy={busy === m.id} onClick={() => run(m.id, fixAll(m), `${m.name} fixed`)}>Fix everything</Button>}
                 {!m.is_default && <Button size="sm" tone="ghost" icon={<Star className="size-4" />} onClick={() => run("d" + m.id, call("set_default", { id: m.id }), "Now the default microphone")}>Make default</Button>}
@@ -389,7 +389,7 @@ function HealthPanel() {
                 </div>
                 {m.hardware.map((x) => (
                   <div key={x.index} className="flex items-center gap-3">
-                    <span className="text-sm text-ink-2 w-28 truncate" title="A control inside the driver">Driver Â· {x.name}</span>
+                    <span className="text-sm text-ink-2 w-28 truncate" title="A control inside the driver">Driver · {x.name}</span>
                     {x.kind === "mute" ? (
                       <><Switch label={`Driver ${x.name}`} on={!x.muted} onChange={(v) => run("h" + m.id + x.index, call("set_hardware", { id: m.id, index: x.index, muted: !v }))} />
                         <span className={cx("text-xs", x.muted ? "text-bad" : "text-ink-3")}>{x.muted ? "Muted" : "On"}</span></>
@@ -406,7 +406,7 @@ function HealthPanel() {
       </div>
       {other.length > 0 && (
         <div className="mt-4 text-sm text-ink-3">
-          Not in use: {other.map((m) => `${m.name} (${m.state})`).join(" Â· ")}
+          Not in use: {other.map((m) => `${m.name} (${m.state})`).join(" · ")}
           {other.some((m) => m.state === "disabled") && <button className="ml-2 underline" onClick={() => call("open", { what: "panel" })}>Enable in the Sound panel</button>}
         </div>
       )}
