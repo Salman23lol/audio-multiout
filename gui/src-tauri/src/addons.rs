@@ -384,6 +384,200 @@ impl Addons {
     }
 }
 
+/* ---------------------------------------------------------- supervisor --- */
+
+/// Restarts allowed within [`RESTART_WINDOW`] before giving up on a crashing add-on.
+pub const MAX_RESTARTS: usize = 5;
+pub const RESTART_WINDOW: Duration = Duration::from_secs(120);
+
+/// How long to wait before restarting an add-on that has already been
+/// restarted `recent` times within [`RESTART_WINDOW`]; `None` means give up.
+pub fn restart_delay(recent: usize) -> Option<Duration> {
+    const SCHEDULE: [u64; MAX_RESTARTS] = [2, 5, 15, 15, 15];
+    SCHEDULE.get(recent).map(|s| Duration::from_secs(*s))
+}
+
+/// Drop restart times older than the window, so a long-lived add-on that
+/// crashes now and then is never given up on.
+pub fn prune_restarts(times: &mut Vec<std::time::Instant>, now: std::time::Instant) {
+    times.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+}
+
+impl Addons {
+    /// Ids of add-ons whose process has exited by itself. `stop` removes the
+    /// entry before ending the process, so anything found dead here was not
+    /// stopped on purpose (stop / disable / update / remove).
+    fn take_exited(&self) -> Vec<(String, String)> {
+        let mut running = self.running.lock().unwrap();
+        let dead: Vec<(String, String)> = running
+            .iter_mut()
+            .filter_map(|(id, r)| match r.child.try_wait() {
+                Ok(Some(status)) => Some((id.clone(), status.to_string())),
+                _ => None,
+            })
+            .collect();
+        for (id, _) in &dead {
+            running.remove(id);
+        }
+        dead
+    }
+
+    /// Ids currently running (alive).
+    pub fn running_ids(&self) -> Vec<String> {
+        let mut running = self.running.lock().unwrap();
+        running.iter_mut().filter_map(|(id, r)| matches!(r.child.try_wait(), Ok(None)).then(|| id.clone())).collect()
+    }
+
+    /// Stop and start every enabled, running add-on (after resume from sleep).
+    pub fn restart_running(&self, app: &tauri::AppHandle) {
+        let ids = self.running_ids();
+        for id in &ids {
+            if !enabled(app, id) || self.busy.lock().unwrap().iter().any(|b| b == id) {
+                continue;
+            }
+            self.stop(id);
+            if let Err(e) = self.start(app, id) {
+                app.state::<crate::appinfo::AppInfo>().record("app", format!("{id} could not restart: {e}"));
+            }
+        }
+        if !ids.is_empty() {
+            app.state::<crate::appinfo::AppInfo>().record("app", "add-ons restarted after resume");
+        }
+    }
+}
+
+/// Watch for add-ons that exit by themselves and start them again, backing
+/// off (2 s, 5 s, 15 s ...) and giving up after [`MAX_RESTARTS`] in two minutes.
+pub fn supervise(app: tauri::AppHandle) {
+    use std::time::Instant;
+    let mut history: BTreeMap<String, Vec<Instant>> = BTreeMap::new();
+    let mut given_up: std::collections::BTreeSet<String> = Default::default();
+    // (id, when to restart)
+    let mut due: Vec<(String, Instant)> = Vec::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let state = app.state::<Addons>();
+        let now = Instant::now();
+        for (id, status) in state.take_exited() {
+            let info = app.state::<crate::appinfo::AppInfo>();
+            if !enabled(&app, &id) || state.busy.lock().unwrap().iter().any(|b| b == &id) {
+                continue;
+            }
+            let times = history.entry(id.clone()).or_default();
+            prune_restarts(times, now);
+            match restart_delay(times.len()) {
+                Some(d) => {
+                    info.record("app", format!("{id} stopped unexpectedly ({status}); restarting in {} s", d.as_secs()));
+                    due.retain(|(i, _)| i != &id);
+                    due.push((id.clone(), now + d));
+                    given_up.remove(&id);
+                }
+                None => {
+                    if given_up.insert(id.clone()) {
+                        info.record("app", format!("{id} keeps stopping ({status}); not restarting it again. Switch it off and on to retry."));
+                    }
+                }
+            }
+        }
+        let (ready, later): (Vec<_>, Vec<_>) = due.drain(..).partition(|(_, at)| *at <= now);
+        due = later;
+        for (id, _) in ready {
+            // Switched off, removed, or already started (by the page or a restart) meanwhile.
+            if !enabled(&app, &id) || state.is_running(&id) || state.busy.lock().unwrap().iter().any(|b| b == &id) {
+                continue;
+            }
+            history.entry(id.clone()).or_default().push(Instant::now());
+            if let Err(e) = state.start(&app, &id) {
+                app.state::<crate::appinfo::AppInfo>().record("app", format!("{id} could not restart: {e}"));
+            }
+        }
+    }
+}
+
+/// Restart running add-ons a few seconds after Windows resumes from sleep or
+/// hibernation: keyboard hooks and audio endpoints they hold may be stale.
+/// Uses a hidden top-level window (power broadcasts do not reach
+/// message-only windows) on its own thread.
+#[cfg(windows)]
+pub fn watch_resume(app: tauri::AppHandle) {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+
+    static TX: OnceLock<Mutex<mpsc::Sender<()>>> = OnceLock::new();
+    let (tx, rx) = mpsc::channel::<()>();
+    let _ = TX.set(Mutex::new(tx));
+
+    // Restarter: coalesces the two resume messages Windows usually sends.
+    {
+        let app = app.clone();
+        let _ = std::thread::Builder::new().name("addon-resume".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                std::thread::sleep(Duration::from_secs(5));
+                while rx.try_recv().is_ok() {}
+                app.state::<Addons>().restart_running(&app);
+            }
+        });
+    }
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_POWERBROADCAST {
+            if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC || wp.0 as u32 == PBT_APMRESUMESUSPEND {
+                if let Some(tx) = TX.get() {
+                    let _ = tx.lock().unwrap().send(());
+                }
+            }
+            return LRESULT(1);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    unsafe {
+        let class = w!("AudioChillResumeWatch");
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() };
+        RegisterClassW(&wc);
+        let Ok(_hwnd) = CreateWindowExW(Default::default(), class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, None, None) else {
+            app.state::<crate::appinfo::AppInfo>().record("app", "resume watcher could not start");
+            return;
+        };
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn watch_resume(_app: tauri::AppHandle) {}
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn backoff_grows_then_gives_up() {
+        let s: Vec<_> = (0..7).map(restart_delay).collect();
+        assert_eq!(s[0], Some(Duration::from_secs(2)));
+        assert_eq!(s[1], Some(Duration::from_secs(5)));
+        assert_eq!(s[2], Some(Duration::from_secs(15)));
+        assert!(s[3].is_some() && s[4].is_some());
+        assert_eq!(s[5], None);
+        assert_eq!(s[6], None);
+    }
+
+    #[test]
+    fn old_restarts_are_forgotten() {
+        let now = Instant::now() + Duration::from_secs(1000);
+        let mut t = vec![now - Duration::from_secs(300), now - Duration::from_secs(119), now - Duration::from_secs(1)];
+        prune_restarts(&mut t, now);
+        assert_eq!(t.len(), 2);
+        assert_eq!(restart_delay(t.len()), Some(Duration::from_secs(15)));
+    }
+}
+
 /* ------------------------------------------------------------- network --- */
 
 fn curl_json(url: &str) -> Result<Option<Value>, String> {

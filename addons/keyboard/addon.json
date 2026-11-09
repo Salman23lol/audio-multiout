@@ -1,7 +1,7 @@
 {
   "id": "keyboard",
   "name": "KeyForge",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "exe": "KeyForge.exe",
   "ui": "ui/index.html",
   "icon": "keyboard",

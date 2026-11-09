@@ -1373,9 +1373,22 @@ pub fn run() {
             // off the main thread so a slow one cannot hold up the window.
             {
                 let handle = handle.clone();
+                // Started at logon (--hidden): logon keeps the CPU busy for a while, and an
+                // add-on that installs a keyboard hook or opens a device then can be left
+                // broken. Give Windows a few seconds first.
+                let at_logon = std::env::args().any(|a| a == "--hidden");
                 std::thread::spawn(move || {
                     addons::migrate(&handle);
+                    if at_logon {
+                        std::thread::sleep(std::time::Duration::from_secs(8));
+                    }
                     handle.state::<addons::Addons>().start_enabled(&handle);
+                    {
+                        let h = handle.clone();
+                        let _ = std::thread::Builder::new().name("addon-supervisor".into()).spawn(move || addons::supervise(h));
+                        let h = handle.clone();
+                        let _ = std::thread::Builder::new().name("addon-resume-watch".into()).spawn(move || addons::watch_resume(h));
+                    }
                     refresh_tray(&handle);
                     addons::watch(handle);
                 });
