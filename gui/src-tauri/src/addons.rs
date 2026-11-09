@@ -520,6 +520,7 @@ pub fn watch_resume(app: tauri::AppHandle) {
                 // Sleep invalidates every audio endpoint the engine held: drop it so the
                 // supervisor reopens the saved routing on fresh devices (same as Stop/Start).
                 crate::restart_audio_after_resume(&app);
+                crate::update::nudge();
             }
         });
     }
@@ -881,7 +882,7 @@ pub fn watch(app: tauri::AppHandle) {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(3 * 3600));
+        std::thread::sleep(Duration::from_secs(30 * 60));
     }
 }
 

@@ -350,44 +350,111 @@ pub fn perform_check(app: &tauri::AppHandle) -> Result<Check, String> {
     Ok(check)
 }
 
-/// How often the background check asks, once things are settled.
-const PERIODIC_CHECK_HOURS: u64 = 6;
+/// How often the background check asks. Short, because the check is one tiny
+/// request and the user should get a fix the same hour it ships.
+const PERIODIC_CHECK_MINUTES: u64 = 30;
 
-/// Check on a timer, for the copy that lives in the tray.
-///
-/// The page checks when it opens, but an app that runs for weeks with its
-/// window closed would otherwise never hear of a release again. Every six
-/// hours is plenty: a release is news once, not sixty times a day, and each
-/// check is one request. The first one waits a couple of minutes so a fresh
-/// launch is not answered twice — the page's own check at startup covers the
-/// window that is actually open.
-///
-/// Only ever *tells*; nothing is downloaded and nothing installs itself from
-/// a timer. The tray tooltip gains a line, the page hears about it if it is
-/// open, and the rest stays where somebody can watch it happen.
-pub fn watch_for_updates(app: tauri::AppHandle) {
-    use tauri::{Emitter as _, Manager as _};
+/// How long the PC must be idle (no keyboard/mouse) before an update installs
+/// by itself, so nobody is interrupted mid-call or mid-game.
+const IDLE_BEFORE_INSTALL_SECS: u64 = 120;
 
-    std::thread::sleep(std::time::Duration::from_secs(120));
-    loop {
-        let wanted = app
-            .state::<crate::AppState>()
-            .settings
-            .lock()
-            .unwrap()
-            .check_updates;
-        // The switch is honest: off means no traffic at all, not quiet traffic.
-        if wanted
-            && let Ok(check) = perform_check(&app)
-            && check.newer
-        {
-            let _ = app.emit("update-found", check.clone());
-            crate::refresh_tray(&app);
+/// Seconds since the last keyboard or mouse input.
+#[cfg(windows)]
+fn idle_secs() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        if !GetLastInputInfo(&mut info).as_bool() {
+            return 0;
         }
-        std::thread::sleep(std::time::Duration::from_secs(PERIODIC_CHECK_HOURS * 3600));
+        (GetTickCount().wrapping_sub(info.dwTime) / 1000) as u64
+    }
+}
+#[cfg(not(windows))]
+fn idle_secs() -> u64 { u64::MAX }
+
+/// Should a downloaded update be installed now?
+pub(crate) fn may_install_now(idle: u64, window_visible: bool) -> bool {
+    !window_visible || idle >= IDLE_BEFORE_INSTALL_SECS
+}
+
+/// Wakes the update loop early (after sleep/resume, or when the network returns).
+static NUDGE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<()>>> = std::sync::OnceLock::new();
+pub fn nudge() {
+    if let Some(tx) = NUDGE.get() {
+        let _ = tx.lock().unwrap().send(());
     }
 }
 
+/// Keep the app current without anyone pressing a button.
+///
+/// Checks shortly after start, every half hour, and right after the PC wakes.
+/// A failed check (offline, DNS) retries in five minutes instead of waiting a
+/// whole period. When a newer release exists it is downloaded and verified
+/// (SHA-256) in the background, then installed silently once the user is
+/// away from the keyboard, or immediately if the window is closed to the
+/// tray. The app comes back by itself on the new version.
+pub fn watch_for_updates(app: tauri::AppHandle) {
+    use tauri::{Emitter as _, Manager as _};
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let _ = NUDGE.set(std::sync::Mutex::new(tx));
+
+    std::thread::sleep(std::time::Duration::from_secs(45));
+    loop {
+        let wanted = app.state::<crate::AppState>().settings.lock().unwrap().check_updates;
+        let mut wait = std::time::Duration::from_secs(PERIODIC_CHECK_MINUTES * 60);
+        if wanted {
+            match perform_check(&app) {
+                Ok(check) if check.newer => {
+                    let _ = app.emit("update-found", check.clone());
+                    crate::refresh_tray(&app);
+                    auto_install(&app);
+                }
+                Ok(_) => {}
+                Err(_) => wait = std::time::Duration::from_secs(5 * 60),
+            }
+        }
+        let _ = rx.recv_timeout(wait);
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+/// Download (if needed), then install when it will not interrupt anyone.
+fn auto_install(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    if READY.lock().unwrap().is_none() {
+        let a = app.clone();
+        if tauri::async_runtime::block_on(install_update(a)).is_err() {
+            return; // recorded in the progress/log; the next check retries
+        }
+    }
+    // Wait (up to the next check) for a moment when nobody is using the PC.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PERIODIC_CHECK_MINUTES * 60);
+    loop {
+        let visible = app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);
+        if may_install_now(idle_secs(), visible) {
+            app.state::<crate::appinfo::AppInfo>().record("app", "Installing the update automatically");
+            let _ = apply_update(app.clone());
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::may_install_now;
+    #[test]
+    fn installs_when_hidden_or_idle_only() {
+        assert!(may_install_now(0, false));
+        assert!(!may_install_now(10, true));
+        assert!(may_install_now(600, true));
+    }
+}
 /// The newer release the last check found, if it found one — what the tray
 /// tooltip mentions, kept here so the tooltip and the page read one record.
 pub fn pending(app: &tauri::AppHandle) -> Option<String> {
