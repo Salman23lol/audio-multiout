@@ -110,6 +110,14 @@ pub struct Settings {
     /// Switch profiles by the app in front.
     #[serde(default)]
     pub auto_profiles: bool,
+    /// The Windows default output before quick setup switched it to the
+    /// cable, so "Undo setup" can put it back.
+    #[serde(default)]
+    pub previous_default_output: Option<String>,
+    /// Quick setup installed the cable but Windows needs a restart before it
+    /// appears; the wizard resumes on the next launch.
+    #[serde(default)]
+    pub setup_pending: bool,
 }
 
 /// One saved setup.
@@ -180,6 +188,8 @@ impl Default for Settings {
             profiles: Vec::new(),
             active_profile: None,
             auto_profiles: false,
+            previous_default_output: None,
+            setup_pending: false,
         }
     }
 }

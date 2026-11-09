@@ -17,9 +17,10 @@ export function Toasts() {
               transition={{ type: "spring", stiffness: 380, damping: 30 }}
               className="pointer-events-auto relative overflow-hidden w-[360px] max-w-[calc(100vw-40px)] rounded-[20px] bg-card border border-rule shadow-lift p-3 pr-4 flex items-start gap-3">
               <span className={cx("size-9 shrink-0 rounded-[12px] grid place-items-center", tint)}><Icon className="size-5" /></span>
-              <span className="text-sm text-ink pt-2 leading-snug">{t.text}</span>
+              <span className="text-sm text-ink pt-2 leading-snug flex-1">{t.text}</span>
+              {t.action && <button type="button" onClick={t.action.run} className="shrink-0 mt-0.5 h-8 px-3 rounded-pill bg-accent text-accent-ink text-[13px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus">{t.action.label}</button>}
               <motion.span className={cx("absolute left-0 bottom-0 h-[3px]", t.tone === "bad" ? "bg-bad" : t.tone === "good" ? "bg-good" : "bg-accent")}
-                initial={{ width: "100%" }} animate={{ width: "0%" }} transition={{ duration: t.tone === "bad" ? 6.5 : 3.2, ease: "linear" }} />
+                initial={{ width: "100%" }} animate={{ width: "0%" }} transition={{ duration: t.action ? 12 : t.tone === "bad" ? 6.5 : 3.2, ease: "linear" }} />
             </motion.div>
           );
         })}

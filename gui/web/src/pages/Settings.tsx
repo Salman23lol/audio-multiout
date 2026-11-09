@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { api, errText, type Settings } from "../lib/api";
 import { setPrefs, usePrefs, type Font } from "../lib/prefs";
@@ -92,7 +92,22 @@ export function SettingsPage() {
           <BufferSlider value={settings.latency_ms} />
           <div className="mt-5 flex gap-2">
             <Button tone="ghost" size="sm" onClick={() => run(api.openAudioLog())}>Open log file</Button>
-            <Button tone="ghost" size="sm" onClick={() => run(api.setOnboarded(false))}>Show welcome again</Button>
+          </div>
+        </Card>
+
+        <Card className="p-6">
+          <Head title="Quick setup" desc="The one-click setup from the first run." />
+          <p className="text-sm text-ink-3 mb-4">
+            Run it again to pick outputs afresh. Undo puts Windows back on {settings.previous_default_output ? <b className="text-ink-2 font-medium">{settings.previous_default_output}</b> : "your real output"} and stops routing. The virtual cable stays installed.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button tone="soft" size="sm" onClick={() => run(api.setOnboarded(false))}>Run quick setup again</Button>
+            <Button tone="ghost" size="sm" onClick={async () => {
+              if (await ask({ title: "Undo quick setup?", body: "Windows sound goes back to your previous output and Audio Chill stops routing. The cable is not removed.", ok: "Undo" })) {
+                const msg = await run(api.undoQuickSetup());
+                if (msg) toast(msg, "good");
+              }
+            }}>Undo setup</Button>
           </div>
         </Card>
 

@@ -20,6 +20,7 @@ mod apps;
 mod mini;
 mod mixer;
 mod profiles;
+mod quicksetup;
 mod share;
 mod rooms;
 mod settings;
@@ -73,7 +74,7 @@ struct TargetDto {
 }
 
 #[derive(Serialize)]
-struct RunningDto {
+pub(crate) struct RunningDto {
     source_name: String,
     source_detail: String,
     latency_ms: u32,
@@ -128,16 +129,16 @@ struct LevelDto {
 /// across that gap silently means a different device on arrival, which is how
 /// "start the chain" ended up capturing the wrong endpoint. Names survive it.
 #[derive(Deserialize)]
-struct StartRequest {
-    source: String,
-    targets: Vec<TargetRequest>,
-    latency_ms: u32,
+pub(crate) struct StartRequest {
+    pub(crate) source: String,
+    pub(crate) targets: Vec<TargetRequest>,
+    pub(crate) latency_ms: u32,
 }
 
 #[derive(Deserialize)]
-struct TargetRequest {
-    name: String,
-    gain: f32,
+pub(crate) struct TargetRequest {
+    pub(crate) name: String,
+    pub(crate) gain: f32,
 }
 
 fn to_dto(t: &multiout_engine::TargetInfo) -> TargetDto {
@@ -184,11 +185,14 @@ pub(crate) fn is_cable(_name: &str) -> bool {
 
 /// Start mirroring. Replaces any run already in progress.
 #[tauri::command]
-fn start(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    req: StartRequest,
-) -> Result<RunningDto, String> {
+fn start(app: tauri::AppHandle, req: StartRequest) -> Result<RunningDto, String> {
+    start_routing(&app, req)
+}
+
+/// What `start` does, callable from anywhere that has the app (quick setup).
+pub(crate) fn start_routing(app: &tauri::AppHandle, req: StartRequest) -> Result<RunningDto, String> {
+    let app = app.clone();
+    let state = app.state::<AppState>();
     let entries = devices::output_devices().map_err(|e| format!("{e:#}"))?;
 
     // Positions are resolved here, against the list the engine is about to use
@@ -1260,7 +1264,9 @@ pub fn run() {
             update::apply_update,
             update::update_progress,
             update::open_link,
-            diaglog::open_audio_log
+            diaglog::open_audio_log,
+            quicksetup::quick_setup,
+            quicksetup::undo_quick_setup
         ])
         .on_window_event(|window, event| {
             match event {

@@ -1,4 +1,4 @@
-﻿//! Making room for a middle-man on a machine that has none.
+//! Making room for a middle-man on a machine that has none.
 //!
 //! # The problem this solves
 //!
@@ -98,18 +98,18 @@ pub struct Endpoint {
 #[derive(Serialize)]
 pub struct VirtualInput {
     /// Every active output, cables included.
-    endpoints: Vec<Endpoint>,
+    pub(crate) endpoints: Vec<Endpoint>,
     /// Outputs that are real hardware. The laptop case is exactly one.
-    physical: Vec<String>,
+    pub(crate) physical: Vec<String>,
     /// Outputs that are virtual cables, and so can act as an input.
-    cables: Vec<String>,
-    default_output: Option<String>,
+    pub(crate) cables: Vec<String>,
+    pub(crate) default_output: Option<String>,
     /// True when Windows is already sending everything to a cable — the state
     /// this app wants before it can be the middle-man.
-    cable_is_default: bool,
+    pub(crate) cable_is_default: bool,
     /// Whether the undocumented interface behind the default-device setting
     /// could be reached at all. When false the UI offers Windows' own page.
-    can_set_default: bool,
+    pub(crate) can_set_default: bool,
     download_url: String,
     /// Cable endpoints Windows knows but that are disabled, unplugged or not present.
     inactive_cables: Vec<String>,

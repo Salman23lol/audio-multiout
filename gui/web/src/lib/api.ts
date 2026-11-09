@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 /* Shapes returned by the Rust commands (gui/src-tauri/src). */
 
 export type CableHealth = "not_installed" | "disabled" | "ready";
-export type VirtualInput = { cables: string[]; inactive_cables: string[]; health: CableHealth; cable_is_default: boolean; default_output: string | null };
+export type VirtualInput = { physical?: string[]; can_set_default?: boolean; cables: string[]; inactive_cables: string[]; health: CableHealth; cable_is_default: boolean; default_output: string | null };
 export type Device = { index: number; name: string; is_default: boolean; detail: string; is_cable: boolean };
 export type Level = {
   name: string; gain_pct: number; muted: boolean; delay_ms: number; detail: string;
@@ -28,6 +28,7 @@ export type Settings = {
   target_settings: Record<string, TargetSetting>; check_updates: boolean; auto_attach: boolean;
   toggle_hotkey: string; page_hotkeys: Record<string, string>;
   profiles: AudioProfile[]; active_profile: string | null; auto_profiles: boolean;
+  previous_default_output?: string | null; setup_pending?: boolean;
 };
 export type AudioProfile = { name: string; icon: string; source: string | null; targets: string[]; eq: Eq; apps: string[] };
 export type Stats = { uptime: string; memory_mb: number; cpu_percent: number; version: string };
@@ -68,6 +69,13 @@ export type RoomsState = {
   hosting: { room: string; receivers: unknown[] } | null;
   listening: { room: string; state: string; muted: boolean; device: string } | null;
 };
+
+export type QuickSetupOutcome = "done" | "restart" | "declined" | "failed";
+export type QuickSetupResult = {
+  outcome: QuickSetupOutcome | null; message: string; cable: string | null; targets: string[];
+  default_note: string | null; single_output: boolean;
+};
+export type QuickSetupProgress = { step: string; detail: string };
 
 /* Commands. Argument names are camelCase on this side; Tauri maps them. */
 
@@ -137,6 +145,8 @@ export const api = {
   openCableDownload: () => call<void>("open_cable_download"),
   setDefaultOutput: (name: string) => call<string>("set_default_output", { name }),
   openOutputSettings: () => call<void>("open_output_settings"),
+  quickSetup: (targets: string[], latencyMs: number) => call<QuickSetupResult>("quick_setup", { targets, latencyMs }),
+  undoQuickSetup: () => call<string>("undo_quick_setup"),
   roomsState: () => call<RoomsState>("rooms_state"),
   openMainWindow: (view: string | null) => call<void>("open_main_window", { view }),
   setMiniPosition: (x: number, y: number) => call<void>("set_mini_position", { x, y }),

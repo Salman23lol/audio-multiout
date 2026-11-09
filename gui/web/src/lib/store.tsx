@@ -2,7 +2,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, errText, on, type Device, type Settings, type Status, type UpdateCheck } from "./api";
 
-export type Toast = { id: number; text: string; tone: "good" | "bad" | "info" };
+export type ToastAction = { label: string; run: () => void };
+export type Toast = { id: number; text: string; tone: "good" | "bad" | "info"; action?: ToastAction };
 
 type Store = {
   devices: Device[];
@@ -12,7 +13,7 @@ type Store = {
   setUpdate: (u: UpdateCheck | null) => void;
   refresh: () => Promise<void>;
   setSettings: (s: Settings) => void;
-  toast: (text: string, tone?: Toast["tone"]) => void;
+  toast: (text: string, tone?: Toast["tone"], action?: ToastAction) => void;
   toasts: Toast[];
   run: <T>(p: Promise<T>, ok?: string) => Promise<T | undefined>;
   visible: boolean;
@@ -47,10 +48,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (ok) { fails.current = 0; setOffline(false); } else if (++fails.current >= 3) setOffline(true);
   }, []);
 
-  const toast = useCallback((text: string, tone: Toast["tone"] = "info") => {
+  const toast = useCallback((text: string, tone: Toast["tone"] = "info", action?: ToastAction) => {
     const id = ++seq.current;
-    setToasts((t) => [...t.slice(-2), { id, text, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === "bad" ? 6500 : 3200);
+    setToasts((t) => [...t.slice(-2), { id, text, tone, action }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 12000 : tone === "bad" ? 6500 : 3200);
   }, []);
 
   const refresh = useCallback(async () => {

@@ -17,6 +17,7 @@ import { Audio } from "./pages/Audio";
 
 import { AddonFrame } from "./pages/AddonFrame";
 import { Welcome } from "./pages/Welcome";
+import { NewOutputs } from "./ui/NewOutputs";
 
 // Rarely used screens load on demand to keep startup small.
 const Equalizer = lazy(() => import("./pages/Equalizer").then((m) => ({ default: m.Equalizer })));
@@ -140,7 +141,8 @@ export function App() {
       <Toasts />
       <DialogHost />
       {palette && <Suspense fallback={null}><CommandPalette open={palette} onClose={() => setPalette(false)} items={items} /></Suspense>}
-      {settings && !settings.onboarded && <Welcome go={setView} />}
+      {settings && (!settings.onboarded || settings.setup_pending) && <Welcome go={setView} />}
+      <NewOutputs />
     </div>
   );
 }
