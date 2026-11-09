@@ -517,6 +517,9 @@ pub fn watch_resume(app: tauri::AppHandle) {
                 std::thread::sleep(Duration::from_secs(5));
                 while rx.try_recv().is_ok() {}
                 app.state::<Addons>().restart_running(&app);
+                // Sleep invalidates every audio endpoint the engine held: drop it so the
+                // supervisor reopens the saved routing on fresh devices (same as Stop/Start).
+                crate::restart_audio_after_resume(&app);
             }
         });
     }

@@ -428,6 +428,17 @@ fn remember_targets(app: &tauri::AppHandle, state: &tauri::State<'_, AppState>) 
     let _ = settings::save(app, &s);
 }
 
+/// After sleep/hibernate: release the stale devices; if routing was wanted the
+/// supervisor reopens it on fresh endpoints.
+pub(crate) fn restart_audio_after_resume(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let had = state.engine.lock().unwrap().take().is_some();
+    state.supervisor.wake(supervisor::Wake::Routing);
+    if had || state.supervisor.wanted() {
+        app.state::<appinfo::AppInfo>().record("audio", "Audio routing restarted after resume");
+    }
+}
+
 #[tauri::command]
 fn stop(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
     state.supervisor.set_wanted(false);
