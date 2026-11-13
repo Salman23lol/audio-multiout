@@ -1,8 +1,11 @@
-//! Update checks and installs, against the releases published on Prod Cloud.
+//! Update checks and installs, through our website's update API.
 //!
-//! The feed is `GET {FEED_BASE}/latest`, public and token-free; installers
-//! come from `{FEED_BASE}/download/<name>`, which states each file's SHA-256 in
-//! an `x-sha256` header. A download is only run if its bytes hash to exactly
+//! The check is `GET {site}/api/update?app=audio-multiout&version=<current>`
+//! (see [`crate::endpoints`]); if that fails, the site's back-compat feed
+//! route `/api/apps/get/<publisher>/audio-multiout/latest`, then any legacy
+//! fallback host. Installers are downloaded from the URL the API returns, which
+//! must be on one of those hosts, and every file states its SHA-256 (in the
+//! feed and in an `x-sha256` header). A download is only run if its bytes hash to exactly
 //! that value. Release notes and the issue tracker stay on the public GitHub
 //! releases repository, which is what the About page links to.
 //!
@@ -27,14 +30,13 @@ use tauri::Manager;
 
 /// The public GitHub repository that carries release notes and the issue
 /// tracker. The source repository is private, so nothing here points at it;
-/// installers themselves come from Prod Cloud ([`FEED_BASE`]).
+/// installers themselves come through our website ([`crate::endpoints`]).
 pub const REPO_URL: &str = "https://github.com/Salman23lol/audio-multiout-releases";
 /// The author's GitHub, for the About page's byline.
 pub const AUTHOR_URL: &str = "https://github.com/Salman23lol";
 
-/// This app's release feed on Prod Cloud: publisher `salman`, app
-/// `audio-multiout`. Public; reading it needs no token, and none is shipped.
-const FEED_BASE: &str = "https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout";
+/// This app's id on the release store.
+const APP_ID: &str = "audio-multiout";
 
 /// The community invite, once there is one to publish. Empty is not an
 /// oversight: a button that opens a dead invite is worse than a button that
@@ -154,14 +156,12 @@ pub(crate) fn newer_than(candidate: &str, current: &str) -> bool {
 
 /* -------------------------------------------------------------- fetching -- */
 
-/// Ask Prod Cloud for the newest release. Blocking; callers run it off the UI
-/// thread.
-///
-/// `Ok(None)` is an app that has never published a release (the feed answers
-/// 404 "unknown app"). That is an answer, not a failure — there genuinely is
-/// no newer version — and it must not reach the panel painted red alongside
-/// "the network is down".
-fn fetch() -> Result<Option<serde_json::Value>, String> {
+fn cache_bust() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// One GET with the `curl` Windows ships. `Ok(None)` is a 404.
+pub(crate) fn curl_get_json(url: &str) -> Result<Option<serde_json::Value>, String> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
         "-L",
@@ -180,10 +180,7 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
         "-A",
         USER_AGENT,
     ])
-    .arg(format!(
-        "{FEED_BASE}/latest?t={}",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-    ));
+    .arg(url);
 
     #[cfg(windows)]
     {
@@ -192,30 +189,67 @@ fn fetch() -> Result<Option<serde_json::Value>, String> {
     }
 
     let out = cmd.output().map_err(|e| format!("could not run curl: {e}"))?;
-
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if err.contains("404") {
             return Ok(None);
         }
-        return Err(if err.is_empty() {
-            "could not reach the update server".into()
-        } else {
-            err
-        });
+        // curl's message names the host; keep it out of the panel.
+        return Err("could not reach the update server".into());
     }
-
     serde_json::from_slice(&out.stdout)
         .map(Some)
-        .map_err(|e| format!("the update server sent something unreadable: {e}"))
+        .map_err(|_| "the update server sent something unreadable".to_string())
 }
 
+/// Ask for the newest release: our site's update API first, then the
+/// back-compat feed on each read base (site, then legacy fallbacks).
+/// Blocking; callers run it off the UI thread.
+///
+/// Returns the release JSON (feed shape) and the base it came from.
+/// `Ok(None)` means the sources said "no such app" (never published) — an
+/// answer, not a failure.
+fn fetch() -> Result<Option<(serde_json::Value, String)>, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let bases = crate::endpoints::read_bases();
+    let mut not_found = false;
+    let mut last_err = String::from("could not reach the update server");
+
+    let site = &bases[0];
+    match curl_get_json(&format!("{site}/api/update?app={APP_ID}&version={current}&t={}", cache_bust())) {
+        Ok(Some(v)) if v.get("latest").and_then(|l| l.as_str()).is_some() => {
+            return Ok(Some((from_update_api(&v), site.clone())));
+        }
+        Ok(Some(_)) => last_err = "the update server sent something unreadable".into(),
+        Ok(None) => not_found = true,
+        Err(e) => last_err = e,
+    }
+    for base in &bases {
+        let root = crate::endpoints::feed_root(base);
+        match curl_get_json(&format!("{root}/{APP_ID}/latest?t={}", cache_bust())) {
+            Ok(Some(v)) => return Ok(Some((v, base.clone()))),
+            Ok(None) => not_found = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if not_found { Ok(None) } else { Err(last_err) }
+}
+
+/// Reshape the site's `/api/update` answer into the feed's shape.
+fn from_update_api(v: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": v.get("app").cloned().unwrap_or_default(),
+        "version": v.get("latest").cloned().unwrap_or_default(),
+        "files": v.get("files").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "published_at": v.get("published_at").cloned().unwrap_or_default(),
+    })
+}
 /// Pick the file somebody on Windows would actually want out of a release.
 ///
 /// The setup.exe first — it upgrades an existing install in place — then the
 /// MSI. The portable exe is published too, but it is not an installer, so it
 /// is never what an update runs.
-fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
+fn windows_asset(v: &serde_json::Value, base: &str) -> Option<Asset> {
     let files = v.get("files")?.as_array()?;
     let name_of = |f: &serde_json::Value| {
         f.get("name")
@@ -241,8 +275,16 @@ fn windows_asset(v: &serde_json::Value) -> Option<Asset> {
         .and_then(|d| d.as_str())
         .map(str::to_ascii_lowercase)
         .filter(|h| is_sha256(h));
+    // Prefer the address the update API gave; otherwise build the feed route
+    // on the base the answer came from. Either way it is checked against the
+    // known hosts before anything is downloaded.
+    let url = pick
+        .get("url")
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| download_url(base, &name));
     Some(Asset {
-        url: download_url(&name),
+        url,
         name,
         size_mb: size as f32 / (1024.0 * 1024.0),
         size,
@@ -263,7 +305,7 @@ fn text(v: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-fn to_release(v: &serde_json::Value) -> Result<Release, String> {
+fn to_release(v: &serde_json::Value, base: &str) -> Result<Release, String> {
     let version = text(v, "version").trim_start_matches(['v', 'V']).to_string();
     if version.is_empty() {
         return Err("the newest release has no version".into());
@@ -286,7 +328,7 @@ fn to_release(v: &serde_json::Value) -> Result<Release, String> {
         notes_clipped: false,
         url: format!("{REPO_URL}/releases/tag/{tag}"),
         published,
-        download: windows_asset(v),
+        download: windows_asset(v, base),
         prerelease: false,
         tag,
         version,
@@ -325,7 +367,7 @@ pub fn perform_check(app: &tauri::AppHandle) -> Result<Check, String> {
     };
 
     let latest = match json {
-        Some(v) => Some(to_release(&v)?),
+        Some((v, base)) => Some(to_release(&v, &base)?),
         None => None,
     };
     let newer = latest
@@ -515,9 +557,9 @@ fn update_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-/// Where one published file is downloaded from.
-fn download_url(name: &str) -> String {
-    format!("{FEED_BASE}/download/{}", encode_segment(name))
+/// Where one published file is downloaded from, on the feed route of `base`.
+fn download_url(base: &str, name: &str) -> String {
+    format!("{}/{APP_ID}/download/{}", crate::endpoints::feed_root(base), encode_segment(name))
 }
 
 /// Percent-encode one path segment. File names carry spaces and dots; nothing
@@ -541,12 +583,29 @@ pub(crate) fn encode_segment(s: &str) -> String {
 /// tampered reply would be a path to running an arbitrary executable on the
 /// machine, which is the one thing an updater must not be.
 fn is_our_download(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix(&format!("{FEED_BASE}/download/")) else {
-        return false;
-    };
-    !rest.is_empty() && !rest.contains(['/', '\\', '?', '#']) && rest != "." && rest != ".."
+    is_our_download_on(url, &crate::endpoints::read_bases())
 }
 
+/// [`is_our_download`] against an explicit list of bases (for tests). The
+/// path must be our site's `/api/download/audio-multiout/<file>` or the feed
+/// route `/api/apps/get/<publisher>/audio-multiout/download/<file>`.
+fn is_our_download_on(url: &str, bases: &[String]) -> bool {
+    let Some(path) = crate::endpoints::path_on(url, bases) else {
+        return false;
+    };
+    let feed = format!("/api/apps/get/{}/{APP_ID}/download/", crate::endpoints::PUBLISHER);
+    let site = format!("/api/download/{APP_ID}/");
+    let Some(rest) = path.strip_prefix(&feed).or_else(|| path.strip_prefix(&site)) else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    !rest.is_empty()
+        && !rest.contains(['/', '\\', '?', '#'])
+        && rest != "."
+        && rest != ".."
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+}
 /// The `x-sha256` value from a dumped set of response headers. With `-L`
 /// curl writes one block per hop; the last statement of it wins.
 pub(crate) fn sha_header(headers: &str) -> Option<String> {
@@ -617,6 +676,11 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     };
     if asset.size > MAX_DOWNLOAD_BYTES {
         return Err("that installer is larger than expected, so it was not downloaded".into());
+    }
+    // A checksum is mandatory: without one there is no proof the bytes are
+    // the published ones, so nothing is downloaded, let alone run.
+    if !asset.sha256.as_deref().is_some_and(is_sha256) {
+        return Err("the update server stated no checksum for that installer, so it was not downloaded".into());
     }
     if !is_our_download(&asset.url) {
         return Err("that download address is not one of this app's releases".into());
@@ -827,10 +891,16 @@ fn open(_target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FEED_BASE, choose_checksum, download_url, is_our_download, newer_than, sha256_of, sha_header, to_release,
+        choose_checksum, download_url, from_update_api, is_our_download_on, newer_than, sha256_of, sha_header,
+        to_release,
     };
 
-    #[test]
+    const SITE: &str = "https://site.example";
+    const OLD: &str = "https://old-host.example";
+
+    fn bases() -> Vec<String> {
+        vec![SITE.to_string(), OLD.to_string()]
+    }    #[test]
     fn compares_numerically_not_as_text() {
         assert!(newer_than("0.10.0", "0.9.0"));
         assert!(!newer_than("0.9.0", "0.10.0"));
@@ -855,7 +925,7 @@ mod tests {
         assert!(!newer_than("not-a-version", "0.1.0"));
     }
 
-    /// The feed's answer, in the shape Prod Cloud documents. The portable exe
+    /// The feed's answer, in the feed's documented shape. The portable exe
     /// is listed first on purpose: it must not be what gets installed.
     fn sample() -> serde_json::Value {
         serde_json::json!({
@@ -875,7 +945,7 @@ mod tests {
 
     #[test]
     fn a_release_is_read_the_way_the_panel_shows_it() {
-        let r = to_release(&sample()).expect("a well-formed release parses");
+        let r = to_release(&sample(), SITE).expect("a well-formed release parses");
         assert_eq!(r.tag, "v0.2.0");
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.published, "2026-09-01");
@@ -884,21 +954,37 @@ mod tests {
 
     #[test]
     fn the_setup_exe_is_picked_not_the_portable_one() {
-        let asset = to_release(&sample()).unwrap().download.expect("an installer");
+        let asset = to_release(&sample(), SITE).unwrap().download.expect("an installer");
         assert_eq!(asset.name, "Audio.MultiOut_0.2.0_x64-setup.exe");
         assert_eq!(asset.size, 7_340_032);
         assert_eq!(
             asset.url,
-            format!("{FEED_BASE}/download/Audio.MultiOut_0.2.0_x64-setup.exe")
+            format!("{SITE}/api/apps/get/salman/audio-multiout/download/Audio.MultiOut_0.2.0_x64-setup.exe")
         );
-        assert!(is_our_download(&asset.url));
+        assert!(is_our_download_on(&asset.url, &bases()));
+    }
+
+    #[test]
+    fn the_update_api_answer_and_its_url_are_used() {
+        let api = serde_json::json!({
+            "app": "audio-multiout", "current": "0.1.0", "latest": "0.2.0", "update_available": true,
+            "published_at": "2026-09-01T18:04:11Z",
+            "files": [{ "name": "A_0.2.0_x64-setup.exe", "size": 5,
+                "sha256": "b923f091b65faf9d3da9de652ef5d78c1ac71f0d3441d4fd00a55aee16998344",
+                "url": "https://site.example/api/download/audio-multiout/A_0.2.0_x64-setup.exe", "mirrors": [] }]
+        });
+        let r = to_release(&from_update_api(&api), SITE).unwrap();
+        assert_eq!(r.version, "0.2.0");
+        let a = r.download.unwrap();
+        assert_eq!(a.url, "https://site.example/api/download/audio-multiout/A_0.2.0_x64-setup.exe");
+        assert!(is_our_download_on(&a.url, &bases()));
     }
 
     #[test]
     fn the_msi_is_used_when_there_is_no_setup_exe() {
         let mut v = sample();
         v["files"].as_array_mut().unwrap().pop();
-        let asset = to_release(&v).unwrap().download.expect("an installer");
+        let asset = to_release(&v, SITE).unwrap().download.expect("an installer");
         assert!(asset.name.ends_with(".msi"));
     }
 
@@ -906,19 +992,19 @@ mod tests {
     fn a_release_with_only_a_portable_exe_offers_no_install() {
         let mut v = sample();
         v["files"].as_array_mut().unwrap().truncate(1);
-        assert!(to_release(&v).unwrap().download.is_none());
+        assert!(to_release(&v, SITE).unwrap().download.is_none());
     }
 
     #[test]
     fn a_release_without_a_version_is_refused() {
         let mut v = sample();
         v["version"] = serde_json::json!("");
-        assert!(to_release(&v).is_err());
+        assert!(to_release(&v, SITE).is_err());
     }
 
     #[test]
     fn the_published_hash_travels_with_the_asset_in_lowercase() {
-        let asset = to_release(&sample()).unwrap().download.expect("an installer");
+        let asset = to_release(&sample(), SITE).unwrap().download.expect("an installer");
         assert_eq!(
             asset.sha256.as_deref(),
             Some("b923f091b65faf9d3da9de652ef5d78c1ac71f0d3441d4fd00a55aee16998344")
@@ -929,32 +1015,40 @@ mod tests {
     fn a_malformed_hash_is_treated_as_none() {
         let mut v = sample();
         v["files"][2]["sha256"] = serde_json::json!("not-a-hash");
-        let asset = to_release(&v).unwrap().download.expect("an installer");
+        let asset = to_release(&v, SITE).unwrap().download.expect("an installer");
         assert_eq!(asset.sha256, None);
     }
 
     #[test]
     fn file_names_are_encoded_into_one_path_segment() {
-        let url = download_url("Audio MultiOut_0.5.2 setup.exe");
+        let url = download_url(SITE, "Audio MultiOut_0.5.2 setup.exe");
         assert!(url.ends_with("/download/Audio%20MultiOut_0.5.2%20setup.exe"));
-        assert!(is_our_download(&url));
-        assert!(download_url("../x.exe").ends_with("/download/..%2Fx.exe"));
+        assert!(is_our_download_on(&url, &bases()));
+        let bad = download_url(SITE, "../x.exe");
+        assert!(bad.ends_with("/download/..%2Fx.exe"));
+        assert!(!is_our_download_on(&bad, &bases()));
+        assert!(is_our_download_on(&download_url(OLD, "x.exe"), &bases()));
     }
 
     #[test]
     fn an_installer_from_anywhere_else_is_refused() {
         for url in [
             "https://github.com/Salman23lol/audio-multiout-releases/releases/download/v1/setup.exe",
-            "https://prod-cloud.vercel.app/api/apps/get/someone-else/audio-multiout/download/x.exe",
-            "https://prod-cloud.vercel.app/api/apps/get/salman/another-app/download/x.exe",
-            "https://prod-cloud.vercel.app.evil.test/api/apps/get/salman/audio-multiout/download/x.exe",
-            "http://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/download/x.exe",
-            "https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/download/../latest",
-            "https://prod-cloud.vercel.app/api/apps/get/salman/audio-multiout/download/",
+            "https://site.example/api/apps/get/someone-else/audio-multiout/download/x.exe",
+            "https://site.example/api/apps/get/salman/another-app/download/x.exe",
+            "https://site.example/api/download/another-app/x.exe",
+            "https://site.example.evil.test/api/apps/get/salman/audio-multiout/download/x.exe",
+            "https://site.example.evil.test/api/download/audio-multiout/x.exe",
+            "http://site.example/api/download/audio-multiout/x.exe",
+            "https://site.example/api/apps/get/salman/audio-multiout/download/../latest",
+            "https://site.example/api/apps/get/salman/audio-multiout/download/",
+            "https://site.example/api/download/audio-multiout/",
+            "https://unknown.example/api/download/audio-multiout/x.exe",
+            "https://old-host.example.evil.test/api/apps/get/salman/audio-multiout/download/x.exe",
             "file:///C:/Windows/System32/cmd.exe",
             "",
         ] {
-            assert!(!is_our_download(url), "accepted {url}");
+            assert!(!is_our_download_on(url, &bases()), "accepted {url}");
         }
     }
 

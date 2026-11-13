@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-  Build Audio Chill and publish the release to Prod Cloud.
+  Build Audio Chill and publish the release to the release server.
 
 .DESCRIPTION
   1. cargo tauri build (setup.exe + .msi) unless -SkipBuild.
   2. Stages the three files users get: setup.exe, .msi and the portable exe.
-  3. Publishes them to Prod Cloud, as documented at
-     https://prod-cloud.vercel.app/api/apps/docs:
+  3. Publishes them to the release server, as documented at
+     {release server}/api/apps/docs (base from PROD_VPS_URL, env or .env; never printed):
        POST /api/apps/upload-session  -> uploadUrl   (per file)
        PUT  <uploadUrl>                -> Drive file id (raw bytes, straight to Google)
        POST /api/apps/release          { app, version, files[{id,name,size,sha256}] }
@@ -24,9 +24,20 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Base = 'https://prod-cloud.vercel.app'
 $Slug = 'audio-multiout'
 $Root = Split-Path -Parent $PSScriptRoot
+
+function Get-Base {
+    # The release server's base URL. Never printed.
+    $b = $env:PROD_VPS_URL
+    if (-not $b) {
+        $f = Join-Path $Root '.env'
+        if (Test-Path $f) { foreach ($l in Get-Content $f) { if ($l -match '^\s*PROD_VPS_URL\s*=\s*(.+?)\s*$') { $b = $Matches[1].Trim('"', "'") } } }
+    }
+    if (-not $b) { throw 'PROD_VPS_URL is not set (environment variable or .env).' }
+    return $b.TrimEnd('/')
+}
+$Base = Get-Base
 
 function Get-Token {
     if ($env:PROD_CLOUD_TOKEN) { return $env:PROD_CLOUD_TOKEN }
@@ -44,7 +55,7 @@ function Get-Version {
     return $conf.version
 }
 
-# Prod Cloud answers every error as { "error": "..." }; surface that, not a stack trace.
+# the release server answers every error as { "error": "..." }; surface that, not a stack trace.
 function Invoke-ProdCloud([string]$Path, $Body, [string]$Token) {
     $json = $Body | ConvertTo-Json -Depth 6 -Compress
     try {
@@ -54,9 +65,9 @@ function Invoke-ProdCloud([string]$Path, $Body, [string]$Token) {
         $msg = $_.ErrorDetails.Message
         $code = $_.Exception.Response.StatusCode.value__
         if ($code -eq 409) {
-            throw "Prod Cloud ($code): $msg - if this is about Google, open $Base/cloud and press 'Connect Google account'."
+            throw "the release server ($code): $msg - if this is about Google, open the release server's /cloud page and press 'Connect Google account'."
         }
-        throw "Prod Cloud $Path failed ($code): $msg"
+        throw "the release server $Path failed ($code): $msg"
     }
 }
 
@@ -86,12 +97,12 @@ foreach ($f in $files) {
     Copy-Item $src (Join-Path $out $f.To) -Force
 }
 
-# ---- publish to Prod Cloud ---------------------------------------------------
+# ---- publish to the release server ---------------------------------------------------
 $token = Get-Token
-Write-Host 'Checking the Prod Cloud account'
+Write-Host 'Checking the the release server account'
 $who = Invoke-RestMethod -Uri "$Base/api/apps/whoami" -Headers @{ authorization = "Bearer $token" } -TimeoutSec 60
 if (-not $who.googleConnected) {
-    throw "Google is not connected for '$($who.username)'. Open $Base/cloud and press 'Connect Google account', then run this again."
+    throw "Google is not connected for '$($who.username)'. Open the release server's /cloud page and press 'Connect Google account', then run this again."
 }
 
 $published = @()
@@ -104,7 +115,7 @@ foreach ($f in $files) {
     $session = Invoke-ProdCloud '/api/apps/upload-session' @{ app = $Slug; version = $version; name = $f.To; size = $size } $token
 
     # Raw bytes straight to Google. curl sets content-length from the file.
-    $answer = & curl.exe --silent --show-error --fail-with-body --ssl-revoke-best-effort `
+    $answer = & curl.exe --silent --show-error --fail-with-body --ssl-revoke-best-effort --ssl-no-revoke `
         --max-time 900 -X PUT --upload-file $path -H "content-length: $size" $session.uploadUrl
     if ($LASTEXITCODE -ne 0) { throw "upload of $($f.To) to Google failed: $answer" }
     $id = ($answer | Out-String | ConvertFrom-Json).id

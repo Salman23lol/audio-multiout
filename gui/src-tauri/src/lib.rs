@@ -12,6 +12,7 @@ mod addons;
 mod appinfo;
 #[cfg(windows)]
 mod devnotify;
+mod endpoints;
 mod diaglog;
 mod supervisor;
 mod hotkey;

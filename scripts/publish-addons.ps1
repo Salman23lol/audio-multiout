@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Build and publish Audio Chill add-ons, and the add-on catalog, to Prod Cloud.
+  Build and publish Audio Chill add-ons, and the add-on catalog, to the release server.
 
 .DESCRIPTION
-  Each add-on is published as its own Prod Cloud app, chill-addon-<id>, with
+  Each add-on is published as its own the release server app, chill-addon-<id>, with
   one file: <id>-<version>.zip holding addon.json, the exe and ui/. The
   catalog (addons/catalog.json) is published as the app chill-addons.
 
@@ -20,8 +20,19 @@
 param([string[]]$Only, [switch]$CatalogOnly, [switch]$SkipBuild)
 
 $ErrorActionPreference = 'Stop'
-$Base = 'https://prod-cloud.vercel.app'
 $Root = Split-Path -Parent $PSScriptRoot
+
+function Get-Base {
+    # The release server's base URL. Never printed.
+    $b = $env:PROD_VPS_URL
+    if (-not $b) {
+        $f = Join-Path $Root '.env'
+        if (Test-Path $f) { foreach ($l in Get-Content $f) { if ($l -match '^\s*PROD_VPS_URL\s*=\s*(.+?)\s*$') { $b = $Matches[1].Trim('"', "'") } } }
+    }
+    if (-not $b) { throw 'PROD_VPS_URL is not set (environment variable or .env).' }
+    return $b.TrimEnd('/')
+}
+$Base = Get-Base
 
 function Get-Token {
     if ($env:PROD_CLOUD_TOKEN) { return $env:PROD_CLOUD_TOKEN }
@@ -32,7 +43,7 @@ function Get-Token {
 function Post([string]$Path, $Body, [string]$Token) {
     $json = $Body | ConvertTo-Json -Depth 6 -Compress
     try { return Invoke-RestMethod -Method Post -Uri "$Base$Path" -ContentType 'application/json' -TimeoutSec 60 -Headers @{ authorization = "Bearer $Token" } -Body ([Text.Encoding]::UTF8.GetBytes($json)) }
-    catch { throw "Prod Cloud $Path failed ($($_.Exception.Response.StatusCode.value__)): $($_.ErrorDetails.Message)" }
+    catch { throw "the release server $Path failed ($($_.Exception.Response.StatusCode.value__)): $($_.ErrorDetails.Message)" }
 }
 function Publish([string]$App, [string]$Version, [string[]]$Paths, [string]$Token) {
     $files = @()
@@ -41,7 +52,7 @@ function Publish([string]$App, [string]$Version, [string[]]$Paths, [string]$Toke
         $sha = (Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant()
         Write-Host "  ${App}: uploading $name ($size bytes)"
         $s = Post '/api/apps/upload-session' @{ app = $App; version = $Version; name = $name; size = $size } $Token
-        $ans = & curl.exe --silent --show-error --fail-with-body --ssl-revoke-best-effort --max-time 900 -X PUT --upload-file $p -H "content-length: $size" $s.uploadUrl
+        $ans = & curl.exe --silent --show-error --fail-with-body --ssl-revoke-best-effort --ssl-no-revoke --max-time 900 -X PUT --upload-file $p -H "content-length: $size" $s.uploadUrl
         if ($LASTEXITCODE -ne 0) { throw "upload of $name failed: $ans" }
         $id = ($ans | Out-String | ConvertFrom-Json).id
         if (-not $id) { throw "Google returned no id for $name" }
@@ -57,7 +68,7 @@ if ($Only) { $Only = @($Only | % { $_ -split ',' } | % { $_.Trim() } | ? { $_ })
 
 $token = Get-Token
 $who = Invoke-RestMethod -Uri "$Base/api/apps/whoami" -Headers @{ authorization = "Bearer $token" } -TimeoutSec 60
-if (-not $who.googleConnected) { throw "Google is not connected. Open $Base/cloud and press 'Connect Google account'." }
+if (-not $who.googleConnected) { throw "Google is not connected. Open the release server's /cloud page and press 'Connect Google account'." }
 
 $catalog = Get-Content (Join-Path $Root 'addons/catalog.json') -Raw | ConvertFrom-Json
 $out = Join-Path $Root 'target/addons'

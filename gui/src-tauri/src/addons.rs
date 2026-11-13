@@ -1,10 +1,10 @@
 //! Add-ons: separate programs that extend Audio Chill.
 //!
-//! An add-on is a zip published to Prod Cloud under its own app id
+//! An add-on is a zip published to the release store under its own app id
 //! (`chill-addon-<id>`). It holds `addon.json`, an executable and a `ui/`
 //! folder. The host
 //!
-//! * reads the catalog of what exists (`chill-addons` on Prod Cloud, whose
+//! * reads the catalog of what exists (`chill-addons` on the release store, whose
 //!   `catalog.json` file lists the add-ons — see [`Catalog`]);
 //! * installs one by downloading its zip, checking it against the SHA-256 the
 //!   server states, and unpacking it into `<data>/addons/<id>/`;
@@ -31,8 +31,9 @@ use tauri::Manager;
 
 use crate::update::{CREATE_NO_WINDOW, USER_AGENT, encode_segment, is_sha256, sha256_of, sha_header};
 
-/// Prod Cloud feed for one publisher. Add-on ids map to app ids under it.
-const FEED: &str = "https://prod-cloud.vercel.app/api/apps/get/salman";
+// Where the store lives is decided in one place, `crate::endpoints`: our
+// website first, then any legacy fallback. Add-ons never see an address;
+// they only talk to the host app.
 /// The app id whose newest release carries `catalog.json`.
 const CATALOG_APP: &str = "chill-addons";
 /// How long a request to an add-on may take before the page is told so.
@@ -176,7 +177,7 @@ fn dir_of(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
 }
 
 /// Lowercase letters, digits and dashes: safe as a folder, a URL host and a
-/// Prod Cloud slug alike.
+/// release-store slug alike.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
@@ -599,7 +600,8 @@ fn curl_json(url: &str) -> Result<Option<Value>, String> {
         if err.contains("404") {
             return Ok(None);
         }
-        return Err(if err.is_empty() { "could not reach the add-on store".into() } else { err });
+        let _ = err; // names the host; keep it out of the page
+        return Err("could not reach the add-on store".into());
     }
     serde_json::from_slice(&out.stdout).map(Some).map_err(|e| format!("unreadable answer: {e}"))
 }
@@ -608,10 +610,20 @@ fn latest(app_id: &str) -> Result<Option<Release>, String> {
     // The feed is cached at the edge; a cache-busting query makes sure a
     // release published a minute ago is seen now, not hours from now.
     let bust = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    Ok(match curl_json(&format!("{FEED}/{app_id}/latest?t={bust}"))? {
-        Some(v) => serde_json::from_value(v).ok(),
-        None => None,
-    })
+    let mut last = Err("could not reach the add-on store".to_string());
+    for base in crate::endpoints::read_bases() {
+        let root = crate::endpoints::feed_root(&base);
+        match curl_json(&format!("{root}/{app_id}/latest?t={bust}")) {
+            Ok(Some(v)) => return Ok(serde_json::from_value(v).ok()),
+            r @ Ok(None) => last = r.map(|_| None),
+            Err(e) => {
+                if last.is_err() {
+                    last = Err(e)
+                }
+            }
+        }
+    }
+    last
 }
 
 /// Per-add-on cancel requests. Pure bookkeeping, so it is unit-testable.
@@ -715,19 +727,28 @@ fn download(app_id: &str, file: &FeedFile, to: &Path, cancelled: &dyn Fn() -> bo
     if !is_sha256(&file.sha256.to_ascii_lowercase()) {
         return Err("the store stated no checksum for that download".into());
     }
-    let url = format!("{FEED}/{app_id}/download/{}", encode_segment(&file.name));
-    // The store occasionally answers 502 while its storage wakes up.
-    let mut header = fetch_cancellable(&url, to, cancelled);
-    for _ in 0..3 {
-        match &header {
-            Err(e) if e.contains("502") || e.contains("503") => {
-                std::thread::sleep(Duration::from_secs(2));
-                header = fetch_cancellable(&url, to, cancelled);
+    // Our site first (it fails over to its own mirrors), then any legacy
+    // fallback. The store occasionally answers 502 while its storage wakes up.
+    let mut header = Err("could not reach the add-on store".to_string());
+    for base in crate::endpoints::read_bases() {
+        let url = format!("{}/{app_id}/download/{}", crate::endpoints::feed_root(&base), encode_segment(&file.name));
+        header = fetch_cancellable(&url, to, cancelled);
+        for _ in 0..3 {
+            match &header {
+                Err(e) if e.contains("502") || e.contains("503") => {
+                    std::thread::sleep(Duration::from_secs(2));
+                    header = fetch_cancellable(&url, to, cancelled);
+                }
+                _ => break,
             }
-            _ => break,
+        }
+        match &header {
+            Ok(_) => break,
+            Err(e) if e == CANCELLED => return Err(CANCELLED.into()),
+            Err(_) => {}
         }
     }
-    let header = header?;
+    let header = header.map_err(|_| "the download failed: could not reach the add-on store".to_string())?;
     let refuse = |why: String| {
         let _ = std::fs::remove_file(to);
         Err(why)
