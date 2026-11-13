@@ -2,7 +2,7 @@
 // handled by the same code as `npm start`. Configuration comes only from the
 // project's environment variables (PROD_VPS_URL, MIRROR_URLS, PUBLISHER,
 // PUBLIC_BASE_URL); nothing secret lives in the repository.
-import { createServer, loadConfig } from '../server.mjs';
+import { createServer, loadConfig } from '../lib/server.mjs';
 
 let handler;
 export default function (req, res) {
