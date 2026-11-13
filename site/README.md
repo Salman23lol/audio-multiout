@@ -1,4 +1,4 @@
-﻿# Audio Chill website and update API
+# Audio Chill website and update API
 
 A small, dependency-free Node.js (>= 18) server. It serves the landing page and
 the API the app and its add-ons use. The release files themselves live on the
