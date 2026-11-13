@@ -6,12 +6,12 @@
 //! is what makes a host that was closed or unplugged stop being offered.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::lan::{self, DISCOVERY_PORT};
 use crate::protocol::{ADVERT_MAGIC, Advert};
@@ -46,11 +46,23 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn start() -> Result<Self> {
-        let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
-            .context("another program is already listening for rooms")?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(400)))
-            .context("setting a discovery timeout")?;
+        // SO_REUSEADDR so several listeners on one PC (two apps, or the app
+        // and a test) can all hear broadcasts instead of the second failing.
+        //
+        // Windows refuses even a SO_REUSEADDR wildcard bind when an older
+        // program holds 0.0.0.0:45777 without it, but still allows binding the
+        // port on each specific interface address — which receives that
+        // interface's broadcasts. So: wildcard first, per-interface fallback
+        // (re-listed every ~10 s so new adapters are picked up).
+        let wildcard = bind_shared(Ipv4Addr::UNSPECIFIED).ok();
+        let per_iface = wildcard.is_none();
+        let mut sockets: Vec<(Ipv4Addr, UdpSocket)> = match wildcard {
+            Some(s) => vec![(Ipv4Addr::UNSPECIFIED, s)],
+            None => bind_each(&[]),
+        };
+        if sockets.is_empty() {
+            anyhow::bail!("another program is already listening for rooms");
+        }
 
         let shared = Arc::new(Shared {
             running: AtomicBool::new(true),
@@ -60,8 +72,22 @@ impl Discovery {
         let worker = shared.clone();
         let thread = std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
+            let mut listed = Instant::now();
+            let mut i = 0usize;
             while worker.running.load(Ordering::Relaxed) {
-                let Ok((len, from)) = socket.recv_from(&mut buf) else {
+                if per_iface && listed.elapsed() > Duration::from_secs(10) {
+                    listed = Instant::now();
+                    let have: Vec<Ipv4Addr> = sockets.iter().map(|s| s.0).collect();
+                    let current: Vec<Ipv4Addr> = crate::ifaces::list().iter().map(|i| i.ip).collect();
+                    sockets.retain(|s| current.contains(&s.0));
+                    sockets.extend(bind_each(&have));
+                }
+                if sockets.is_empty() {
+                    std::thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
+                i = (i + 1) % sockets.len();
+                let Ok((len, from)) = sockets[i].1.recv_from(&mut buf) else {
                     continue;
                 };
                 // Broadcast is a shared channel: anything can land here.
@@ -124,6 +150,28 @@ impl Discovery {
             })
             .collect()
     }
+}
+
+/// Bind the discovery port on `ip`, shareable with other listeners.
+fn bind_shared(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_reuse_address(true)?;
+    let _ = s.set_broadcast(true);
+    s.bind(&std::net::SocketAddr::from((ip, DISCOVERY_PORT)).into())?;
+    let s = UdpSocket::from(s);
+    // Short, since a fallback listener takes turns over several sockets.
+    s.set_read_timeout(Some(Duration::from_millis(100)))?;
+    Ok(s)
+}
+
+/// One listener per local interface not already in `skip`.
+fn bind_each(skip: &[Ipv4Addr]) -> Vec<(Ipv4Addr, UdpSocket)> {
+    crate::ifaces::list()
+        .into_iter()
+        .filter(|i| !skip.contains(&i.ip))
+        .filter_map(|i| bind_shared(i.ip).ok().map(|s| (i.ip, s)))
+        .collect()
 }
 
 impl Drop for Discovery {

@@ -156,7 +156,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-multiout"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "multiout-engine",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "audio-multiout-gui"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "chill-addon-rooms"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "chill-addon-sdk",
  "multiout-engine",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "chill-addon-sdk"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2235,14 +2235,14 @@ dependencies = [
 
 [[package]]
 name = "multiout-autostart"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "winreg",
 ]
 
 [[package]]
 name = "multiout-engine"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "cpal",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "multiout-keys"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "multiout-net"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "blake2",
@@ -2272,11 +2272,13 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "socket2",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "multiout-rendezvous"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "multiout-net",
 ]

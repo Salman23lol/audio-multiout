@@ -321,12 +321,55 @@ fn room_json(h: &Hosted, ts_ip: Option<Ipv4Addr>) -> Value {
     })
 }
 
+// ---------- recent hosts (unicast fallback when broadcast is dropped) ----------
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct Recent { room: String, address: String }
+
+const MAX_RECENT: usize = 8;
+
+fn recent_path(data: &std::path::Path) -> PathBuf { data.join("rooms-recent.json") }
+
+fn load_recent(path: &std::path::Path) -> Vec<Recent> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Put `r` first, dropping older entries for the same address.
+fn remember(list: &mut Vec<Recent>, r: Recent) {
+    list.retain(|x| x.address != r.address);
+    list.insert(0, r);
+    list.truncate(MAX_RECENT);
+}
+
+// ---------- firewall / network checks (slow: run off the request thread) ----------
+
+#[derive(Clone, Default)]
+struct NetCheck { firewall: &'static str, blocks: Vec<String>, public: bool, fixing: bool, error: Option<String> }
+
+fn spawn_net_check(check: Arc<Mutex<NetCheck>>, hosting: Arc<AtomicBool>, poke: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new().name("net-check".into()).spawn(move || {
+        let mut last: Option<std::time::Instant> = None;
+        loop {
+            let due = last.is_none_or(|t| t.elapsed() > Duration::from_secs(20));
+            if hosting.load(Ordering::Relaxed) && (due || poke.swap(false, Ordering::Relaxed)) {
+                let (fw, blocks) = connector::firewall_state();
+                let public = connector::network_public();
+                if let Ok(mut c) = check.lock() { c.firewall = fw; c.blocks = blocks; c.public = public; }
+                last = Some(std::time::Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
 // ---------- joining ----------
 
 struct Joined {
     listener: Option<Listener>,
     _playback: Playback,
     room: String,
+    /// Where it was reached, host:port.
+    address: String,
 }
 
 impl Drop for Joined {
@@ -359,7 +402,7 @@ fn join_inner(address: &str, key: &str, name: &str, device: &str) -> Result<Join
     probe.leave();
     let (playback, prod) = Playback::open(device, joined.sample_rate, joined.channels, 120).map_err(|e| format!("{e:#}"))?;
     let (listener, _) = multiout_net::receiver::join(address, &key, name, prod).map_err(|e| format!("{e:#}"))?;
-    Ok(Joined { listener: Some(listener), _playback: playback, room: joined.room })
+    Ok(Joined { listener: Some(listener), _playback: playback, room: joined.room, address: address.to_string() })
 }
 
 /// Decode a 16-bit PCM WAV into 48 kHz stereo floats.
@@ -414,7 +457,15 @@ fn main() {
     // Tailscale address, refreshed on demand and every ~15 s while polled.
     let mut ts_ip: Option<Ipv4Addr> = tailscale_ip();
     let mut ts_checked = std::time::Instant::now();
-    let discovery = Discovery::start().ok();
+    // Retried every few seconds if the port could not be opened.
+    let mut discovery = Discovery::start().ok();
+    let mut discovery_tried = std::time::Instant::now();
+    let recent_file = recent_path(&env.data_dir);
+    let mut recent: Vec<Recent> = load_recent(&recent_file);
+    let net_check: Arc<Mutex<NetCheck>> = Arc::new(Mutex::new(NetCheck { firewall: "ok", ..Default::default() }));
+    let hosting = Arc::new(AtomicBool::new(false));
+    let poke = Arc::new(AtomicBool::new(true));
+    spawn_net_check(net_check.clone(), hosting.clone(), poke.clone());
     let conn = connector::Connector::default();
     let saved_file = saved_path(&env.data_dir);
     let mut pending: Vec<Saved> = load_saved(&saved_file);
@@ -443,6 +494,10 @@ fn main() {
             }
             if rooms.is_empty() { capture = None; }
         }
+        if discovery.is_none() && discovery_tried.elapsed() > Duration::from_secs(3) {
+            discovery = Discovery::start().ok();
+            discovery_tried = std::time::Instant::now();
+        }
         let before = snapshot(&rooms);
         let out = (|| -> Result<Value, String> { match method {
         "state" => {
@@ -451,6 +506,8 @@ fn main() {
             }
             let found = discovery.as_ref().map(|d| d.rooms()).unwrap_or_default();
             let own: Vec<u16> = rooms.iter().map(|h| h.room.control_port()).collect();
+            let nc = net_check.lock().map(|c| c.clone()).unwrap_or_default();
+            let found_addrs: Vec<&str> = found.iter().map(|f| f.address.as_str()).collect();
             Ok(json!({
                 "rooms": rooms.iter().map(|h| room_json(h, ts_ip)).collect::<Vec<_>>(),
                 "max_rooms": MAX_ROOMS,
@@ -460,6 +517,12 @@ fn main() {
                 }),
                 "found": found.iter().filter(|f| !own.contains(&f.address.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0)))
                     .map(|f| json!({ "room": f.room, "address": f.address, "listeners": f.receivers })).collect::<Vec<_>>(),
+                "recent": recent.iter().filter(|r| !found_addrs.contains(&r.address.as_str())).map(|r| json!({ "room": r.room, "address": r.address })).collect::<Vec<_>>(),
+                "discovery": discovery.is_some(),
+                "firewall": if rooms.is_empty() { "ok" } else { nc.firewall },
+                "network_public": !rooms.is_empty() && nc.public,
+                "firewall_fixing": nc.fixing,
+                "firewall_error": nc.error,
                 "outputs": multiout_engine::output_devices().map(|l| l.into_iter().map(|e| e.name).collect::<Vec<_>>()).unwrap_or_default(),
             }))
         }
@@ -476,6 +539,31 @@ fn main() {
             ts_ip = ip.or_else(|| if v["running"].as_bool() == Some(true) { tailscale_ip() } else { None });
             ts_checked = std::time::Instant::now();
             Ok(v)
+        }
+        "fix_firewall" => {
+            let blocks = {
+                let mut c = net_check.lock().map_err(|_| "busy")?;
+                if c.fixing { return Ok(Value::Null) }
+                c.fixing = true; c.error = None;
+                c.blocks.clone()
+            };
+            let (nc, dir, poke) = (net_check.clone(), env.data_dir.join("connector"), poke.clone());
+            std::thread::spawn(move || {
+                let r = connector::fix_firewall(&dir, &blocks);
+                if let Ok(mut c) = nc.lock() { c.fixing = false; c.error = r.err(); }
+                poke.store(true, Ordering::Relaxed);
+            });
+            Ok(Value::Null)
+        }
+        "open_network_settings" => {
+            hidden("rundll32").args(["url.dll,FileProtocolHandler", "ms-settings:network-status"]).spawn().map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "forget_recent" => {
+            let address: String = param(&params, "address")?;
+            recent.retain(|r| r.address != address);
+            let _ = std::fs::write(&recent_file, serde_json::to_vec_pretty(&recent).unwrap_or_default());
+            Ok(Value::Null)
         }
         "connector_setup" => { conn.setup(env.data_dir.join("connector"))?; Ok(Value::Null) }
         "connector_open_login" => {
@@ -575,10 +663,14 @@ fn main() {
             let device: String = param(&params, "device")?;
             rooms.clear(); capture = None;
             joined = None;
-            joined = Some(match address.strip_suffix(':') {
+            let j = match address.strip_suffix(':') {
                 Some(host) => join_any_port(host, &key, &me(), &device)?,
                 None => join(&address, &key, &me(), &device)?,
-            });
+            };
+            // Remember where it was reached, for networks that drop broadcast.
+            remember(&mut recent, Recent { room: j.room.clone(), address: j.address.clone() });
+            let _ = std::fs::write(&recent_file, serde_json::to_vec_pretty(&recent).unwrap_or_default());
+            joined = Some(j);
             Ok(Value::Null)
         }
         "leave" => { joined = None; Ok(Value::Null) }
@@ -629,6 +721,8 @@ fn main() {
         other => Err(format!("unknown method {other}")),
         } })();
         let after = snapshot(&rooms);
+        let was = hosting.swap(!rooms.is_empty(), Ordering::Relaxed);
+        if !was && !rooms.is_empty() { poke.store(true, Ordering::Relaxed); }
         if after != before {
             if let Err(e) = write_saved(&saved_file, &after) { chill_addon_sdk::log(&format!("saving rooms: {e}")); }
         }
@@ -772,6 +866,8 @@ mod tests {
     fn invites_parse() {
         assert_eq!(parse_invite("ABC123@100.64.1.2:45779").unwrap(), ("100.64.1.2:45779".into(), "ABC123".into()));
         assert_eq!(parse_invite(" \"abc123@100.64.1.2\" ").unwrap(), ("100.64.1.2:".into(), "abc123".into()));
+        assert_eq!(parse_invite("ABCDEF@192.168.1.20").unwrap(), ("192.168.1.20:".into(), "ABCDEF".into()));
+        assert_eq!(parse_invite("abcdef @ 192.168.1.20:45779").unwrap(), ("192.168.1.20:45779".into(), "abcdef".into()));
         assert!(parse_invite("ABC123").is_err());
         assert!(parse_invite("@100.64.1.2").is_err());
         assert!(parse_invite("ABC123@").is_err());
@@ -811,6 +907,18 @@ mod tests {
         assert_eq!(candidate_ports().count(), 20);
         assert_eq!(candidate_ports().next(), Some(45778));
         assert_eq!(candidate_ports().last(), Some(45797));
+    }
+
+    #[test]
+    fn recent_hosts_dedupe_and_cap() {
+        let mut l = Vec::new();
+        for i in 0..10 { remember(&mut l, Recent { room: format!("r{i}"), address: format!("192.168.1.{i}:45778") }); }
+        assert_eq!(l.len(), MAX_RECENT);
+        assert_eq!(l[0].room, "r9");
+        remember(&mut l, Recent { room: "again".into(), address: "192.168.1.5:45778".into() });
+        assert_eq!(l.len(), MAX_RECENT);
+        assert_eq!(l[0].room, "again");
+        assert_eq!(l.iter().filter(|r| r.address == "192.168.1.5:45778").count(), 1);
     }
 
     #[test]

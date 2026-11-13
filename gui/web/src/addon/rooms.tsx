@@ -19,6 +19,11 @@ type State = {
   joined: { room: string; state: string; buffered_ms: number } | null;
   found: { room: string; address: string; listeners: number }[];
   closed?: Closed[];
+  recent?: { room: string; address: string }[];
+  firewall?: "ok" | "missing" | "blocked";
+  network_public?: boolean;
+  firewall_fixing?: boolean;
+  firewall_error?: string | null;
   outputs: string[];
 };
 type Stage = "idle" | "downloading" | "installing" | "starting" | "waiting_login" | "ready" | "error";
@@ -305,6 +310,8 @@ function Rooms() {
   const [busy, setBusy] = useState(false);
   const [joinKey, setJoinKey] = useState<Record<string, string>>({});
   const [invite, setInvite] = useState("");
+  const [pcAddr, setPcAddr] = useState("");
+  const [pcKey, setPcKey] = useState("");
   const [inviteNeedsSetup, setInviteNeedsSetup] = useState(false);
   const [device, setDevice] = useState("");
   const [sounds, setSounds] = useState<string[]>([]);
@@ -352,6 +359,12 @@ function Rooms() {
     if (m && (Number(m[1]) & 0xc0) === 64 && !conn.ready) { setInviteNeedsSetup(true); return; }
     go(call("join_invite", { invite: t, device }), "Joined the room").then((ok) => { if (ok) setInvite(""); });
   };
+  const joinPc = () => {
+    const a = pcAddr.trim(), k = pcKey.trim();
+    if (!a || !k || busy) return;
+    go(call("join_invite", { invite: `${k}@${a}`, device }), "Joined the room").then((ok) => { if (ok) { setPcAddr(""); setPcKey(""); } });
+  };
+  const nearby = [...s.found.map((f) => ({ ...f, recent: false })), ...(s.recent ?? []).map((r) => ({ room: r.room, address: r.address, listeners: -1, recent: true }))];
   const joinFound = (address: string, room: string) => { const k = joinKey[address]; if (k && !busy) go(call("join", { address, key: k, device }), `Joined ${room}`); };
   const closeAll = async () => {
     if (await confirm({ title: "Close all rooms?", body: listeners ? `${listeners} listening will be disconnected.` : undefined, ok: "Close all", danger: true })) go(call("close_all"), "All rooms closed");
@@ -386,6 +399,29 @@ function Rooms() {
           <Stat label="Listening to" value={s.joined ? s.joined.room : "—"} />
         </div>
       </motion.section>
+
+      {/* firewall / network profile */}
+      {hosting && (s.firewall === "missing" || s.firewall === "blocked" || s.network_public) && (
+        <section aria-label="Network access" role="status" className="grid gap-2 rounded-card border border-rule/60 bg-paper-2 px-4 py-3 min-w-0">
+          {(s.firewall === "missing" || s.firewall === "blocked") && (
+            <div className="flex flex-wrap items-center gap-3">
+              <CircleAlert className="size-5 text-warn shrink-0" />
+              <div className="flex-1 min-w-[200px] text-sm">
+                <div className="font-medium">Other PCs can't reach your rooms yet — Allow in Windows Firewall</div>
+                <div className="text-xs text-ink-3">{s.firewall === "blocked" ? "Windows Firewall is blocking Rooms (the permission prompt was probably cancelled)." : "Windows asks for permission once."}{s.firewall_error ? ` ${s.firewall_error}` : ""}</div>
+              </div>
+              <Button size="sm" tone="primary" busy={!!s.firewall_fixing} onClick={() => call("fix_firewall").then(refresh).catch(err)}>Allow in Windows Firewall</Button>
+            </div>
+          )}
+          {s.network_public && (
+            <div className="flex flex-wrap items-center gap-3">
+              <Wifi className="size-5 text-warn shrink-0" />
+              <div className="flex-1 min-w-[200px] text-sm font-medium">Your network is set to Public — switch it to Private</div>
+              <Button size="sm" icon={<ExternalLink className="size-4" />} onClick={() => call("open_network_settings").catch(err)}>Network settings</Button>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* rooms that could not be reopened */}
       {(s.closed ?? []).length > 0 && (
@@ -464,18 +500,27 @@ function Rooms() {
               <div className="grid gap-1.5 text-sm">
                 <span className="text-ink-2">Join with invite</span>
                 <div className="flex gap-2 min-w-0">
-                  <input aria-label="Invite" value={invite} onChange={(e) => { setInvite(e.target.value); setInviteNeedsSetup(false); }} onKeyDown={(e) => { if (e.key === "Enter") joinInvite(); }} placeholder="KEY@100.x.y.z:port" maxLength={120} className={cx(field, "font-mono text-sm")} />
+                  <input aria-label="Invite" value={invite} onChange={(e) => { setInvite(e.target.value); setInviteNeedsSetup(false); }} onKeyDown={(e) => { if (e.key === "Enter") joinInvite(); }} placeholder="KEY@100.x.y.z:port or KEY@192.168.1.20" maxLength={120} className={cx(field, "font-mono text-sm")} />
                   <Button tone="primary" busy={busy} disabled={!invite.trim()} onClick={joinInvite}>Join</Button>
                 </div>
                 {inviteNeedsSetup && <div className="mt-2 grid gap-2"><div className="text-sm text-ink-2">This is an internet room. Set up internet access on this PC first, then press Join again.</div><ConnectorSetup conn={conn} compact /></div>}
               </div>
+              <div className="grid gap-1.5 text-sm">
+                <span className="text-ink-2">Join by PC address</span>
+                <div className="flex gap-2 min-w-0">
+                  <input aria-label="Room key" value={pcKey} onChange={(e) => setPcKey(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") joinPc(); }} placeholder="Key" maxLength={60} className={cx(field, "font-mono text-sm uppercase w-28 flex-none")} />
+                  <input aria-label="PC address" value={pcAddr} onChange={(e) => setPcAddr(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") joinPc(); }} placeholder="192.168.1.20" maxLength={80} className={cx(field, "font-mono text-sm")} />
+                  <Button tone="primary" busy={busy} disabled={!pcAddr.trim() || !pcKey.trim()} onClick={joinPc}>Join</Button>
+                </div>
+                <p className="text-xs text-ink-3">If a room doesn't appear nearby, type its key and the host PC's address — e.g. 6-letter key @ 192.168.1.20 (port optional).</p>
+              </div>
               <div className="grid gap-2">
                 <div className="text-sm text-ink-2 flex items-center gap-1.5"><Wifi className="size-4" />Nearby rooms</div>
-                {s.found.length === 0 ? <Empty icon={<Radio />} title="No rooms nearby yet">Rooms hosted on this network appear here automatically.</Empty> : (
+                {nearby.length === 0 ? <Empty icon={<Radio />} title="No rooms nearby yet">Rooms hosted on this network appear here automatically.</Empty> : (
                   <ul className="grid gap-2">
-                    {s.found.map((f) => (
+                    {nearby.map((f) => (
                       <motion.li key={f.address} initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="rounded-[16px] bg-paper-2 p-3 min-w-0">
-                        <div className="flex items-center gap-2 min-w-0"><span className="font-medium flex-1 truncate">{f.room}</span><span className="text-xs text-ink-3 flex items-center gap-1"><Users className="size-3.5" />{f.listeners}</span></div>
+                        <div className="flex items-center gap-2 min-w-0"><span className="font-medium flex-1 truncate">{f.room}</span><span className="text-xs text-ink-3 flex items-center gap-1">{f.recent ? <>Recent · {f.address}<Button size="sm" tone="ghost" aria-label={`Forget ${f.room}`} icon={<X className="size-3.5" />} onClick={() => go(call("forget_recent", { address: f.address }))} /></> : <><Users className="size-3.5" />{f.listeners}</>}</span></div>
                         <div className="flex gap-2 mt-2 min-w-0">
                           <input aria-label={`Room key for ${f.room}`} value={joinKey[f.address] ?? ""} onChange={(e) => setJoinKey((k) => ({ ...k, [f.address]: e.target.value }))}
                             onKeyDown={(e) => { if (e.key === "Enter") joinFound(f.address, f.room); }} placeholder="6-letter key" maxLength={60}

@@ -924,15 +924,31 @@ fn spawn_audio(
 
 fn spawn_advert(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)) else {
-            return;
+        // One socket per local interface, bound to its address so Windows
+        // sends out of that adapter, plus a catch-all on 0.0.0.0. Re-listed
+        // every ~10 s so Wi-Fi / cable changes are picked up.
+        let open = |ip: std::net::Ipv4Addr| -> Option<UdpSocket> {
+            let s = UdpSocket::bind((ip, 0)).ok()?;
+            s.set_broadcast(true).ok()?;
+            Some(s)
         };
-        if socket.set_broadcast(true).is_err() {
-            return;
-        }
-        let target = SocketAddr::from((lan::BROADCAST, DISCOVERY_PORT));
+        let fallback = open(std::net::Ipv4Addr::UNSPECIFIED);
+        let mut sockets: Vec<(UdpSocket, Vec<SocketAddr>)> = Vec::new();
+        let mut listed_at: Option<Instant> = None;
+        let limited = SocketAddr::from((lan::BROADCAST, DISCOVERY_PORT));
 
         while shared.running.load(Ordering::Relaxed) {
+            if listed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                listed_at = Some(Instant::now());
+                sockets = crate::ifaces::list()
+                    .into_iter()
+                    .filter_map(|i| {
+                        let directed = crate::ifaces::broadcast_of(i.ip, i.prefix);
+                        let s = open(i.ip)?;
+                        Some((s, vec![SocketAddr::from((directed, DISCOVERY_PORT)), limited]))
+                    })
+                    .collect();
+            }
             let advert = Advert {
                 magic: protocol::ADVERT_MAGIC.into(),
                 room: shared.cfg.room.clone(),
@@ -944,7 +960,14 @@ fn spawn_advert(shared: Arc<Shared>) -> std::thread::JoinHandle<()> {
                 receivers: shared.peers.lock().unwrap().len() as u32,
             };
             if let Ok(bytes) = serde_json::to_vec(&advert) {
-                let _ = socket.send_to(&bytes, target);
+                for (s, targets) in &sockets {
+                    for t in targets {
+                        let _ = s.send_to(&bytes, t);
+                    }
+                }
+                if let Some(s) = &fallback {
+                    let _ = s.send_to(&bytes, limited);
+                }
             }
             // Once a second: often enough to appear promptly in a list, rare
             // enough to be invisible on a network.

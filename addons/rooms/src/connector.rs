@@ -229,10 +229,76 @@ pub fn firewall_rule_exists() -> bool {
         .stdin(Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// Names of inbound BLOCK rules for exactly `exe` in the text of
+/// `netsh advfirewall firewall show rule name=all dir=in verbose`.
+/// (Windows creates these when the "allow access" prompt is cancelled.)
+pub fn parse_block_rules(text: &str, exe: &Path) -> Vec<String> {
+    let want = exe.display().to_string().to_lowercase();
+    let mut out = Vec::new();
+    let mut flush = |name: &mut Option<String>, block: &mut bool, prog: &mut bool| {
+        if let Some(n) = name.take() { if *block && *prog && !out.contains(&n) { out.push(n) } }
+        *block = false; *prog = false;
+    };
+    let (mut name, mut block, mut prog) = (None::<String>, false, false);
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_lowercase(), v.trim());
+        match k.as_str() {
+            "rule name" => { flush(&mut name, &mut block, &mut prog); name = Some(v.to_string()); }
+            "action" => block = v.eq_ignore_ascii_case("block"),
+            "program" => prog = v.to_lowercase() == want,
+            _ => {}
+        }
+    }
+    flush(&mut name, &mut block, &mut prog);
+    out
+}
+
+/// Inbound block rules for this rooms.exe.
+pub fn block_rules() -> Vec<String> {
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    hidden("netsh").args(["advfirewall", "firewall", "show", "rule", "name=all", "dir=in", "verbose"])
+        .stdin(Stdio::null()).output()
+        .map(|o| parse_block_rules(&String::from_utf8_lossy(&o.stdout), &exe)).unwrap_or_default()
+}
+
+/// "ok" | "missing" | "blocked" for incoming joins to rooms.exe.
+pub fn firewall_state() -> (&'static str, Vec<String>) {
+    let blocks = block_rules();
+    if !blocks.is_empty() { ("blocked", blocks) }
+    else if !firewall_rule_exists() { ("missing", blocks) }
+    else { ("ok", blocks) }
+}
+
+/// Whether a connected (non-Tailscale, non-virtual) network is classed Public,
+/// from lines of "alias|category".
+pub fn parse_public(text: &str) -> bool {
+    text.lines().filter_map(|l| l.trim().split_once('|')).any(|(alias, cat)| {
+        let a = alias.to_lowercase();
+        cat.trim().eq_ignore_ascii_case("public") && !a.contains("tailscale") && !a.starts_with("vethernet") && !a.contains("virtualbox")
+    })
+}
+
+pub fn network_public() -> bool {
+    hidden("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command",
+        "Get-NetConnectionProfile | ForEach-Object { $_.InterfaceAlias + '|' + $_.NetworkCategory }"])
+        .stdin(Stdio::null()).output().map(|o| parse_public(&String::from_utf8_lossy(&o.stdout))).unwrap_or(false)
+}
+
+/// Elevated: add the allow rules and delete `blocks` (block rules for this exe).
+pub fn fix_firewall(dir: &Path, blocks: &[String]) -> Result<(), String> { install_with(dir, None, true, blocks) }
+
 /// The elevated script: install the connector (when `msi` is given) and add
 /// inbound allow rules for rooms.exe, under a single permission prompt.
-pub fn setup_script(msi: Option<&Path>, exe: &Path, firewall: bool) -> String {
+#[cfg(test)]
+pub fn setup_script(msi: Option<&Path>, exe: &Path, firewall: bool) -> String { setup_script_with(msi, exe, firewall, &[]) }
+
+pub fn setup_script_with(msi: Option<&Path>, exe: &Path, firewall: bool, blocks: &[String]) -> String {
     let mut s = String::from("@echo off\r\nset RC=0\r\n");
+    for b in blocks {
+        // Only rules for this exact program, so same-named rules elsewhere stay.
+        s += &format!("netsh advfirewall firewall delete rule name=\"{}\" dir=in program=\"{}\" >nul\r\n", b.replace('"', ""), exe.display());
+    }
     if let Some(m) = msi {
         s += &format!("msiexec.exe /i \"{}\" /quiet /norestart TS_NOLAUNCH=true\r\nset RC=%ERRORLEVEL%\r\n", m.display());
     }
@@ -248,11 +314,14 @@ pub fn setup_script(msi: Option<&Path>, exe: &Path, firewall: bool) -> String {
 }
 
 #[cfg(windows)]
-fn install(dir: &Path, msi: Option<&Path>, firewall: bool) -> Result<(), String> {
+fn install(dir: &Path, msi: Option<&Path>, firewall: bool) -> Result<(), String> { install_with(dir, msi, firewall, &[]) }
+
+#[cfg(windows)]
+fn install_with(dir: &Path, msi: Option<&Path>, firewall: bool, blocks: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let script = dir.join("setup.cmd");
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(&script, setup_script(msi, &exe, firewall)).map_err(|e| e.to_string())?;
+    std::fs::write(&script, setup_script_with(msi, &exe, firewall, blocks)).map_err(|e| e.to_string())?;
     run_elevated("cmd.exe", &format!("/c \"\"{}\"\"", script.display()))
 }
 
@@ -293,6 +362,8 @@ fn run_elevated(program: &str, args: &str) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn install(_d: &Path, _m: Option<&Path>, _f: bool) -> Result<(), String> { Err("internet rooms need Windows".into()) }
+#[cfg(not(windows))]
+fn install_with(_d: &Path, _m: Option<&Path>, _f: bool, _b: &[String]) -> Result<(), String> { Err("needs Windows".into()) }
 
 #[cfg(test)]
 mod tests {
@@ -343,6 +414,23 @@ mod tests {
         assert!(s.contains("remoteip=100.64.0.0/10"));
         let s = setup_script(None, Path::new("x.exe"), false);
         assert!(!s.contains("msiexec") && !s.contains("netsh"));
+    }
+
+    #[test]
+    fn block_rules_for_this_exe_only() {
+        let t = "\r\nRule Name:                            rooms.exe\r\n----------\r\nEnabled:   Yes\r\nDirection: In\r\nProfiles:  Public\r\nAction:    Block\r\nProgram:   C:\\A\\Rooms.exe\r\n\r\nRule Name:   Audio Chill Rooms\r\nAction:   Allow\r\nProgram:   C:\\A\\rooms.exe\r\n\r\nRule Name:   other\r\nAction:   Block\r\nProgram:   C:\\B\\rooms.exe\r\nOk.\r\n";
+        assert_eq!(parse_block_rules(t, Path::new("C:\\A\\rooms.exe")), vec!["rooms.exe".to_string()]);
+        assert!(parse_block_rules("No rules match", Path::new("C:\\A\\rooms.exe")).is_empty());
+        let s = setup_script_with(None, Path::new("C:\\A\\rooms.exe"), true, &["rooms.exe".into()]);
+        assert!(s.contains("delete rule name=\"rooms.exe\" dir=in program=\"C:\\A\\rooms.exe\""));
+        assert!(s.find("delete").unwrap() < s.find("add rule").unwrap());
+    }
+
+    #[test]
+    fn public_network_detection() {
+        assert!(parse_public("Ethernet 2|Public\r\nTailscale|Public\r\n"));
+        assert!(!parse_public("Ethernet 2|Private\r\nTailscale|Public\r\nvEthernet (Default Switch)|Public\r\n"));
+        assert!(!parse_public(""));
     }
 
     #[test]
