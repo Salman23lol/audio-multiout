@@ -91,7 +91,7 @@ export function createServer(cfg, { cacheMs = 60_000, fetchImpl = globalThis.fet
   const cache = new Map(); // app -> {at, data}
   const allBases = () => [cfg.upstream, ...cfg.mirrors];
 
-  const siteBase = (req) => cfg.publicBase || `http://${req.headers.host || 'localhost'}`;
+  const siteBase = (req) => cfg.publicBase || `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost'}`;
 
   async function upstreamLatest(app) {
     const hit = cache.get(app);
@@ -246,9 +246,12 @@ export function createServer(cfg, { cacheMs = 60_000, fetchImpl = globalThis.fet
     return fail(res, 404, 'not found');
   }
 
-  return http.createServer((req, res) => {
+  const handler = (req, res) => {
     handle(req, res).catch(() => { if (!res.headersSent) fail(res, 500, 'internal error'); else res.destroy(); });
-  });
+  };
+  const server = http.createServer(handler);
+  server.handler = handler;
+  return server;
 }
 
 function safeDecode(s) { try { return decodeURIComponent(s); } catch { return ''; } }
